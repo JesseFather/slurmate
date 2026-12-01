@@ -434,6 +434,11 @@ async function bootstrap() {
   //   这个开关无论怎么设都不生效；而安装包里本来也没有假站点那几个模块。
   testBackend = !app.isPackaged && process.env.SLURMATE_TEST_BACKEND === '1';
 
+  // Windows 的系统通知认这个 id。快捷方式上写的是 electron-builder.yml 的
+  //   appId，两边不一致时通知会安静地不出现 —— 而下载完成那条正是这样发出去的
+  //   （见 windows.js 的 `_notify`）。判据在 packaging.test.mjs：两处逐字相同。
+  app.setAppUserModelId('io.github.jessefather.slurmate');
+
   app.on('window-all-closed', () => app.quit());
 
   app.whenReady().then(async () => {
