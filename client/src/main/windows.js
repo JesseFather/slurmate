@@ -34,7 +34,7 @@
  * ── 这个文件里没有 IDE，也没有任何插件名 ─────────────────────────────────
  *
  * 它只知道一件事：有一块原生视图盖在面板上，它加载某个 URL，它属于某个存储分区。
- * URL 后面是 VS Code、是 Jupyter、还是别的什么，这里一概不知道 —— 那是插件在
+ * URL 后面是什么，这里一概不知道 —— 那是插件在
  * `plugin.json` 的 `contributes.surface` 里声明的，由 index.js 读出来之后调
  * `showSurface({url, partition})`。
  *
@@ -59,6 +59,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const fsAccess = require('./fs-access.js');
 const { BrowserWindow, WebContentsView, dialog, screen, shell,
         app, Notification } = require('electron');
 const {
@@ -205,7 +206,7 @@ class ShellWindow {
       //   electron-builder.yml 的 `icon`）；Linux 的窗口管理器读的正是这一格，
       //   源码直跑时三平台也都会用它。asar 里的路径读得了（Electron 自己解）。
       icon: path.join(__dirname, '..', 'renderer', 'icon.png'),
-      // 不用 autoHideMenuBar：那会让 Alt 弹出菜单栏，而 Alt 是 VS Code 的菜单助记键
+      // 不用 autoHideMenuBar：那会让 Alt 弹出菜单栏，而 Alt 是页面自己的菜单助记键
       autoHideMenuBar: false,
       webPreferences: {
         preload: path.join(__dirname, '..', 'preload', 'api.js'),
@@ -341,7 +342,10 @@ class ShellWindow {
     this._overlayHold = null;
 
     this.win.on('resize', () => this._layout());
-    this.win.on('closed', () => this._destroyViews());
+    this.win.on('closed', () => {
+      fsAccess.reset();
+      this._destroyViews();
+    });
 
     // 关窗 = 结束会话并释放资源（见 _confirmClose）。确认弹窗只为拦误点 ×，
     // 不是给用户第二条路 —— 保住作业靠的是「客户端没能说上话」时守护进程的
@@ -363,7 +367,8 @@ class ShellWindow {
    * @param {string} partition 形如 'persist:<插件 id>@<共享组>[@<实例>]'
    *                           （结构见 plugin-data.js 的文件头）
    * @param {boolean} demo     true 时注入 demo.js preload 用于快捷键对照。
-   *                           真实模式绝不注入任何 preload —— 那会污染那款软件。
+   *                           真实模式注入 fsaccess.js，只为了接管
+   *                           showDirectoryPicker（见下面 webPreferences）。
    *
    * 这里只看 slot、url 和 partition，不看是谁。`origin` 这个字眼在本文件里
    *   已经没有意义：URL 的路径部分由插件声明（`contributes.surface.path`），所以
@@ -393,7 +398,15 @@ class ShellWindow {
           // 多开之后它更要紧：后台那个标签页里的终端还在跑，限速它等于
           //   让用户切回去时发现命令停了半天。
           backgroundThrottling: false,
-          ...(demo ? { preload: path.join(__dirname, '..', 'preload', 'demo.js') } : {}),
+          // 真实模式那一层 preload 只做一件事：把 showDirectoryPicker 接到
+          //   Slurmate 自己的对话框上（见 preload/fsaccess.js）。页面下载
+          //   文件夹只走那条路，而 Chromium 禁止选「下载」「桌面」「文档」
+          //   的根本身 —— 不接这一层，文件夹下载就是静默失败（用户 2026-12-01）。
+          //   它不改页面上的任何别的东西，也不提供任何通用能力：主进程那一侧
+          //   只写用户刚在对话框里选中的那一棵目录。
+          // demo 是测试后端那块假页面，它不认识这个接口，仍只装 demo.js。
+          preload: path.join(__dirname, '..', 'preload',
+            demo ? 'demo.js' : 'fsaccess.js'),
         },
       });
       // `broken`：这一块页面是不是停在一块失败的空页上（主框架加载失败）。
