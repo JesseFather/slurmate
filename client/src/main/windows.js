@@ -97,11 +97,13 @@ function safeDownloadName(name) {
 }
 
 /**
- * 下载目录里一个不重名的路径。
+ * 保存对话框里预填的那个路径。
  *
  * 覆盖掉上一次下载是错的：用户可能正等着那两个文件里的另一个。序号放在
- *   扩展名之前（`报告 (1).pdf`），排在一起时它们挨得近。
- * 目录建不出来时把路径交给下载自己去报错 —— 那一步的错误比这里猜的准。
+ *   扩展名之前（`报告 (1).pdf`），排在一起时它们挨得近。用户可以在框里
+ *   改掉它 —— 这里给的只是一个建议值。
+ * 目录建不出来时把路径照样给出去 —— 对话框自己会处理不存在的地方，
+ *   而那里给出的说法比这里猜的准。
  */
 function uniqueDownloadPath(dir, name) {
   try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 下面那个路径照样给 */ }
@@ -1178,14 +1180,15 @@ class ShellWindow {
   /**
    * 接管插件页面的下载。
    *
-   * 不接管就是 Chromium 默认那一套：每下一个文件弹一次保存对话框，成败由
-   *   那个框决定，而失败时 Electron 这侧一个字都不说 —— 页面上就是安静地
-   *   卡住，下载按钮再也点不动，只能重载窗口（用户 2026-12-01）。在框里选到
-   *   「文档」「桌面」「下载」这些位置的根还会被系统拒绝，报一句权限不足。
+   * 完全不接管就是 Chromium 默认那一套：成败由保存对话框决定，而失败时
+   *   Electron 这侧一个字都不说 —— 页面上就是安静地卡住，下载按钮再也点
+   *   不动，只能重载窗口（用户 2026-12-01）。框里选到「文档」「桌面」
+   *   「下载」这些位置的根还会被系统拒绝，报一句权限不足。
    *
-   * 现在统一落到系统的下载目录，重名加序号。用户不用在对话框里挑路径，也就
-   *   碰不到那些位置；进度接到任务栏那颗进度条上，完成与失败各发一条系统
-   *   通知，保存路径写在里面。
+   * 框照弹，用户自己挑地方（2026-12-01 第二次的要求），只是把默认值预填好：
+   *   系统的下载目录加一个不重名的文件名。这样框取消或写不进去时，下载失败
+   *   会在这一侧发出一条通知，而不是页面上静悄悄地不动。进度接到任务栏那颗
+   *   进度条上，完成与失败各发一条系统通知，保存路径写在里面。
    *
    * 同一个分区只挂一次：`_wireSurface` 对每一块视图都会调到，而同一个
    *   partition 的 session 是同一个对象（Electron 会缓存）。
@@ -1195,9 +1198,14 @@ class ShellWindow {
     if (this._downloadSessions.has(ses)) return;
     this._downloadSessions.add(ses);
     ses.on('will-download', (_event, item) => {
-      if (!item || typeof item.setSavePath !== 'function') return;
-      item.setSavePath(uniqueDownloadPath(app.getPath('downloads'),
-        safeDownloadName(item.getFilename())));
+      if (!item || typeof item.on !== 'function') return;
+      if (typeof item.setSaveDialogOptions === 'function') {
+        item.setSaveDialogOptions({
+          title: '保存文件',
+          defaultPath: uniqueDownloadPath(app.getPath('downloads'),
+            safeDownloadName(item.getFilename())),
+        });
+      }
       this._trackDownload(item);
     });
   }
@@ -1218,10 +1226,9 @@ class ShellWindow {
         else this.win.setProgressBar(-1);
       }
       if (this.win.isDestroyed()) return;
-      const dest = item.getSavePath();
-      if (state === 'completed') this._notify('下载完成', dest);
-      else if (state === 'cancelled') this._notify('下载已取消', dest);
-      else this._notify('下载失败', '传输中断。可以再点一次下载重试。');
+      // 取消多半来自用户在保存框里按了取消 —— 他知道，不必再弹一条。
+      if (state === 'completed') this._notify('下载完成', item.getSavePath());
+      else if (state !== 'cancelled') this._notify('下载失败', '传输中断。可以再点一次下载重试。');
     });
   }
 

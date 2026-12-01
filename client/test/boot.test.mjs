@@ -4906,8 +4906,9 @@ test('窗口在后台时不闪：失焦期间按节拍灭灯，回到前台就�
 /** 一个够用的 DownloadItem 假件（`will-download` 那一侧）。 */
 function fakeDownload(name, total) {
   return {
-    name, total, received: 0, savePath: null, handlers: {},
+    name, total, received: 0, savePath: null, dialogOptions: null, handlers: {},
     setSavePath(p) { this.savePath = p; },
+    setSaveDialogOptions(opts) { this.dialogOptions = opts; },
     getFilename() { return this.name; },
     getTotalBytes() { return this.total; },
     getReceivedBytes() { return this.received; },
@@ -4918,12 +4919,13 @@ function fakeDownload(name, total) {
   };
 }
 
-test('插件页面的下载：存进下载目录，进度上任务栏，结果发通知', async () => {
+test('插件页面的下载：弹保存框并预填下载目录，进度上任务栏，结果发通知', async () => {
   // 用户 2026-12-01：文件树右键下载，必须选一个二级目录；选到「文档 / 桌面 /
   //   下载」这些位置报权限不足；失败时页面上一个提示都没有，下载按钮再也
   //   点不动，只能重载窗口。
   // 那一整段是 Chromium 默认的保存对话框在管，而 Electron 这侧没有接管。
-  //   现在统一落到下载目录，成败各发一条通知，进度接到任务栏。
+  //   现在框照弹（用户要自己挑地方），默认值预填好；成败各发一条通知，
+  //   进度接到任务栏。
   const idx = require('../src/main/index.js');
   await waitUntil(() => idx._test.getWindow(), '窗口建出来');
   const w = idx._test.getWindow();
@@ -4942,8 +4944,12 @@ test('插件页面的下载：存进下载目录，进度上任务栏，结果�
 
   const item = fakeDownload('报告.pdf', 100);
   ses.handlers['will-download'][0]({}, item);
-  assert.equal(item.savePath, path.join(appPaths.downloads, '报告.pdf'),
-    '不弹对话框，直接落进下载目录');
+  assert.equal(item.savePath, null, '不许绕过对话框写死路径');
+  assert.equal(item.dialogOptions.defaultPath,
+    path.join(appPaths.downloads, '报告.pdf'), '默认值预填下载目录');
+
+  // 用户在框里挑了别处：路径由对话框定，这一侧跟着它走。
+  item.savePath = path.join('/elsewhere', '报告.pdf');
 
   // 进度：任务栏那颗进度条跟着走。
   item.received = 50;
@@ -4956,12 +4962,16 @@ test('插件页面的下载：存进下载目录，进度上任务栏，结果�
   assert.equal(calls.notifications.at(-1).title, '下载完成');
   assert.equal(calls.notifications.at(-1).body, item.savePath);
 
-  // 重名加序号，别覆盖上一次那个。
-  fs.writeFileSync(item.savePath, '');
+  // 默认目录里已经有同名文件时，建议名加序号，别覆盖上一次那个。
+  fs.writeFileSync(item.dialogOptions.defaultPath, '');
   const item2 = fakeDownload('报告.pdf', 100);
   ses.handlers['will-download'][0]({}, item2);
-  assert.equal(item2.savePath, path.join(appPaths.downloads, '报告 (1).pdf'));
+  assert.equal(item2.dialogOptions.defaultPath,
+    path.join(appPaths.downloads, '报告 (1).pdf'));
+  // 取消：多半是用户在框里按了取消，他知道，不该再弹一条。
+  const beforeCancel = calls.notifications.length;
   item2.fire('done', 'cancelled');
+  assert.equal(calls.notifications.length, beforeCancel, '取消不发通知');
 
   // 中断：说清楚，而不是安静地卡住。
   const item3 = fakeDownload('数据.bin', 10);
