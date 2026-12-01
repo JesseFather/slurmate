@@ -398,9 +398,19 @@ const calls = { titles: [], notices: [], ipc: new Map(), menus: 0, windows: [], 
    * 任务栏那颗橙色闪烁由页面请求注意力触发，而它会一直闪到有人调一次
    *   `flashFrame(false)`。用例要断言的是"页面刷新不许把它点亮"（用户 2026-11-03）。
    */
-  flashes: [] };
+  flashes: [],
+  /**
+   * 发出去的系统通知（`{title, body}`），按先后顺序。
+   *
+   * 下载完成与失败都走这一条 —— 它是用户离开窗口时唯一能看见结果的地方
+   *   （见 windows.js 的 `_trackDownload`）。
+   */
+  notifications: [] };
 /** partition → cookie jar。用来验证「登录判定靠 cookie jar 而不是状态码」。 */
 const partitionJars = {};
+
+/** partition → 那个 session 桩。同一个分区必须是同一个对象（见 `fromPartition`）。 */
+const sessionStubs = {};
 
 class FakeWebContents {
   constructor() { this.handlers = {}; this._destroyed = false; this._url = ''; }
@@ -470,6 +480,9 @@ class FakeBrowserWindow {
   flashFrame(v) { calls.flashes.push(v); }
   show() {}
   focus() {}
+  // 真机上是窗口是否拥有焦点。失焦期间才跑灭灯循环（见 windows.js 的
+  //   `_armQuietLoop`），用例要能把这一格拨来拨去。
+  isFocused() { return this._focused !== false; }
   isMinimized() { return false; }
   restore() {}
   close() {}
@@ -485,7 +498,13 @@ const P = require('../src/main/plugins/index.js');
  * `sessionData` 的默认值就是 `userData`，启动链不再改它（测试后端没有沙盒）。
  *   桩照实模拟之后，"分区到底落在哪棵树里"才是一个可断言的事实。
  */
-const appPaths = { userData, sessionData: userData };
+const appPaths = {
+  userData,
+  sessionData: userData,
+  // 下载统一落在这里（见 windows.js 的 `_wireDownloads`）。放临时目录里，
+  //   用例就能真的断言"保存路径在下载目录下、重名会加序号"。
+  downloads: path.join(userData, 'Downloads'),
+};
 
 const electronStub = {
   app: {
@@ -501,6 +520,8 @@ const electronStub = {
     whenReady: () => Promise.resolve(),
     quit: () => { calls.quit = true; },
     exit: () => { calls.exit = true; },
+    // Windows 的系统通知认它（见 index.js 顶上那一段）。桩里只要求它存在。
+    setAppUserModelId: () => {},
     requestSingleInstanceLock: () => true,
   },
   BrowserWindow: FakeBrowserWindow,
@@ -518,10 +539,17 @@ const electronStub = {
   session: {
     fromPartition: (partition) => {
       const jar = (partitionJars[partition] = partitionJars[partition] || new Map());
-      return {
+      // 同一个 partition 必须是同一个对象 —— 真机上 Electron 缓存它，而
+      //   `_wireDownloads` 靠这个对象去重（见 windows.js）。每次新建的话，
+      //   同一个分区会被挂上好几个 `will-download`，一个下载通知好几遍。
+      if (sessionStubs[partition]) return sessionStubs[partition];
+      const ses = {
         cookies: {
           get: async ({ name }) => (jar.has(name) ? [{ name, value: jar.get(name) }] : []),
         },
+        /** 事件挂载点（`will-download` 靠它）。用例用 `fireSession()` 触发。 */
+        handlers: {},
+        on(ev, fn) { (this.handlers[ev] = this.handlers[ev] || []).push(fn); return this; },
         // 回收一个工作区之后的卫生清理。桩里若没有这个方法，那条路就会
         // 每次都抛进 catch 里变成一条没人看的警告 —— 而"清理"正是最容易做错的一格
         // （清错一个分区就是把用户当前那份数据抽掉）。
@@ -547,7 +575,16 @@ const electronStub = {
           return res;
         },
       };
+      sessionStubs[partition] = ses;
+      return ses;
     },
+  },
+  // 下载完成/失败各发一条（见 windows.js 的 `_notify`）。桩收下每一次 `show()`，
+  //   用例据此断言"真的通知了，而且路径在里面"。
+  Notification: class {
+    constructor(opts) { this.opts = opts; }
+    show() { calls.notifications.push(this.opts); }
+    static isSupported() { return true; }
   },
   safeStorage: {
     isEncryptionAvailable: () => false,     // 模拟「没有凭据库」，顺便验证降级路径
@@ -4813,6 +4850,128 @@ test('页面刷新不会让任务栏闪：每一次刷新都把那颗灯灭掉',
   assert.equal(calls.flashes.some((v) => v !== false), false);
 
   await invoke('app:stop', { slot });
+});
+
+test('窗口在后台时不闪：失焦期间按节拍灭灯，回到前台就停', async (t) => {
+  // 2026-12-01 用户报的：0.39-rc1 里那颗灯还是在闪。上一次（上面那条）修的是
+  //   加载、导航、换标题三个落点，而插件页面也会在自己的定时器里反复请求
+  //   注意力 —— 那一步不产生任何 webContents 事件，一个落点都碰不到它。
+  // 判据是循环的开与停：失焦时挂上，回到前台拆掉，窗口关掉也拆掉；挂上之后
+  //   真的会按下节拍灭灯。
+  t.after(() => { Module._load = origLoad; });
+  const idx = require('../src/main/index.js');
+  // 窗口是 `whenReady()` 那条异步链里建的。单跑这一条（name-pattern）时，
+  //   前面那些会先把它等出来的用例全被跳过了，所以这里得自己等。
+  await waitUntil(() => idx._test.getWindow(), '窗口建出来');
+  const w = idx._test.getWindow();
+  const win = w.win;
+  const fireWin = (ev) => { for (const fn of (win._handlers[ev] || [])) fn(); };
+
+  win._focused = false;
+  fireWin('blur');
+  assert.ok(w._quietTimer, '失焦之后灭灯循环要开起来');
+  const first = w._quietTimer;
+  fireWin('blur');
+  assert.equal(w._quietTimer, first, '再失焦一次不许叠出第二个计时器');
+
+  // 真的会灭：等一个节拍。
+  calls.flashes.length = 0;
+  await new Promise((r) => setTimeout(r, 700));
+  assert.ok(calls.flashes.length >= 1, '失焦期间要真的调用 flashFrame(false)');
+  assert.equal(calls.flashes.some((v) => v !== false), false,
+    '只许灭，一次都不许点亮');
+
+  win._focused = true;
+  fireWin('focus');
+  assert.equal(w._quietTimer, null, '回到前台就停 —— 看着窗口时不该有空转');
+
+  win._focused = false;
+  fireWin('blur');
+  assert.ok(w._quietTimer);
+  // 关窗那一条不在这里 fire：`closed` 上还挂着 `_destroyViews()`，真执行一遍
+  //   会把后面用例共享的那些视图全拆掉（第一次写这一条时就是这么红的四连）。
+  //   绑定关系读源码守：那一行必须在，且清的必须是同一个 `_disarmQuietLoop`。
+  const srcPath = path.join(path.dirname(fileURLToPath(import.meta.url)),
+    '..', 'src', 'main', 'windows.js');
+  const src = fs.readFileSync(srcPath, 'utf8');
+  assert.match(src, /this\.win\.on\('closed', \(\) => this\._disarmQuietLoop\(\)\)/,
+    '关窗要停掉灭灯计时器，否则窗口没了它还在跑');
+  w._disarmQuietLoop();
+  assert.equal(w._quietTimer, null);
+
+  // 这一格是共享假件上的，恢复原样 —— 后面的用例不该看这一次的失焦。
+  win._focused = true;
+});
+
+/** 一个够用的 DownloadItem 假件（`will-download` 那一侧）。 */
+function fakeDownload(name, total) {
+  return {
+    name, total, received: 0, savePath: null, handlers: {},
+    setSavePath(p) { this.savePath = p; },
+    getFilename() { return this.name; },
+    getTotalBytes() { return this.total; },
+    getReceivedBytes() { return this.received; },
+    getSavePath() { return this.savePath; },
+    on(ev, fn) { (this.handlers[ev] = this.handlers[ev] || []).push(fn); },
+    once(ev, fn) { this.on(ev, fn); },
+    fire(ev, ...args) { for (const fn of (this.handlers[ev] || [])) fn({}, ...args); },
+  };
+}
+
+test('插件页面的下载：存进下载目录，进度上任务栏，结果发通知', async () => {
+  // 用户 2026-12-01：文件树右键下载，必须选一个二级目录；选到「文档 / 桌面 /
+  //   下载」这些位置报权限不足；失败时页面上一个提示都没有，下载按钮再也
+  //   点不动，只能重载窗口。
+  // 那一整段是 Chromium 默认的保存对话框在管，而 Electron 这侧没有接管。
+  //   现在统一落到下载目录，成败各发一条通知，进度接到任务栏。
+  const idx = require('../src/main/index.js');
+  await waitUntil(() => idx._test.getWindow(), '窗口建出来');
+  const w = idx._test.getWindow();
+  const ses = electronStub.session.fromPartition('persist:probe-download');
+
+  // 同一个 session 只挂一次：`_wireSurface` 对每块视图都会调到。
+  w._wireDownloads(ses);
+  const hooked = ses.handlers['will-download'].length;
+  assert.equal(hooked, 1, '一块页面挂一次就够了');
+  w._wireDownloads(ses);
+  assert.equal(ses.handlers['will-download'].length, hooked,
+    '同一个分区不许叠出第二份监听');
+
+  calls.progress.length = 0;
+  calls.notifications.length = 0;
+
+  const item = fakeDownload('报告.pdf', 100);
+  ses.handlers['will-download'][0]({}, item);
+  assert.equal(item.savePath, path.join(appPaths.downloads, '报告.pdf'),
+    '不弹对话框，直接落进下载目录');
+
+  // 进度：任务栏那颗进度条跟着走。
+  item.received = 50;
+  item.fire('updated', 'progressing');
+  assert.deepEqual(calls.progress.at(-1), 0.5, '一半就是一半');
+
+  // 完成：进度条清掉，发一条带路径的通知。
+  item.fire('done', 'completed');
+  assert.equal(calls.progress.at(-1), -1);
+  assert.equal(calls.notifications.at(-1).title, '下载完成');
+  assert.equal(calls.notifications.at(-1).body, item.savePath);
+
+  // 重名加序号，别覆盖上一次那个。
+  fs.writeFileSync(item.savePath, '');
+  const item2 = fakeDownload('报告.pdf', 100);
+  ses.handlers['will-download'][0]({}, item2);
+  assert.equal(item2.savePath, path.join(appPaths.downloads, '报告 (1).pdf'));
+  item2.fire('done', 'cancelled');
+
+  // 中断：说清楚，而不是安静地卡住。
+  const item3 = fakeDownload('数据.bin', 10);
+  ses.handlers['will-download'][0]({}, item3);
+  item3.fire('done', 'interrupted');
+  assert.equal(calls.notifications.at(-1).title, '下载失败');
+  assert.match(calls.notifications.at(-1).body, /重试/);
+
+  // 这一条不该把进度条留给后面的用例。
+  w.setBusy(false);
 });
 
 test('提示页只在页面用不了时挂：页面还能用、没有页面，都不挂', async (t) => {

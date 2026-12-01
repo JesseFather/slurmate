@@ -57,8 +57,10 @@
  * webview 状态。提示页是独立的 webContents，物理隔离 —— 这是唯一正确的做法。
  */
 
+const fs = require('fs');
 const path = require('path');
-const { BrowserWindow, WebContentsView, dialog, screen, shell } = require('electron');
+const { BrowserWindow, WebContentsView, dialog, screen, shell,
+        app, Notification } = require('electron');
 const {
   STATUS_BAR_HEIGHT, stageRect, hoverRect, inHoverZone, overlayVisible,
 } = require('./layout');
@@ -71,6 +73,46 @@ const {
  *   收起即停 —— 不是一个常驻的心跳。
  */
 const CURSOR_POLL_MS = 120;
+
+/**
+ * 窗口在后台时，多久灭一次任务栏闪烁。
+ *
+ * 系统的闪烁周期由它自己定（Windows 默认亮灭各约 500 毫秒），250 毫秒灭
+ *   一次就压得住：点亮之后还没来得及被看见就被按下去。再密一点只是白花
+ *   native 调用；再疏一点会看到一下一下的闪。
+ */
+const QUIET_POLL_MS = 250;
+
+/**
+ * 服务端建议的那个文件名，只取最后一段。
+ *
+ * 它可能带路径分隔符（`a/b.txt`，Windows 上是 `a\b.txt`），也可能整个是
+ *   `..` 或空串。直接拼进下载目录的话，前者会写到子目录里去，后者会写出
+ *   目录。反斜杠先统一成斜杠：Linux 上的 `path.basename` 不认它。
+ */
+function safeDownloadName(name) {
+  const base = path.basename(String(name || '').replace(/\\/g, '/'));
+  if (!base || base === '.' || base === '..') return 'download';
+  return base;
+}
+
+/**
+ * 下载目录里一个不重名的路径。
+ *
+ * 覆盖掉上一次下载是错的：用户可能正等着那两个文件里的另一个。序号放在
+ *   扩展名之前（`报告 (1).pdf`），排在一起时它们挨得近。
+ * 目录建不出来时把路径交给下载自己去报错 —— 那一步的错误比这里猜的准。
+ */
+function uniqueDownloadPath(dir, name) {
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 下面那个路径照样给 */ }
+  const ext = path.extname(name);
+  const base = path.basename(name, ext);
+  let candidate = path.join(dir, name);
+  for (let i = 1; fs.existsSync(candidate); i += 1) {
+    candidate = path.join(dir, `${base} (${i})${ext}`);
+  }
+  return candidate;
+}
 
 /**
  * 从一个 URL 里取出 origin（`http://127.0.0.1:18080`）。取不出来返回 null。
@@ -181,7 +223,19 @@ class ShellWindow {
     this.win.webContents.on('page-title-updated', () => this._quietTaskbar());
 
     this.win.loadFile(path.join(__dirname, '..', 'renderer', 'panel.html'));
-    this.win.once('ready-to-show', () => this.win.show());
+    this.win.once('ready-to-show', () => {
+      this.win.show();
+      // 窗口开出来的时候就不在前台（少见，但不是不可能）：`blur` 不会为
+      //   一次从来没发生过的失焦补发一次，这里自己补上。
+      if (!this.win.isFocused()) this._armQuietLoop();
+    });
+
+    // 那盏灯在窗口后台期间由页面反复点亮，而点亮它的那一步不产生任何
+    //   webContents 事件（见 `_quietTaskbar`）。所以失焦期间按固定节拍灭，
+    //   回到前台就停：看着窗口的时候一盏灯都不该灭，也不该白花调用。
+    this.win.on('blur', () => this._armQuietLoop());
+    this.win.on('focus', () => { this._disarmQuietLoop(); this._quietTaskbar(); });
+    this.win.on('closed', () => this._disarmQuietLoop());
 
     /**
      * 窗口里现在有几块界面：槽 → { view, origin, partition }。
@@ -247,6 +301,14 @@ class ShellWindow {
      */
     this._hover = { side: null, pinned: false };
     this._cursorTimer = null;
+    /** 失焦期间那个灭灯的计时器（见 `_armQuietLoop`）。null = 不在跑。 */
+    this._quietTimer = null;
+    /** 已经挂过下载监听的那些 session（同一个分区只挂一次）。 */
+    this._downloadSessions = new Set();
+    /** 正在跑的几个下载。它们分享同一颗任务栏进度条。 */
+    this._downloading = 0;
+    /** 重连转圈开着吗（`setBusy`）。下载结束时靠它决定要不要把灯转回原样。 */
+    this._busy = false;
     // 正被我们自己拆掉的那些视图（见 _destroySurface / render-process-gone）。
     // 用 Set 而不是一个布尔：多块视图时，甲块在被拆不该让乙块的崩溃报告被吞掉。
     this._destroying = new Set();
@@ -395,6 +457,8 @@ class ShellWindow {
   }
 
   _wireSurface(wc, slot) {
+    // 下载是这一整块页面共用的：同一个分区只挂一次（见 `_wireDownloads`）。
+    this._wireDownloads(wc.session);
     // 锁死导航：点外链不能把整个界面顶掉（而窗口里没有后退按钮）。
     // 用 `s.origin` 现取而不是捕获参数 —— 隧道换端口后 origin 会变。
     const originOfSlot = () => {
@@ -1102,8 +1166,75 @@ class ShellWindow {
   /** 任务栏进度条 —— 重连时转圈，不占内容区。 */
   setBusy(busy) {
     if (this.win.isDestroyed()) return;
+    this._busy = Boolean(busy);
+    // 有下载在跑时这颗进度条归它：重连的转圈不能把下载的百分比盖掉。
+    //   下载结束时会按 `_busy` 把这一格恢复。
+    if (this._downloading > 0) return;
     if (busy) this.win.setProgressBar(2);
     else this.win.setProgressBar(-1);
+  }
+
+  // ── 下载 ────────────────────────────────────────────────────────────────
+  /**
+   * 接管插件页面的下载。
+   *
+   * 不接管就是 Chromium 默认那一套：每下一个文件弹一次保存对话框，成败由
+   *   那个框决定，而失败时 Electron 这侧一个字都不说 —— 页面上就是安静地
+   *   卡住，下载按钮再也点不动，只能重载窗口（用户 2026-12-01）。在框里选到
+   *   「文档」「桌面」「下载」这些位置的根还会被系统拒绝，报一句权限不足。
+   *
+   * 现在统一落到系统的下载目录，重名加序号。用户不用在对话框里挑路径，也就
+   *   碰不到那些位置；进度接到任务栏那颗进度条上，完成与失败各发一条系统
+   *   通知，保存路径写在里面。
+   *
+   * 同一个分区只挂一次：`_wireSurface` 对每一块视图都会调到，而同一个
+   *   partition 的 session 是同一个对象（Electron 会缓存）。
+   */
+  _wireDownloads(ses) {
+    if (!ses || typeof ses.on !== 'function') return;
+    if (this._downloadSessions.has(ses)) return;
+    this._downloadSessions.add(ses);
+    ses.on('will-download', (_event, item) => {
+      if (!item || typeof item.setSavePath !== 'function') return;
+      item.setSavePath(uniqueDownloadPath(app.getPath('downloads'),
+        safeDownloadName(item.getFilename())));
+      this._trackDownload(item);
+    });
+  }
+
+  /** 跟一个下载的进度与结局。 */
+  _trackDownload(item) {
+    this._downloading += 1;
+    const total = item.getTotalBytes();
+    item.on('updated', (_e, state) => {
+      if (state !== 'progressing' || this.win.isDestroyed()) return;
+      if (total > 0) this.win.setProgressBar(item.getReceivedBytes() / total);
+    });
+    item.once('done', (_e, state) => {
+      this._downloading = Math.max(0, this._downloading - 1);
+      if (!this.win.isDestroyed() && this._downloading === 0) {
+        // 下载占用的那一格还回去：重连转着就转回去，否则清掉。
+        if (this._busy) this.win.setProgressBar(2);
+        else this.win.setProgressBar(-1);
+      }
+      if (this.win.isDestroyed()) return;
+      const dest = item.getSavePath();
+      if (state === 'completed') this._notify('下载完成', dest);
+      else if (state === 'cancelled') this._notify('下载已取消', dest);
+      else this._notify('下载失败', '传输中断。可以再点一次下载重试。');
+    });
+  }
+
+  /**
+   * 一条系统通知。失败不冒泡 —— 系统没有通知服务不是用户要处理的事，
+   *   而下载本身已经完成了。
+   */
+  _notify(title, body) {
+    try {
+      if (Notification.isSupported()) new Notification({ title, body }).show();
+    } catch {
+      // 尽力而为。
+    }
   }
 
   /**
@@ -1111,12 +1242,33 @@ class ShellWindow {
    *
    * 它由页面请求用户注意力触发（`window.focus()`、通知），Electron 把它接到
    *   `flashFrame(true)` 上 —— 不调这一下，闪烁会一直持续到窗口获得焦点。
-   * 插件页面每次刷新都会请求一次，而 code-server、Notebook 那类页面几乎时刻
-   *   在刷新，于是任务栏一直在闪（用户 2026-11-03）。
    * 只灭这一颗灯，页面自己的行为一个字都不动。
+   *
+   * 有两条来路，得两条都堵：
+   *   一、页面加载、导航、换标题各请求一次 —— 那些有事件，挂在
+   *       `_wireSurface` 与构造函数的落点上（2026-11-03 修的）。
+   *   二、页面在自己的定时器里反复请求 —— 那一步不产生任何 webContents
+   *       事件，事件钩子一个都碰不到它。这一条靠 `_armQuietLoop` 在失焦
+   *       期间按节拍灭（2026-12-01 用户报的还是闪，就是这一条）。
    */
   _quietTaskbar() {
     if (!this.win.isDestroyed()) this.win.flashFrame(false);
+  }
+
+  /**
+   * 开始按节拍灭灯。只在窗口失焦时跑，同一时刻最多一个计时器。
+   */
+  _armQuietLoop() {
+    if (this._quietTimer) return;
+    this._quietTimer = setInterval(() => this._quietTaskbar(), QUIET_POLL_MS);
+    // 用例进程会因为这个 interval 退不出去 —— 它与"更新检查"那边同一条纪律。
+    if (typeof this._quietTimer.unref === 'function') this._quietTimer.unref();
+  }
+
+  _disarmQuietLoop() {
+    if (!this._quietTimer) return;
+    clearInterval(this._quietTimer);
+    this._quietTimer = null;
   }
 
   // ── 关闭 ────────────────────────────────────────────────────────────────

@@ -50,6 +50,17 @@ function blockOf(key) {
   return end === -1 ? rest : rest.slice(0, end + key.length + 1);
 }
 
+test('Windows 通知的 AppUserModelID 与打包配置的 appId 逐字相同', () => {
+  // 两边不一致时通知会安静地不出现 —— 而下载完成那条正是这样发出去的
+  //   （见 src/main/windows.js 的 `_notify`）。
+  const m = /^appId:\s*(\S+)\s*$/m.exec(yml);
+  assert.ok(m, 'electron-builder.yml 里未找到 appId');
+  const src = fs.readFileSync(path.join(SRC, 'main', 'index.js'), 'utf8');
+  const set = /setAppUserModelId\('([^']+)'\)/.exec(src);
+  assert.ok(set, 'index.js 里要调 setAppUserModelId：Windows 的系统通知认它');
+  assert.equal(set[1], m[1], '两处必须逐字相同');
+});
+
 test('假站点那几个模块全部排除在安装包之外', () => {
   const block = blockOf('files');
   assert.ok(block, 'electron-builder.yml 里未找到 files 段 —— 这条判据失去目标');
