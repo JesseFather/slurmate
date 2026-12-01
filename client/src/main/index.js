@@ -76,6 +76,7 @@ const { gresLabel, gresText } = require('./gres.js');
 const { jobText } = require('./jobstate.js');
 const { sessionStateText } = require('./sessionstate.js');
 const { ShellWindow } = require('./windows.js');
+const fsAccess = require('./fs-access.js');
 const { installMenu, attachKeyGuard } = require('./shortcuts.js');
 const weblogin = require('./weblogin.js');
 const updates = require('./updates.js');
@@ -5242,6 +5243,12 @@ function armUpdateCheck() {
 
 // ── IPC ─────────────────────────────────────────────────────────────────────
 function registerIpc() {
+  // 插件页面的目录选择：句柄与写入都由主进程管，页面只拿到一串句柄号
+  //   （见 fs-access.js 与 preload/fsaccess.js）。
+  fsAccess.install(ipcMain, {
+    parent: () => (win && win.win && !win.win.isDestroyed() ? win.win : null),
+  });
+
   const send = (ch, fn) => ipcMain.handle(ch, async (_e, ...args) => {
     try { return await fn(...args); }
     catch (e) { return { ok: false, error: e.message }; }

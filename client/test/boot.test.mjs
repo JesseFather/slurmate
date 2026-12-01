@@ -4980,6 +4980,17 @@ test('插件页面的下载：弹保存框并预填下载目录，进度上任�
   assert.equal(calls.notifications.at(-1).title, '下载失败');
   assert.match(calls.notifications.at(-1).body, /重试/);
 
+  // 文件夹下载不走普通下载，走页面的 showDirectoryPicker；那一层接在
+  //   真实模式的 preload 上（见 src/preload/fsaccess.js）。这里守两行：
+  //   视图装的是它，它接的是那个接口。
+  const mainDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+  assert.match(fs.readFileSync(path.join(mainDir, 'main', 'windows.js'), 'utf8'),
+    /demo \? 'demo\.js' : 'fsaccess\.js'/,
+    '真实模式的插件视图要装 fsaccess.js，否则文件夹下载仍然静默失败');
+  const pre = fs.readFileSync(path.join(mainDir, 'preload', 'fsaccess.js'), 'utf8');
+  assert.match(pre, /executeInMainWorld/);
+  assert.match(pre, /showDirectoryPicker/);
+
   // 这一条不该把进度条留给后面的用例。
   w.setBusy(false);
 });
