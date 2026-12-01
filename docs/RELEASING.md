@@ -25,7 +25,7 @@ tag 里的是发布标识：正式版就是协议版本，预览版在它后面�
 | 类型 | tag | 例 |
 |---|---|---|
 | 正式版 | `v<版本>` | `v0.39` |
-| 预览版 | `v<版本>-<后缀>` | `v0.39-rc2` |
+| 预览版 | `v<版本>-<后缀>` | `v0.39-rc3` |
 
 同一个版本可以有多个预览版。两类 tag 都先落成一个 draft Release，审过再公开。
 
@@ -92,7 +92,7 @@ git push origin <分支>
 
 ```bash
 git tag v0.39          # 正式版
-git tag v0.39-rc2      # 预览版
+git tag v0.39-rc3      # 预览版
 git push origin v0.39
 ```
 
@@ -117,7 +117,8 @@ tag 推上去之后 `release.yml` 开始跑。
 打开 Releases 页面上的 draft，逐项确认：
 
 - 客户端五个扩展名、站点包、打包器都在；
-- release notes 由发布者手写；
+- release notes 由发布者手写，只写用户能感知的变化；不列安装包清单，
+  也不写测试条数与检查器结果；
 - 预览版的 `prerelease` 已勾上；
 - 点 Publish。
 
