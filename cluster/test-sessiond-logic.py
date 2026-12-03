@@ -14229,6 +14229,191 @@ exit 0
           and "submit.any_partition" in _cap_d["caps"],
           repr(_cap_d.get("caps")))
 
+    section("37. 管理面：全站会话、连接与按会话结束")
+    _adm = _mkd(startup_grace_seconds=0)
+    _adm.nft, _adm.slurm = _NftRec(), _RelSlurm()
+    _adm.audit = lambda *_a, **_k: None
+    _add(_adm, "s-adm1", job_id="7301", uid=UID)
+    _add(_adm, "s-adm2", job_id="7302", uid=1000)
+    _add(_adm, "s-adm3", job_id="7303", uid=1000)
+    _add(_adm, "s-adm4", state=mod.ST_RESERVED, uid=1000)
+    _add(_adm, "s-adm5", job_id="7305", uid=2000)
+
+    _not_root = 1 if UID != 1 else 2
+    for _op in ("admin_sessions", "admin_conns"):
+        _deny = _adm.dispatch(_not_root, os.getgid(), {"op": _op})
+        check("非 root 调 `%s` 被拒（管理面是 root 专属的门）" % _op,
+              _deny.get("ok") is False and _deny.get("code") == 4
+              and (_deny.get("error") or {}).get("kind") == "forbidden",
+              str(_deny))
+    _deny_stop = _adm.dispatch(_not_root, os.getgid(),
+                               {"op": "admin_stop", "session_id": "s-adm1"})
+    check("非 root 调 `admin_stop` 被拒（它会结束别人的作业）",
+          _deny_stop.get("ok") is False and _deny_stop.get("code") == 4
+          and (_deny_stop.get("error") or {}).get("kind") == "forbidden",
+          str(_deny_stop))
+
+    _all = _adm.dispatch(0, os.getgid(),
+                         {"op": "admin_sessions"})["data"]["sessions"]
+    check("root 能看到所有用户的会话，每行带 uid 与 NSS 里的用户名",
+          {s["session_id"] for s in _all}
+          == {"s-adm1", "s-adm2", "s-adm3", "s-adm4", "s-adm5"}
+          and all("uid" in s and "user" in s for s in _all),
+          str([(s.get("session_id"), s.get("uid"), s.get("user"))
+               for s in _all]))
+    check("管理列表里没有口令（与用户自己的 `list` 同一份 `session_view`）",
+          all("auth_password" not in s for s in _all))
+    _one = _adm.dispatch(0, os.getgid(),
+                         {"op": "admin_sessions",
+                          "uid": 1000})["data"]["sessions"]
+    check("按 uid 过滤只给这个用户的会话",
+          len(_one) == 3 and all(s["uid"] == 1000 for s in _one),
+          str([s["session_id"] for s in _one]))
+
+    # 单条结束：只动目标
+    _adm.slurm.cancels = []
+    _stop1 = _adm.dispatch(0, os.getgid(),
+                           {"op": "admin_stop", "session_id": "s-adm1"})
+    check("按会话结束：只发这一条的 scancel，理由记 admin_stop",
+          _adm.slurm.cancels == [("7301", "admin_stop")]
+          and _adm.store.get("s-adm1")["state"] == mod.ST_RELEASING,
+          "%r / %s" % (_adm.slurm.cancels,
+                       _adm.store.get("s-adm1")["state"]))
+    check("其余会话一条都没动",
+          _adm.store.get("s-adm2")["state"] == mod.ST_ENROLLED
+          and _adm.store.get("s-adm3")["state"] == mod.ST_ENROLLED
+          and _adm.store.get("s-adm4")["state"] == mod.ST_RESERVED
+          and _adm.store.get("s-adm5")["state"] == mod.ST_ENROLLED)
+    check("回包只报目标，剩余条数是全站占用中的条数",
+          _stop1["data"]["target"] == {"session_id": "s-adm1"}
+          and len(_stop1["data"]["stopped"]) == 1
+          and _stop1["data"]["remaining"] == 5,
+          str(_stop1.get("data")))
+
+    # 按用户结束：只动这个用户；占位记录走 expired
+    _adm.slurm.cancels = []
+    _stop2 = _adm.dispatch(0, os.getgid(), {"op": "admin_stop", "uid": 1000})
+    check("按用户结束：该用户两条作业各发一次 scancel",
+          _adm.slurm.cancels == [("7302", "admin_stop"),
+                                 ("7303", "admin_stop")],
+          repr(_adm.slurm.cancels))
+    check("该用户占位记录（没有作业号）走同一个释放入口，终态 expired",
+          _adm.store.get("s-adm4")["state"] == mod.ST_RELEASING
+          and _adm.store.get("s-adm4")["final_state"] == mod.ST_EXPIRED,
+          str(_adm.store.get("s-adm4")))
+    check("其他用户那条没有被连坐",
+          _adm.store.get("s-adm5")["state"] == mod.ST_ENROLLED
+          and len(_stop2["data"]["stopped"]) == 2
+          and len(_stop2["data"]["expired"]) == 1,
+          str(_stop2.get("data")))
+
+    _bad_both = _adm.dispatch(0, os.getgid(),
+                              {"op": "admin_stop", "session_id": "s-adm2",
+                               "uid": 1000})
+    check("两个目标同时给被拒（回包说不清做的是哪一件）",
+          _bad_both.get("code") == 2
+          and (_bad_both.get("error") or {}).get("kind") == "bad_request",
+          str(_bad_both))
+    _bad_none = _adm.dispatch(0, os.getgid(), {"op": "admin_stop"})
+    check("两个目标都不给同样被拒",
+          _bad_none.get("code") == 2
+          and (_bad_none.get("error") or {}).get("kind") == "bad_request",
+          str(_bad_none))
+    _bad_missing = _adm.dispatch(0, os.getgid(),
+                                 {"op": "admin_stop", "session_id": "nope"})
+    check("不存在的会话回 not_found",
+          _bad_missing.get("code") == 3, str(_bad_missing))
+
+    # 连接列表：此刻挂着的两条（a 端关掉之前读）
+    _c1, _conn1 = _pair(_adm, uid=UID)
+    _c2, _conn2 = _pair(_adm, uid=1000)
+    _conn1.client_name = "laptop-a"
+    _conn2.client_name = "desk-b"
+    _conns = _adm.dispatch(0, os.getgid(),
+                           {"op": "admin_conns"})["data"]["conns"]
+    check("root 看到此刻两条连接：uid、客户端名、连接时长都有",
+          len(_conns) == 2
+          and {c["uid"] for c in _conns} == {UID, 1000}
+          and {c["client_name"] for c in _conns} == {"laptop-a", "desk-b"}
+          and all(c["connected_seconds"] >= 0 for c in _conns),
+          str(_conns))
+    _c1.close()
+    _c2.close()
+
+    # doctor 的口子：规则名里带着别人的 uid。普通用户只报条数，root 看全。
+    class _DoctorNft(object):
+        bin = "nft"
+
+        def __init__(self, rule_names):
+            self._names = list(rule_names)
+
+        def session_rules(self):
+            return {n: ("192.0.2.11", 40001) for n in self._names}
+
+        def table_exists(self):
+            return True
+
+        def comment_for(self, uid, job_id, port, service_plugin=None):
+            base = "slurmate-sess-%d-%s-%s" % (uid, job_id, port)
+            return base + ("-" + service_plugin if service_plugin else "")
+
+        def all_comments(self):
+            return list(self._names)
+
+    _d_doc = _mkd(startup_grace_seconds=0)
+    _d_doc.nft = _DoctorNft(["slurmate-sess-1001-12345-40001"])
+    _d_doc.slurm = _RelSlurm()
+    _d_doc.audit = lambda *_a, **_k: None
+    _real_rc_doc = mod.run_cmd
+    mod.run_cmd = lambda *_a, **_k: (1, "", "")
+    try:
+        _doc_user = _d_doc.op_doctor(_not_root)["data"]["problems"]
+        _doc_root = _d_doc.op_doctor(0)["data"]["problems"]
+    finally:
+        mod.run_cmd = _real_rc_doc
+    _u_text = " ".join(p["detail"] for p in _doc_user)
+    _r_text = " ".join(p["detail"] for p in _doc_root)
+    check("普通用户跑 doctor：报「有几条规则不一致」，但不列别人的规则名",
+          "slurmate-sess-" not in _u_text and "1 条" in _u_text, _u_text)
+    check("root 跑 doctor：照旧看得到具体的规则名（排查要用）",
+          "slurmate-sess-1001-12345-40001" in _r_text, _r_text)
+
+    # CLI：组与子命令在，发出去的 op 与参数是对的
+    _cli_adm = load_cli()
+    _ap_adm = _cli_adm.build_parser()
+    _adm_p = _ap_adm._subparsers._group_actions[0].choices.get("admin")
+    check("CLI 有 `admin` 组", _adm_p is not None)
+    _adm_verbs = [a for a in _adm_p._subparsers._group_actions][0].choices
+    check("`admin` 的三个子命令是 sessions / conns / stop",
+          set(_adm_verbs) == {"sessions", "conns", "stop"},
+          str(sorted(_adm_verbs)))
+    _sent_adm = {}
+    _real_os_adm = _cli_adm.os
+    _real_call_adm = _cli_adm.call
+    _cli_adm.os = type("OS", (), {"geteuid": staticmethod(lambda: 0)})
+    _cli_adm.call = lambda req, want_json=False, timeout=40.0: (
+        _sent_adm.update(req) or
+        {"ok": True, "data": {"stopped": [], "expired": [],
+                              "remaining": 0, "target": {}}})
+    try:
+        _cli_adm.cmd_admin_stop(
+            type("A", (), {"session": "s-1", "user": None, "json": False})())
+        _by_sid = dict(_sent_adm)
+        _sent_adm.clear()
+        _cli_adm.cmd_admin_stop(
+            type("A", (), {"session": None, "user": str(UID),
+                           "json": False})())
+        _by_uid = dict(_sent_adm)
+    finally:
+        _cli_adm.os = _real_os_adm
+        _cli_adm.call = _real_call_adm
+    check("`admin stop --session` 发 session_id，`--user` 解析成 uid",
+          _by_sid.get("op") == "admin_stop"
+          and _by_sid.get("session_id") == "s-1"
+          and _by_uid.get("op") == "admin_stop"
+          and _by_uid.get("uid") == UID,
+          "%r / %r" % (_by_sid, _by_uid))
+
     # ── 汇总前的核账：源码里有几节，就真的跑了几节 ──────────────────────
     #
     # 没有这一条时，汇总只判 `FAIL == 0`：中间有整节没跑（异常被某个 `with`

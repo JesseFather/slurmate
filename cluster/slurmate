@@ -43,6 +43,7 @@ import argparse
 import fcntl
 import json
 import os
+import pwd
 import selectors
 import socket
 import subprocess
@@ -1521,6 +1522,113 @@ def cmd_list(args):
     return 0
 
 
+def _human_span(sec):
+    """秒数说成人话。管理面报"连了多久"与"最后心跳"要用。"""
+    sec = max(0, int(sec))
+    if sec < 60:
+        return "%d 秒" % sec
+    if sec < 3600:
+        return "%d 分钟" % (sec // 60)
+    if sec < 86400:
+        return "%d 小时" % (sec // 3600)
+    return "%d 天" % (sec // 86400)
+
+
+def _ago(ts):
+    if not ts:
+        return "-"
+    return _human_span(time.time() - ts) + "前"
+
+
+def _uid_of(text):
+    """用户名或 uid 文本 → uid。找不到返回 None，由调用方说清是哪一种。"""
+    t = str(text).strip()
+    if t.isdigit():
+        return int(t)
+    try:
+        return pwd.getpwnam(t).pw_uid
+    except KeyError:
+        return None
+
+
+def cmd_admin_sessions(args):
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin sessions")
+    req = {"op": "admin_sessions"}
+    if args.user:
+        uid = _uid_of(args.user)
+        if uid is None:
+            return _error("未找到用户 %s" % args.user)
+        req["uid"] = uid
+    r = call(req, args.json)
+    if isinstance(r, int):
+        return r
+    rows = r["data"]["sessions"]
+    if not rows:
+        print("（没有占用中的会话）")
+        return 0
+    print("%-12s %-6s %-20s %-8s %-10s %-10s %-6s %-16s %-16s %s"
+          % ("用户", "uid", "会话 ID", "作业", "状态", "节点", "端口",
+             "插件", "看护者", "最后心跳"))
+    print("-" * 118)
+    for s in rows:
+        print("%-12s %-6s %-20s %-8s %-10s %-10s %-6s %-16s %-16s %s"
+              % (s.get("user") or "-", s.get("uid"),
+                 s.get("session_id"), s.get("job_id") or "-",
+                 human_state(s.get("state")), s.get("node") or "-",
+                 s.get("service_port") or "-",
+                 s.get("service_kind") or s.get("service_plugin") or "-",
+                 (s.get("keeper") or "-")[:16],
+                 _ago(s.get("last_hb_at"))))
+    return 0
+
+
+def cmd_admin_conns(args):
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin conns")
+    r = call({"op": "admin_conns"}, args.json)
+    if isinstance(r, int):
+        return r
+    rows = r["data"]["conns"]
+    if not rows:
+        print("（此刻没有连接）")
+        return 0
+    print("%-12s %-6s %-20s %-12s %s"
+          % ("用户", "uid", "客户端", "连接时长", "常驻"))
+    print("-" * 66)
+    for c in rows:
+        name = c.get("client_name") or c.get("client_id") or "-"
+        print("%-12s %-6s %-20s %-12s %s"
+              % (c.get("user") or "-", c.get("uid"), name[:20],
+                 _human_span(c.get("connected_seconds") or 0),
+                 "是" if c.get("subscribed") else "否"))
+    return 0
+
+
+def cmd_admin_stop(args):
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin stop")
+    req = {"op": "admin_stop"}
+    if args.session:
+        req["session_id"] = args.session
+    else:
+        uid = _uid_of(args.user)
+        if uid is None:
+            return _error("未找到用户 %s" % args.user)
+        req["uid"] = uid
+    r = call(req, args.json)
+    if isinstance(r, int):
+        return r
+    d = r["data"]
+    print("已结束 %d 条会话（另有 %d 条占位记录作废）。"
+          % (len(d.get("stopped") or []), len(d.get("expired") or [])))
+    if d.get("cancel_failed"):
+        print("  另有 %d 条 scancel 没有发成功，作业自行结束后已释放。"
+              % len(d["cancel_failed"]))
+    print("本站仍有 %d 条占用中的会话。" % (d.get("remaining") or 0))
+    return 0
+
+
 def cmd_wait(args):
     """轮询直到会话登记完成（拿到隧道目标）或失败/超时。"""
     deadline = time.time() + args.timeout
@@ -1782,6 +1890,28 @@ def build_parser():
     add_service("reload", cmd_service_reload,
                 "自检 → 对齐派生物 → 热重载 → 等它报出接受还是拒绝",
                 config=True, needs_root=True)
+
+    # `admin` 是第三个管理动词组（要 root），与 `plugin`、`service` 同一条
+    # 理由：它管的是全站所有用户，不是某一次会话。普通用户的 `list` 只看得见
+    # 自己那几条，这个组是唯一跨用户的入口。
+    p = add("admin", None, "管理全站的会话与连接（要 root）")
+    asub = p.add_subparsers(dest="admin_cmd")
+
+    a = asub.add_parser("sessions", help="列出全站占用中的会话")
+    a.add_argument("--user", help="只看这个用户（用户名或 uid）")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_admin_sessions)
+
+    a = asub.add_parser("conns", help="列出此刻连着的客户端")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_admin_conns)
+
+    a = asub.add_parser("stop", help="结束一条会话，或一个用户的全部会话")
+    g = a.add_mutually_exclusive_group(required=True)
+    g.add_argument("--session", help="会话 ID")
+    g.add_argument("--user", help="用户名或 uid")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_admin_stop)
 
     p = add("whoami", cmd_whoami, "显示当前用户、计算账户与可用分区")
     p.add_argument("--json", action="store_true")
