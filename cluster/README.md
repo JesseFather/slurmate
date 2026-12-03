@@ -38,7 +38,7 @@ systemd 单元、只读自检脚本与这几份文档。
 
 | 命令 | 做什么 |
 |---|---|
-| `slurmate service status` | 看它有没有在跑、版本、配置有没有未生效的改动。不需要 root |
+| `slurmate service status` | 看它有没有在跑、版本、配置有没有未生效的改动。不需要 root；`--json` 给界面与脚本 |
 | `slurmate service check` | 跑守护进程的配置自检，退出码原样透传 |
 | `slurmate service start` | 自检 → 对齐派生物 → 启动 → 等它真的能应答 |
 | `slurmate service stop` | 关机式：取消本站全部会话 → 停服务 → 删 nft 表 |
@@ -54,6 +54,7 @@ systemd 单元、只读自检脚本与这几份文档。
 
 | 命令 | 做什么 |
 |---|---|
+| `sudo slurmate admin` | 全屏管理界面：会话、连接、服务、插件四页 |
 | `sudo slurmate admin sessions [--user 用户名或 uid]` | 列出全站占用中的会话：用户、作业、状态、节点、端口、插件、看护者、最后心跳 |
 | `sudo slurmate admin conns` | 列出此刻连着的客户端：用户、客户端名、连接时长 |
 | `sudo slurmate admin stop --session 会话 ID` | 结束一条会话 |

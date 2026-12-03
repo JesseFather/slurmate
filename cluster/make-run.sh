@@ -44,7 +44,7 @@ ROOT="$(cd "${SELF_DIR}/.." && pwd)"
 
 die() { echo "  [中止] $*" >&2; exit 1; }
 
-# 包里带什么：站点端那七个源文件（`install-base.sh` 的 SRC_FILES）＋它的文档
+# 包里带什么：站点端那八个源文件（`install-base.sh` 的 SRC_FILES）＋它的文档
 #   ＋环境自检脚本＋许可证。加一份就要在这里加一行，而这一行的用处是
 #   "发出去的东西有一份清单"，不是"顺手多带一份"。
 PAYLOAD=(
@@ -52,6 +52,7 @@ PAYLOAD=(
     cluster/slurmate-uninstall
     cluster/slurmate-sessiond
     cluster/slurmate
+    cluster/slurmate-tui
     cluster/nft-compare.py
     cluster/conf-merge.py
     cluster/run.sbatch

@@ -14414,6 +14414,90 @@ exit 0
           and _by_uid.get("uid") == UID,
           "%r / %r" % (_by_sid, _by_uid))
 
+    section("38. 管理界面（TUI）的纯逻辑：宽度、表格、过滤、提示")
+    def _load_tui_mod():
+        _path = os.path.join(HERE, "slurmate-tui")
+        _loader = importlib.machinery.SourceFileLoader("slurmate_tui", _path)
+        _spec = importlib.util.spec_from_loader("slurmate_tui", _loader)
+        _t = importlib.util.module_from_spec(_spec)
+        _loader.exec_module(_t)
+        return _t
+
+    _tui = _load_tui_mod()
+    check("中文按两列算，ASCII 一列，组合字符零列",
+          _tui.dwidth("会话") == 4
+          and _tui.dwidth("abc") == 3
+          and _tui.dwidth("a中b") == 4
+          and _tui.dwidth("é") == 1,
+          "%d / %d / %d" % (_tui.dwidth("会话"), _tui.dwidth("a中b"),
+                            _tui.dwidth("é")))
+    check("截断不切半个宽字符",
+          _tui.clip("abcdef", 3) == "abc"
+          and _tui.clip("中文", 3) == "中"
+          and _tui.clip("中文", 2) == "中",
+          "%r / %r" % (_tui.clip("中文", 3), _tui.clip("中文", 2)))
+    check("补齐到指定列数（宽字符也算对）",
+          _tui.dwidth(_tui.pad("中", 5)) == 5
+          and _tui.pad("中", 5) == "中   ",
+          repr(_tui.pad("中", 5)))
+    _row = _tui.table_row(["用户", "uid", "作业"], [8, 5, 6])
+    check("表格行的每一格占满列宽（列与列对得齐）",
+          _tui.dwidth(_row) == 8 + 5 + 6 + 4, repr(_row))
+
+    _rows = [{"user": "alice", "uid": 1001, "job_id": 12345,
+              "state": "enrolled", "node": "node01",
+              "service_kind": "web"},
+             {"user": "bob", "uid": 1002, "job_id": 12346,
+              "state": "suspect", "node": "node02",
+              "service_kind": "rstudio"}]
+    check("过滤按用户、作业、状态、节点、插件都能命中",
+          [s["user"] for s in _tui.filter_sessions(_rows, "alice")] == ["alice"]
+          and [s["user"] for s in _tui.filter_sessions(_rows, "12346")] == ["bob"]
+          and [s["user"] for s in _tui.filter_sessions(_rows,
+                                                       "suspect")] == ["bob"]
+          and len(_tui.filter_sessions(_rows, "")) == 2,
+          str([s["user"] for s in _tui.filter_sessions(_rows, "node0")]))
+
+    _p = _tui.Prompt("confirm", "结束？", action=("stop_session", "s-1"))
+    check("确认提示：y 接受、其它键不动",
+          _p.key(ord("x")) == ("open", None)
+          and _p.key(ord("y")) == ("done", ("stop_session", "s-1")))
+    _p2 = _tui.Prompt("confirm", "结束？", action=("stop_session", "s-1"))
+    check("确认提示：n 是取消，结果为空",
+          _p2.key(ord("n")) == ("cancel", None))
+    _p3 = _tui.Prompt("input", "路径：")
+    _p3.key(ord("a"))
+    _p3.key(ord("b"))
+    _p3.key(127)
+    _p3.key(ord("c"))
+    check("输入提示：退格删一个字符，回车交回缓冲区",
+          _p3.key(10) == ("done", "ac"), repr(_p3.buffer))
+
+    def _ok_runner(args, timeout=0):
+        return 0, json.dumps({"sessions": [{"user": "alice"}]}), ""
+
+    _d = _tui.load_json(_ok_runner, ["admin", "sessions"])
+    check("数据读取：给命令补上 `--json` 并解析输出",
+          _d["sessions"][0]["user"] == "alice")
+
+    def _bad_runner(args, timeout=0):
+        return 4, "", "只有 root 能查看全部会话"
+
+    try:
+        _tui.load_json(_bad_runner, ["admin", "sessions"])
+        _raised = False
+    except _tui.ScreenError:
+        _raised = True
+    check("数据读取失败时抛出界面能显示的那句话", _raised)
+
+    _ap_tui = _cli_adm.build_parser()
+    _args_tui = _ap_tui.parse_args(["admin"])
+    check("`slurmate admin` 默认进管理界面",
+          _args_tui.func is _cli_adm.cmd_admin_tui)
+    _args_plain = _ap_tui.parse_args(["admin", "sessions"])
+    check("`slurmate admin sessions` 仍然走纯文本子命令",
+          _args_plain.func is not _cli_adm.cmd_admin_tui)
+
     # ── 汇总前的核账：源码里有几节，就真的跑了几节 ──────────────────────
     #
     # 没有这一条时，汇总只判 `FAIL == 0`：中间有整节没跑（异常被某个 `with`

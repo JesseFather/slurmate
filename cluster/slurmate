@@ -41,6 +41,8 @@ slurmate — Slurmate 用户态 CLI
 
 import argparse
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pwd
@@ -433,6 +435,12 @@ def cmd_service_status(args):
     """systemd 的状态 + 守护进程自己的状态。只读，不需要 root。"""
     state = service_state()
     data = _service_status_data()
+    if getattr(args, "json", False):
+        # 查询本身成功就返回 0：未运行与不应答是两种可判定的状态，放在字段里，
+        #   而不是让调用方从退出码反推。界面与脚本都能直接读。
+        print(json.dumps({"systemd": state, "daemon": data},
+                         ensure_ascii=False))
+        return EXIT_OK
     if data is None:
         if state == "active":
             if args.quiet:
@@ -1551,6 +1559,28 @@ def _uid_of(text):
         return None
 
 
+def cmd_admin_tui(args):
+    """不带子命令时进全屏界面。界面本体在同目录的 `slurmate-tui`。
+
+    单独一个文件而不是塞在这里：curses 的绘制与事件循环与协议 CLI 是两件
+    事，混在一起之后，脚本调用 `slurmate rpc` 也要先 import 一整套界面代码。
+    界面只通过子进程调用本 CLI，不复制任何判据。
+    """
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return _error("管理界面要在终端里打开。脚本里用 `slurmate admin sessions`。")
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        "slurmate-tui")
+    if not os.path.isfile(path):
+        return _error("未找到管理界面文件 %s。站点包不完整，重新部署一次。" % path)
+    loader = importlib.machinery.SourceFileLoader("slurmate_tui", path)
+    spec = importlib.util.spec_from_loader("slurmate_tui", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod.run(os.path.realpath(__file__), human_state, _human_span)
+
+
 def cmd_admin_sessions(args):
     if os.geteuid() != 0:
         return _error("这一步要 root：sudo slurmate admin sessions")
@@ -1868,6 +1898,9 @@ def build_parser():
         if name == "status":
             sp.add_argument("--quiet", action="store_true",
                             help="只打一行结论")
+            sp.add_argument("--json", action="store_true",
+                            help="输出 {systemd, daemon} 两个字段；查询本身成功"
+                                 "就是 0，未运行不当作错误")
         if needs_root:
             sp.add_argument("--quiet", action="store_true",
                             help="只打结论行与错误")
@@ -1894,7 +1927,7 @@ def build_parser():
     # `admin` 是第三个管理动词组（要 root），与 `plugin`、`service` 同一条
     # 理由：它管的是全站所有用户，不是某一次会话。普通用户的 `list` 只看得见
     # 自己那几条，这个组是唯一跨用户的入口。
-    p = add("admin", None, "管理全站的会话与连接（要 root）")
+    p = add("admin", cmd_admin_tui, "管理全站的会话与连接（要 root）")
     asub = p.add_subparsers(dest="admin_cmd")
 
     a = asub.add_parser("sessions", help="列出全站占用中的会话")
