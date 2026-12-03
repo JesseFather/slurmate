@@ -58,14 +58,14 @@ import time
 #
 # 第四处（package-lock）最容易漏：`npm ci` 不比较 lock 里根那个 version 字段，
 # 它停在旧值也没人会发现。
-VERSION = "0.39"
+VERSION = "0.40"
 # 发布标识：这一份包是哪一次发出来的。`--version` 报它，站点包名用它。
 #   形状是 `VERSION` 后面跟可选的 `-<后缀>`；正式版没有后缀，那时它与
 #   `VERSION` 逐字相同。它不是协议版本：`ping` 报的仍是 `VERSION`，
 #   因为 rc 与正式版之间的协议完全一样，说成不同反而会让两端判得不对。
 #   后缀与 `cluster/slurmate-sessiond` 的那一行必须相同，由
 #   .github/workflows/checks.yml 断言。
-RELEASE = "0.39"
+RELEASE = "0.40-rc1"
 DEFAULT_SOCKET = "/run/slurmate-session/ctl.sock"
 DEFAULT_SESSIOND = "/usr/local/sbin/slurmate-sessiond"
 # systemd 单元的名字。与 `cluster/slurmate-sessiond.service` 的 `[Unit]` 与
@@ -1036,21 +1036,7 @@ def _human_bytes(n):
         n /= 1024.0
 
 
-def human_state(state, short=False):
-    if short:
-        # 界面表格的列宽有限，长句会挤掉别的列。短名只换说法，不换判据：
-        #   两个视图都从同一张表来，谁的语义都不多一个。
-        return {
-            "reserved": "已分配",
-            "submitted": "已提交",
-            "enrolled": "运行中",
-            "suspect": "连接中断",
-            "orphaned": "异常退出",
-            "releasing": "释放中",
-            "released": "已结束",
-            "rejected": "已拒绝",
-            "expired": "已过期",
-        }.get(state, state)
+def human_state(state):
     return {
         "reserved": "已分配端口",
         "submitted": "已提交，等待调度",
@@ -1058,6 +1044,25 @@ def human_state(state, short=False):
         "suspect": "连接中断（作业仍在运行）",
         "orphaned": "判定异常退出，正在释放",
         "releasing": "正在释放",
+        "released": "已结束",
+        "rejected": "已拒绝",
+        "expired": "已过期",
+    }.get(state, state)
+
+
+def human_state_short(state):
+    """终端界面表格用的短名。列宽有限，长句会挤掉别的列。
+
+    只换说法，不换判据。它与 `human_state()` 必须覆盖同一组状态；多一个
+    或少一个都只是显示得不好，不影响任何行为。
+    """
+    return {
+        "reserved": "已分配",
+        "submitted": "已提交",
+        "enrolled": "运行中",
+        "suspect": "连接中断",
+        "orphaned": "异常退出",
+        "releasing": "释放中",
         "released": "已结束",
         "rejected": "已拒绝",
         "expired": "已过期",
@@ -1592,8 +1597,7 @@ def cmd_admin_tui(args):
     spec = importlib.util.spec_from_loader("slurmate_tui", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
-    return mod.run(os.path.realpath(__file__),
-                   lambda s: human_state(s, short=True), _human_span)
+    return mod.run(os.path.realpath(__file__), human_state_short, _human_span)
 
 
 def cmd_admin_sessions(args):

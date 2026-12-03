@@ -14497,9 +14497,12 @@ exit 0
     _args_plain = _ap_tui.parse_args(["admin", "sessions"])
     check("`slurmate admin sessions` 仍然走纯文本子命令",
           _args_plain.func is not _cli_adm.cmd_admin_tui)
-    check("状态短名与长名来自同一张表（表格列宽不够时用短的）",
-          _cli_adm.human_state("enrolled", short=True) == "运行中"
-          and _cli_adm.human_state("suspect", short=True) == "连接中断"
+    _states = ("reserved", "submitted", "enrolled", "suspect", "orphaned",
+               "releasing", "released", "rejected", "expired")
+    check("状态短名与长名覆盖同一组状态（界面表格用短名）",
+          all(_cli_adm.human_state_short(s) != s
+              and _cli_adm.human_state(s) != s for s in _states)
+          and _cli_adm.human_state_short("suspect") == "连接中断"
           and _cli_adm.human_state("suspect") == "连接中断（作业仍在运行）",
           _cli_adm.human_state("suspect"))
 
