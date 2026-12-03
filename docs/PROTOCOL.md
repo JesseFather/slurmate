@@ -17,7 +17,7 @@
 
 `cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.40`，而
 `client/package.json` 与 `client/package-lock.json` 的 `version` 是三段
-（`0.40.0-rc1`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
+（`0.40.0-rc2`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
 它，两段会被当场拒掉（`Invalid version`）。协议版本 = 包版本的前两段，断言比的
 就是这四处的前两段。
 
