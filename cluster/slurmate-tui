@@ -48,6 +48,9 @@ import unicodedata
 PAGE_SESSIONS, PAGE_CONNS, PAGE_SERVICE, PAGE_PLUGINS = range(4)
 PAGE_NAMES = ("会话", "连接", "服务", "插件")
 REFRESH_SECONDS = 3.0
+# 状态提示自己消失之前停多久。它单独占一行（底部提示行的上面一行），
+# 不与操作提示抢同一行：刷新之后用户最需要看的就是"接下来按什么"。
+STATUS_SECONDS = 6.0
 
 # 颜色对的名字。初始化失败时（终端不支持颜色）全部退回默认。
 C_TITLE, C_OK, C_WARN, C_ERR, C_DIM, C_SEL = 1, 2, 3, 4, 5, 6
@@ -123,13 +126,31 @@ class Runner(object):
 
 
 def load_json(runner, args, timeout=20.0):
+    """跑一条 `--json` 子命令，交回它真正的那份数据。
+
+    RPC 子命令的 `--json` 输出是整份应答（`{"ok": true, "data": {...}}`），
+    真正的数据在 `data` 下面；`service status --json` 是这一页自己定的扁平
+    形状，没有 `ok` 键。所以约定是：有 `ok` 键就按应答读，没有就原样交回。
+
+    失败时 `call()` 也输出 JSON（错误在 `error.detail`），而退出码非零：
+    所以先看 JSON 里的错误，再退回 stderr —— 否则界面上会显示一整段 JSON。
+    """
     rc, out, err = runner(list(args) + ["--json"], timeout=timeout)
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        doc = None
+    if isinstance(doc, dict) and "ok" in doc:
+        if not doc.get("ok"):
+            e = doc.get("error") or {}
+            raise ScreenError(e.get("detail") or e.get("kind")
+                              or "命令失败（退出码 %d）" % rc)
+        return doc.get("data")
     if rc != 0:
         raise ScreenError((err or out).strip() or "命令失败（退出码 %d）" % rc)
-    try:
-        return json.loads(out)
-    except ValueError as e:
-        raise ScreenError("命令输出不是合法 JSON：%s" % e)
+    if doc is None:
+        raise ScreenError("命令输出不是合法 JSON")
+    return doc
 
 
 def filter_sessions(rows, query):
@@ -200,6 +221,7 @@ class App(object):
         self.page = PAGE_SESSIONS
         self.status = ""
         self.status_kind = "info"
+        self.status_until = 0.0
         self.prompt = None
         self.detail = None
         self.output = None
@@ -224,6 +246,7 @@ class App(object):
             if page == PAGE_SESSIONS:
                 d = load_json(self.runner, ["admin", "sessions"])
                 self.sessions = d.get("sessions") or []
+                self.sync_detail()
             elif page == PAGE_CONNS:
                 d = load_json(self.runner, ["admin", "conns"])
                 self.conns = d.get("conns") or []
@@ -243,6 +266,10 @@ class App(object):
     def set_status(self, text, kind="info"):
         self.status = text
         self.status_kind = kind
+        self.status_until = time.monotonic() + STATUS_SECONDS
+
+    def status_expired(self):
+        return not self.status or time.monotonic() >= self.status_until
 
     def visible(self, page):
         if page == PAGE_SESSIONS:
@@ -250,6 +277,41 @@ class App(object):
         if page == PAGE_PLUGINS:
             return filter_plugins(self.plugins, self.query[PAGE_PLUGINS])
         return []
+
+    def sync_detail(self):
+        """刷新之后让详情跟着同一会话走。
+
+        详情存的是会话 ID，不存那一份快照：自动刷新换掉 `self.sessions` 之后，
+        详情页读到的应该是最新状态。会话结束（不在列表里了）就关掉详情，
+        并说清为什么，而不是让用户对着一张旧的数字猜。
+        """
+        if self.detail is None:
+            return
+        sid = self.detail.get("session_id")
+        for s in self.sessions:
+            if s.get("session_id") == sid:
+                self.detail = s
+                return
+        self.detail = None
+        self.set_status("这条会话已不在列表里（可能刚结束）", "warn")
+
+    def open_detail(self):
+        rows = self.visible(PAGE_SESSIONS)
+        if rows:
+            self.detail = rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)]
+
+    def confirm_stop_session(self, s):
+        self.prompt = Prompt(
+            "confirm", "结束 %s 的作业 %s？"
+            % (s.get("user") or s.get("uid"), s.get("job_id") or "-"),
+            action=("stop_session", s.get("session_id")))
+
+    def confirm_stop_user(self, s):
+        n = sum(1 for x in self.sessions if x.get("uid") == s.get("uid"))
+        self.prompt = Prompt(
+            "confirm", "结束 %s 的全部 %d 条会话？"
+            % (s.get("user") or s.get("uid"), n),
+            action=("stop_user", s.get("uid")))
 
     # ── 颜色 ──
     def init_colors(self):
@@ -272,6 +334,12 @@ class App(object):
             return extra
         return curses.color_pair(pair) | extra
 
+    def sel_attr(self):
+        """选中行。没颜色时退回反显，否则在单色终端上看不出选的是哪一行。"""
+        if self.colors:
+            return self.attr(C_SEL, curses.A_BOLD)
+        return curses.A_REVERSE | curses.A_BOLD
+
     # ── 绘制 ──
     def draw(self):
         scr = self.scr
@@ -281,47 +349,71 @@ class App(object):
             scr.addstr(0, 0, "终端过小：至少需要 60 列 × 10 行。")
             scr.refresh()
             return
-        self.draw_header(w)
+        # 外框占掉最外一圈，内容坐标从 (1,1) 到 (h-2,w-2)。底栏是最后三行：
+        #   h-4 分隔线、h-3 状态或弹窗、h-2 操作提示。
+        self.draw_frame(h, w)
+        cw = w - 2
+        top = 3
+        height = h - 7
+        self.draw_header(cw)
         if self.page == PAGE_SESSIONS:
-            self.draw_sessions(2, h - 3, w)
+            self.draw_sessions(top, height, cw)
         elif self.page == PAGE_CONNS:
-            self.draw_conns(2, h - 3, w)
+            self.draw_conns(top, height, cw)
         elif self.page == PAGE_SERVICE:
-            self.draw_service(2, h - 3, w)
+            self.draw_service(top, height, cw)
         else:
-            self.draw_plugins(2, h - 3, w)
-        self.draw_footer(h - 1, w)
+            self.draw_plugins(top, height, cw)
+        self.draw_footer(h - 2, cw)
         if self.prompt:
-            self.draw_prompt(h - 2, w)
+            self.draw_prompt(h - 3, cw)
+        else:
+            self.draw_status(h - 3, cw)
         if self.detail is not None:
             self.draw_detail(h, w)
         if self.output is not None:
             self.draw_output(h, w)
         scr.refresh()
 
+    def draw_frame(self, h, w):
+        """外框与两条分隔线。画框用终端的制表符，不依赖字体里的方块字符。"""
+        scr = self.scr
+        attr = self.attr(C_DIM)
+        try:
+            scr.attron(attr)
+            scr.border()
+            scr.attroff(attr)
+            for y in (2, h - 4):
+                scr.addch(y, 0, curses.ACS_LTEE, attr)
+                scr.hline(y, 1, curses.ACS_HLINE, w - 2)
+                scr.addch(y, w - 1, curses.ACS_RTEE, attr)
+        except curses.error:
+            pass
+
     def draw_header(self, w):
+        """标题行。时间紧挨着页签，不再贴到右边缘：贴边的那一列很难注意到。"""
         title = " Slurmate 站点管理 "
-        self.scr.addstr(0, 0, pad(title, w), self.attr(C_TITLE, curses.A_BOLD))
-        x = dwidth(title)
+        self.scr.addstr(1, 1, title, self.attr(C_TITLE, curses.A_BOLD))
+        x = 1 + dwidth(title)
         for i, name in enumerate(PAGE_NAMES):
             label = " %s " % name
-            if x + dwidth(label) >= w:
+            if x + dwidth(label) > 1 + w:
                 break
             if i == self.page:
-                self.scr.addstr(0, x, label, self.attr(C_SEL, curses.A_BOLD))
+                self.scr.addstr(1, x, label, self.attr(C_SEL, curses.A_BOLD))
             else:
-                self.scr.addstr(0, x, label, self.attr(C_DIM))
+                self.scr.addstr(1, x, label, self.attr(C_DIM))
             x += dwidth(label)
         clock = time.strftime("%Y-%m-%d %H:%M:%S")
-        if w - dwidth(clock) - 1 > x:
-            self.scr.addstr(0, w - dwidth(clock) - 1, clock,
-                            self.attr(C_DIM))
+        if x + 3 + dwidth(clock) <= 1 + w:
+            self.scr.addstr(1, x + 3, clock, self.attr(C_DIM))
 
     def _line(self, y, text, attr=0):
         h, w = self.scr.getmaxyx()
-        if y >= h:
+        if y < 1 or y >= h - 1:
             return
-        self.scr.addstr(y, 0, pad(text, w - 1), attr)
+        # 左边留一列：内容贴着边框读起来太挤。
+        self.scr.addstr(y, 1, pad(" " + text, w - 2), attr)
 
     def draw_sessions(self, top, height, w):
         rows = self.visible(PAGE_SESSIONS)
@@ -330,13 +422,16 @@ class App(object):
         self._line(top, head, self.attr(C_TITLE, curses.A_BOLD))
         header = ["用户", "uid", "作业", "状态", "节点", "端口", "插件", "心跳"]
         widths = [12, 6, 8, 10, 12, 6, 18, 10]
+        sep = "  "
         if w < 100:
             widths = [10, 5, 7, 9, 10, 5, 14, 10]
-        if w >= 120:
+            sep = " "
+        if w >= 118:
             header.append("看护者")
             widths.append(16)
-        self._line(top + 1, table_row(header, widths), self.attr(C_DIM))
-        self._line(top + 2, "-" * min(w - 1, sum(widths) + 2 * len(widths)))
+        self._line(top + 1, table_row(header, widths, sep), self.attr(C_DIM))
+        self._line(top + 2, "-" * min(
+            w - 2, sum(widths) + dwidth(sep) * (len(widths) - 1)))
         body = top + 3
         room = max(1, height - 3)
         if not rows:
@@ -353,8 +448,8 @@ class App(object):
                      ago(s.get("last_hb_at"), self.span)]
             if len(header) == 9:
                 cells.append((s.get("keeper") or "-")[:16])
-            line = table_row(cells, widths)
-            attr = self.attr(C_SEL, curses.A_BOLD) if start + i == sel else 0
+            line = table_row(cells, widths, sep)
+            attr = self.sel_attr() if start + i == sel else 0
             self._line(body + i, line, attr)
 
     def draw_conns(self, top, height, w):
@@ -364,7 +459,7 @@ class App(object):
         header = ["用户", "uid", "客户端", "连接时长", "常驻"]
         widths = [12, 6, 24, 12, 6]
         self._line(top + 1, table_row(header, widths), self.attr(C_DIM))
-        self._line(top + 2, "-" * min(w - 1, sum(widths) + 2 * len(widths)))
+        self._line(top + 2, "-" * min(w - 2, sum(widths) + 2 * len(widths)))
         body = top + 3
         room = max(1, height - 3)
         if not rows:
@@ -378,7 +473,7 @@ class App(object):
             cells = [c.get("user") or "-", c.get("uid"), name,
                      self.span(c.get("connected_seconds") or 0),
                      "是" if c.get("subscribed") else "否"]
-            attr = self.attr(C_SEL, curses.A_BOLD) if start + i == sel else 0
+            attr = self.sel_attr() if start + i == sel else 0
             self._line(body + i, table_row(cells, widths), attr)
 
     def draw_service(self, top, height, w):
@@ -430,14 +525,11 @@ class App(object):
                                   time.localtime(lr.get("at") or 0)),
                     lr.get("error") or ""))
             for line in lines:
-                if y >= top + height - 2:
+                if y >= top + height:
                     break
                 attr = self.attr(C_WARN) if line.startswith("!!") else 0
                 self._line(y, line, attr)
                 y += 1
-        y += 1
-        self._line(y, "操作：s 启动  S 停止  R 重启  L 热重载  c 自检",
-                   self.attr(C_DIM))
 
     def draw_plugins(self, top, height, w):
         rows = self.visible(PAGE_PLUGINS)
@@ -447,8 +539,13 @@ class App(object):
                    self.attr(C_TITLE, curses.A_BOLD))
         header = ["插件", "状态", "版本", "缺省资源", "说明"]
         widths = [18, 8, 9, 30, 24]
-        self._line(top + 1, table_row(header, widths), self.attr(C_DIM))
-        self._line(top + 2, "-" * min(w - 1, sum(widths) + 2 * len(widths)))
+        sep = "  "
+        if w < 100:
+            widths = [14, 6, 7, 24, 18]
+            sep = " "
+        self._line(top + 1, table_row(header, widths, sep), self.attr(C_DIM))
+        self._line(top + 2, "-" * min(
+            w - 2, sum(widths) + dwidth(sep) * (len(widths) - 1)))
         body = top + 3
         room = max(1, height - 5)
         if not rows:
@@ -463,26 +560,40 @@ class App(object):
                                            df.get("time") or "?")
                 cells = [p.get("name"), "已启用" if p.get("enabled") else "已停用",
                          p.get("version") or "?", res, p.get("title") or ""]
-                attr = self.attr(C_SEL, curses.A_BOLD) if start + i == sel else 0
-                self._line(body + i, table_row(cells, widths), attr)
+                attr = self.sel_attr() if start + i == sel else 0
+                self._line(body + i, table_row(cells, widths, sep), attr)
         if self.problems:
             y = min(top + height - 1, body + room)
             self._line(y, "有 %d 个插件未能加载（见 `slurmate plugins`）"
                        % len(self.problems), self.attr(C_WARN))
 
     def draw_footer(self, y, w):
-        hints = {
-            PAGE_SESSIONS: "j/k 移动  Enter 详情  d 结束  u 结束该用户  / 过滤  r 刷新  1-4 换页  q 退出",
-            PAGE_CONNS: "j/k 移动  r 刷新  1-4 换页  q 退出",
-            PAGE_SERVICE: "s 启动  S 停止  R 重启  L 热重载  c 自检  r 刷新  1-4 换页  q 退出",
-            PAGE_PLUGINS: "j/k 移动  d 卸载  i 安装  s 同步  / 过滤  r 刷新  1-4 换页  q 退出",
-        }[self.page]
-        if self.status:
-            attr = {"ok": C_OK, "err": C_ERR, "warn": C_WARN}.get(
-                self.status_kind, C_DIM)
-            self._line(y, self.status, self.attr(attr, curses.A_BOLD))
+        """最后一行永远是操作提示。状态与弹窗在它上面那一行，不占这一行。"""
+        if self.output is not None:
+            hints = "↑/↓ 滚动  q 关闭"
+        elif self.detail is not None:
+            hints = "↑/↓ 换一条  d 结束  u 结束该用户  r 刷新  q 关闭"
+        elif self.prompt is not None:
+            hints = "回车确认  Esc 取消"
         else:
-            self._line(y, hints, self.attr(C_DIM))
+            hints = {
+                PAGE_SESSIONS: "↑/↓ 选择  ←/→ 换页  Enter 详情  d 结束  "
+                               "u 结束该用户  / 过滤  r 刷新  q 退出",
+                PAGE_CONNS: "↑/↓ 选择  ←/→ 换页  r 刷新  q 退出",
+                PAGE_SERVICE: "←/→ 换页  s 启动  S 停止  R 重启  L 热重载  "
+                              "c 自检  r 刷新  q 退出",
+                PAGE_PLUGINS: "↑/↓ 选择  ←/→ 换页  d 卸载  i 安装  s 同步  "
+                              "/ 过滤  r 刷新  q 退出",
+            }[self.page]
+        self._line(y, hints, self.attr(C_DIM))
+
+    def draw_status(self, y, w):
+        if self.status_expired():
+            self.status = ""
+            return
+        attr = {"ok": C_OK, "err": C_ERR, "warn": C_WARN}.get(
+            self.status_kind, C_DIM)
+        self._line(y, self.status, self.attr(attr, curses.A_BOLD))
 
     def draw_prompt(self, y, w):
         p = self.prompt
@@ -525,19 +636,19 @@ class App(object):
             "认证       %s" % (s.get("auth_mode") or "-"),
             "账户       %s" % (s.get("account") or "-"),
             "备注       %s" % (s.get("note") or "-"),
-            "",
-            "任意键关闭",
         ]
-        body_top, body_bottom = 2, h - 2
+        # 只盖内容区，标题栏与底栏留着：底栏已经写着"任意键关闭"，
+        #   这里不再重复一遍，省下的一行给放不下的字段。
+        body_top, body_bottom = 3, h - 4
         top = body_top + max(0, (body_bottom - body_top - len(lines)) // 2)
         box_w = min(w - 4, max(dwidth(x) for x in lines) + 4)
-        # 先擦掉整个内容区：详情是覆盖层，不清底色的话下面那一页的表格会从
-        #   弹窗左边与右边露出来，读起来像两页叠在一起。
+        # 先擦掉整个内容区（不碰外框）：详情是覆盖层，不清底色的话下面那一页
+        #   的表格会从弹窗左边与右边露出来，读起来像两页叠在一起。
         for y in range(body_top, body_bottom):
-            self.scr.addstr(y, 0, " " * (w - 1))
+            self.scr.addstr(y, 1, " " * (w - 2))
         for i, line in enumerate(lines):
             y = top + i
-            if y >= h - 1:
+            if y >= body_bottom:
                 break
             self.scr.addstr(y, 2, pad(line, box_w - 2),
                             self.attr(C_SEL if i == 0 else 0,
@@ -545,18 +656,22 @@ class App(object):
 
     def draw_output(self, h, w):
         lines = self.output
-        top = 2
-        box_h = h - 4
-        for y in range(top, min(h - 1, top + box_h)):
-            self.scr.addstr(y, 0, " " * (w - 1))
+        top = 3
+        room = max(1, h - 7)
+        for y in range(top, h - 4):
+            self.scr.addstr(y, 1, " " * (w - 2))
         self._line(top, self.output_title, self.attr(C_TITLE, curses.A_BOLD))
-        start = min(self.output_top, max(0, len(lines) - (box_h - 3)))
-        for i, line in enumerate(lines[start:start + box_h - 3]):
+        start = min(self.output_top, max(0, len(lines) - (room - 1)))
+        for i, line in enumerate(lines[start:start + room - 1]):
             self._line(top + 1 + i, line)
-        self._line(top + box_h - 2, "j/k 滚动  q 关闭",
-                   self.attr(C_DIM))
 
     # ── 事件 ──
+    def maybe_refresh(self):
+        """定时刷新。输出面板打开时不刷；详情页打开时照刷，详情跟着同一会话走。"""
+        if time.monotonic() - self.last_refresh >= REFRESH_SECONDS \
+                and self.page in (PAGE_SESSIONS, PAGE_CONNS, PAGE_SERVICE):
+            self.refresh(quiet=True)
+
     def loop(self):
         try:
             curses.curs_set(0)
@@ -569,20 +684,43 @@ class App(object):
         while True:
             self.draw()
             ch = self.scr.getch()
+            # getch 超时返回 -1。它不是一次按键：不能拿它关掉详情，
+            #   也不能拿它触发一次"任意键"。没有这一条，详情面板会在
+            #   200 毫秒后自己消失。
+            if ch == -1:
+                if self.output is None:
+                    self.maybe_refresh()
+                continue
             if self.output is not None:
                 self.handle_output(ch)
-                continue
-            if self.detail is not None:
-                self.detail = None
                 continue
             if self.prompt is not None:
                 self.handle_prompt(ch)
                 continue
-            if time.monotonic() - self.last_refresh >= REFRESH_SECONDS \
-                    and self.page in (PAGE_SESSIONS, PAGE_CONNS, PAGE_SERVICE):
-                self.refresh(quiet=True)
+            if self.detail is not None:
+                self.handle_detail(ch)
+                continue
+            self.maybe_refresh()
             if self.handle_key(ch):
                 return 0
+
+    def handle_detail(self, ch):
+        """详情页。不返回列表也能换一条、结束；q 或 Esc 回到列表。"""
+        if ch in (ord("q"), 27, 10, 13, ord("x")):
+            self.detail = None
+            return
+        if ch in (curses.KEY_DOWN, curses.KEY_RIGHT, ord("j"), ord("l")):
+            self.move(PAGE_SESSIONS, 1)
+            self.open_detail()
+        elif ch in (curses.KEY_UP, curses.KEY_LEFT, ord("k"), ord("h")):
+            self.move(PAGE_SESSIONS, -1)
+            self.open_detail()
+        elif ch == ord("d"):
+            self.confirm_stop_session(self.detail)
+        elif ch == ord("u"):
+            self.confirm_stop_user(self.detail)
+        elif ch == ord("r"):
+            self.refresh(quiet=False)
 
     def handle_output(self, ch):
         if ch in (ord("q"), 27):
@@ -615,14 +753,22 @@ class App(object):
         if action:
             self.do_action(action)
 
+    def switch_page(self, page):
+        if not self.loaded[page]:
+            self.refresh(page=page)
+        self.page = page
+
     def handle_key(self, ch):
         if ch in (ord("q"), 27):
             return True
+        if ch in (curses.KEY_LEFT, ord("h")):
+            self.switch_page((self.page - 1) % len(PAGE_NAMES))
+            return False
+        if ch in (curses.KEY_RIGHT, ord("l")):
+            self.switch_page((self.page + 1) % len(PAGE_NAMES))
+            return False
         if ch in (ord("1"), ord("2"), ord("3"), ord("4")):
-            page = ch - ord("1")
-            if not self.loaded[page]:
-                self.refresh(page=page)
-            self.page = page
+            self.switch_page(ch - ord("1"))
             return False
         if ch == ord("r"):
             self.refresh(quiet=False)
@@ -648,29 +794,20 @@ class App(object):
         elif ch in (ord("k"), curses.KEY_UP):
             self.move(PAGE_SESSIONS, -1)
         elif ch in (10, 13):
-            rows = self.visible(PAGE_SESSIONS)
-            if rows:
-                self.detail = rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)]
+            self.open_detail()
         elif ch == ord("/"):
             self.prompt = Prompt("input", "过滤：")
             self.prompt.action = ("filter", PAGE_SESSIONS)
         elif ch == ord("d"):
             rows = self.visible(PAGE_SESSIONS)
             if rows:
-                s = rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)]
-                self.prompt = Prompt(
-                    "confirm", "结束 %s 的作业 %s？"
-                    % (s.get("user") or s.get("uid"), s.get("job_id") or "-"),
-                    action=("stop_session", s.get("session_id")))
+                self.confirm_stop_session(
+                    rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)])
         elif ch == ord("u"):
             rows = self.visible(PAGE_SESSIONS)
             if rows:
-                s = rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)]
-                n = sum(1 for x in self.sessions if x.get("uid") == s.get("uid"))
-                self.prompt = Prompt(
-                    "confirm", "结束 %s 的全部 %d 条会话？"
-                    % (s.get("user") or s.get("uid"), n),
-                    action=("stop_user", s.get("uid")))
+                self.confirm_stop_user(
+                    rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)])
         return False
 
     def key_conns(self, ch):
