@@ -14480,6 +14480,45 @@ exit 0
     check("数据读取：给命令补上 `--json` 并解析输出",
           _d["sessions"][0]["user"] == "alice")
 
+    def _wrapped_runner(args, timeout=0):
+        return 0, json.dumps({"ok": True, "code": 0,
+                              "data": {"sessions": [{"user": "bob"}]}}), ""
+
+    _dw = _tui.load_json(_wrapped_runner, ["admin", "sessions"])
+    check("数据读取：拆掉 RPC 应答的 ok/data 包装",
+          _dw["sessions"][0]["user"] == "bob", repr(_dw))
+
+    def _err_runner(args, timeout=0):
+        return 4, json.dumps({"ok": False, "code": 4, "data": None,
+                              "error": {"kind": "forbidden",
+                                        "detail": "要 root"}}), ""
+
+    try:
+        _tui.load_json(_err_runner, ["admin", "sessions"])
+        _msg = ""
+    except _tui.ScreenError as e:
+        _msg = str(e)
+    check("数据读取：失败应答取出 error.detail，不把整段 JSON 当错误显示",
+          _msg == "要 root", repr(_msg))
+
+    def _fake_app(detail, sessions):
+        _a = object.__new__(_tui.App)
+        _a.detail = detail
+        _a.sessions = sessions
+        _a.status = ""
+        _a.set_status = lambda *x, **k: None
+        return _a
+
+    _a1 = _fake_app({"session_id": "s1", "state": "enrolled"},
+                    [{"session_id": "s1", "state": "suspect"}])
+    _a1.sync_detail()
+    check("刷新后详情跟着同一会话更新",
+          _a1.detail.get("state") == "suspect", repr(_a1.detail))
+
+    _a2 = _fake_app({"session_id": "s1"}, [{"session_id": "s2"}])
+    _a2.sync_detail()
+    check("会话不在列表里时详情关闭", _a2.detail is None, repr(_a2.detail))
+
     def _bad_runner(args, timeout=0):
         return 4, "", "只有 root 能查看全部会话"
 
