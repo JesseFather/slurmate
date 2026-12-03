@@ -329,9 +329,9 @@ class App(object):
         head = "会话 %d 条%s" % (len(rows), ("，过滤：%s" % q) if q else "")
         self._line(top, head, self.attr(C_TITLE, curses.A_BOLD))
         header = ["用户", "uid", "作业", "状态", "节点", "端口", "插件", "心跳"]
-        widths = [12, 6, 8, 10, 12, 6, 18, 8]
+        widths = [12, 6, 8, 10, 12, 6, 18, 10]
         if w < 100:
-            widths = [10, 5, 7, 9, 10, 5, 14, 7]
+            widths = [10, 5, 7, 9, 10, 5, 14, 10]
         if w >= 120:
             header.append("看护者")
             widths.append(16)
@@ -384,6 +384,8 @@ class App(object):
     def draw_service(self, top, height, w):
         d = self.service or {}
         state = d.get("systemd") or "未知"
+        state = {"active": "运行中", "inactive": "未运行", "failed": "启动失败",
+                 "missing": "没有 systemctl", "unknown": "未知"}.get(state, state)
         daemon = d.get("daemon")
         self._line(top, "服务", self.attr(C_TITLE, curses.A_BOLD))
         y = top + 1
@@ -492,6 +494,17 @@ class App(object):
 
     def draw_detail(self, h, w):
         s = self.detail
+        res = s.get("resources") or {}
+        if isinstance(res, dict):
+            res_text = "%s 核 / %s" % (res.get("cpus") or "?",
+                                       res.get("mem") or "?")
+            g = res.get("gres")
+            if isinstance(g, dict) and g.get("count"):
+                res_text += " / %s%s:%s" % (
+                    g.get("name") or "", (":" + g["type"]) if g.get("type") else "",
+                    g.get("count"))
+        else:
+            res_text = str(res)
         lines = [
             "会话详情",
             "会话 ID    %s" % (s.get("session_id") or "-"),
@@ -499,7 +512,7 @@ class App(object):
             "作业       %s" % (s.get("job_id") or "-"),
             "状态       %s" % self.state_text(s.get("state")),
             "分区       %s" % (s.get("partition") or "-"),
-            "资源       %s" % (s.get("resources") or "-"),
+            "资源       %s" % res_text,
             "节点       %s（%s）" % (s.get("node") or "-",
                                       s.get("node_ip") or "-"),
             "端口       %s" % (s.get("service_port") or "-"),
@@ -515,8 +528,13 @@ class App(object):
             "",
             "任意键关闭",
         ]
-        top = max(0, (h - len(lines)) // 2)
+        body_top, body_bottom = 2, h - 2
+        top = body_top + max(0, (body_bottom - body_top - len(lines)) // 2)
         box_w = min(w - 4, max(dwidth(x) for x in lines) + 4)
+        # 先擦掉整个内容区：详情是覆盖层，不清底色的话下面那一页的表格会从
+        #   弹窗左边与右边露出来，读起来像两页叠在一起。
+        for y in range(body_top, body_bottom):
+            self.scr.addstr(y, 0, " " * (w - 1))
         for i, line in enumerate(lines):
             y = top + i
             if y >= h - 1:
@@ -527,8 +545,10 @@ class App(object):
 
     def draw_output(self, h, w):
         lines = self.output
-        top = max(0, (h - (h - 4)) // 2)
+        top = 2
         box_h = h - 4
+        for y in range(top, min(h - 1, top + box_h)):
+            self.scr.addstr(y, 0, " " * (w - 1))
         self._line(top, self.output_title, self.attr(C_TITLE, curses.A_BOLD))
         start = min(self.output_top, max(0, len(lines) - (box_h - 3)))
         for i, line in enumerate(lines[start:start + box_h - 3]):

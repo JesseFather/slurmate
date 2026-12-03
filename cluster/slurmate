@@ -1036,7 +1036,21 @@ def _human_bytes(n):
         n /= 1024.0
 
 
-def human_state(state):
+def human_state(state, short=False):
+    if short:
+        # 界面表格的列宽有限，长句会挤掉别的列。短名只换说法，不换判据：
+        #   两个视图都从同一张表来，谁的语义都不多一个。
+        return {
+            "reserved": "已分配",
+            "submitted": "已提交",
+            "enrolled": "运行中",
+            "suspect": "连接中断",
+            "orphaned": "异常退出",
+            "releasing": "释放中",
+            "released": "已结束",
+            "rejected": "已拒绝",
+            "expired": "已过期",
+        }.get(state, state)
     return {
         "reserved": "已分配端口",
         "submitted": "已提交，等待调度",
@@ -1578,7 +1592,8 @@ def cmd_admin_tui(args):
     spec = importlib.util.spec_from_loader("slurmate_tui", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
-    return mod.run(os.path.realpath(__file__), human_state, _human_span)
+    return mod.run(os.path.realpath(__file__),
+                   lambda s: human_state(s, short=True), _human_span)
 
 
 def cmd_admin_sessions(args):
