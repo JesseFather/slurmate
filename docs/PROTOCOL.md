@@ -12,12 +12,12 @@
 
 ## 〇、协议版本
 
-当前版本：v0.39。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
+当前版本：v0.40。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
 三件东西，是一件的三个落点。四处声明由 `.github/workflows/checks.yml` 断言。
 
-`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.39`，而
+`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.40`，而
 `client/package.json` 与 `client/package-lock.json` 的 `version` 是三段
-（`0.39.0`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
+（`0.40.0-rc1`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
 它，两段会被当场拒掉（`Invalid version`）。协议版本 = 包版本的前两段，断言比的
 就是这四处的前两段。
 
@@ -763,6 +763,86 @@ CLI 在它归零之后才停服务：claims 行若还停在 ACL 状态，下一�
 `reconcile()` 会把规则补回来。
 
 用户自己的 Slurm 作业不在其中：这里只取消 claims.db 里本站的 `job_id`。
+
+### `admin_sessions`
+
+请求：`{"op":"admin_sessions"}` 或 `{"op":"admin_sessions","uid":1001}`
+
+只有 root 能发（uid ≠ 0 → `4 forbidden`）。列出全站处于占用状态的会话，
+先按 uid 再按创建时间排序。`uid` 可选，过滤到那一个用户。
+
+成功 data：
+
+```json
+{"sessions": [{"uid": 1001, "user": "alice", "session_id": "…", "...": "…"}]}
+```
+
+每一行是 `list` / `status` 用的同一个会话视图（`session_view(with_secret=False)`），
+另加 `uid` 与 `user` 两格。`user` 由 NSS 现查，取不到为 `null`。行里不含口令。
+
+与用户自己的 `list` 的区别只有一条：这里不按调用者 uid 过滤。用户的 `list`
+看不到别人的会话，别人的会话与不存在的会话回同一句 `not_found`；管理面是
+root 跨用户看，所以它自己是一道 root 专属的门。
+
+只列占用中的状态（`reserved` / `submitted` / `enrolled` / `suspect` /
+`orphaned` / `releasing`）。已结束的会话不在里面。
+
+### `admin_stop`
+
+请求：`{"op":"admin_stop","session_id":"…"}` 或 `{"op":"admin_stop","uid":1001}`
+
+两个目标必须恰好给一个，同时给或都不给回 `2 bad_request`。只有 root 能发
+（uid ≠ 0 → `4 forbidden`）。
+
+成功 data：
+
+```json
+{"target": {"session_id": "…"},
+ "stopped": [{"session_id": "…", "uid": 1001, "job_id": 123}],
+ "expired": [{"session_id": "…", "uid": 1001}],
+ "cancel_failed": [],
+ "remaining": 2}
+```
+
+按会话结束时只动那一条；按 uid 结束时动这个用户全部占用中的会话，其他用户
+不受影响。`releasing` 的会话跳过，不重复 `scancel`。
+
+没有作业号的 `reserved` 走同一个释放入口落 `expired`。`remaining` 是应答
+那一刻全站仍占着位置的条数。
+
+释放与 `goodbye` / `stop_all` 走同一条路：`scancel` 之后交给 `phase_release`
+确认作业真的消失再拆规则。`scancel` 没发成功的进 `cancel_failed`，重试仍由
+`phase_release` 负责。
+
+它不打开排空窗口。排空是 `drain` / `stop_all` 的事，按会话结束不替全站拒新提交。
+
+`session_id` 不存在或不在占用状态 → `3 not_found`。审计记一条 `admin_stop`。
+
+### `admin_conns`
+
+请求：`{"op":"admin_conns"}`
+
+只有 root 能发（uid ≠ 0 → `4 forbidden`）。
+
+成功 data：
+
+```json
+{"conns": [{"uid": 1001, "user": "alice", "client_id": "…",
+            "client_name": "…", "subscribed": true,
+            "connected_seconds": 812}], "at": 1757...}
+```
+
+此刻连在守护进程上的连接，先按 uid 再按连接时长排序。这是瞬时的：连接一断
+就从列表里消失，没有历史。
+
+`client_id` / `client_name` 是客户端自报的，只用于显示，不能当身份。身份是
+`uid`，它来自内核的 `SO_PEERCRED`。
+
+`subscribed` 表示这条连接收到了带 `rid` 的请求，会收推送。`connected_seconds`
+从连接建立算起。
+
+会话与连接是两件事：断开一条连接不影响作业。要看作业在不在，用
+`admin_sessions`。
 
 ### `whoami`
 

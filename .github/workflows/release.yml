@@ -25,7 +25,7 @@ name: release
 # 不用 generate_release_notes：同一个版本可能先出几个预览版，自动生成的提交
 # 列表会把预览那些噪音一起堆进去。draft 里的 notes 由发布者手写。
 #
-# 正式版的 tag 是 v0.39，预览版是 v0.39-rc4；后者发布时标成 pre-release。
+# 正式版的 tag 是 v0.40，预览版是 v0.40-rc1；后者发布时标成 pre-release。
 on:
   push:
     tags: ['v*']
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0      # merge-base 要完整历史
       - name: tag 必须在 main 的历史里
@@ -66,8 +66,8 @@ jobs:
       run:
         working-directory: client
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -89,8 +89,8 @@ jobs:
       run:
         working-directory: client
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -124,7 +124,7 @@ jobs:
             ls dist >&2
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: slurmate-${{ matrix.os }}
           # 注意：`defaults.run.working-directory` 对 `uses:` 步骤无效，
@@ -146,7 +146,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: python3 cluster/test-run-package.py
       - run: bash cluster/make-run.sh
       - name: 打包器
@@ -181,7 +181,7 @@ jobs:
           fi
       - name: 摘要
         run: sha256sum dist/* | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: slurmate-base
           path: dist/*
@@ -193,12 +193,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
       - name: 预览版标记
-        # 正式版 tag 是 v0.39；预览版是 v0.39-rc4 这一种形状。
+        # 正式版 tag 是 v0.40；预览版是 v0.40-rc1 这一种形状。
         id: kind
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
@@ -206,7 +206,7 @@ jobs:
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           # draft: true —— 产物未签名，先让人过一眼；notes 也在这时手写。
           files: artifacts/**/*

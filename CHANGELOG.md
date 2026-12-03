@@ -33,6 +33,58 @@
 - ★ **`0.y` 是内测期，整条版本规则不受约束**（架构还在动，每次更新都可能有重大变动）。
   **`1.0` 是"不承诺"与"承诺"的分界线**：到那一天要刻意摘掉那条例外。
 
+## [0.40] — 2026-12-03
+
+> 协议版本是 **0.40**：`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着
+> `0.40`，`client/package.json` 与 `client/package-lock.json` 的 `version` 是
+> **`0.40.0-rc1`**。两个站点端文件另有 `RELEASE = "0.40-rc1"`。
+>
+> 这一版新增三个 root 专属 op（`admin_sessions` / `admin_stop` / `admin_conns`），
+> 旧客户端不调用它们，已有 op 的请求与应答一个字没改。`0.40-rc1` 是这一版的
+> 第一个预览版。
+
+### Added — 站点管理员能看全站，也能结束别人的会话
+
+三个 root 专属 op：
+
+- `admin_sessions`：全站处于占用状态的会话，可按 uid 过滤。每行是用户自己
+  `list` 用的同一个会话视图，另加 `uid` 与 NSS 现查的 `user`。
+- `admin_stop`：按会话 ID 或按 uid 结束。释放流程与 `goodbye` / `stop_all`
+  是同一份：`scancel` 之后由 `phase_release` 确认作业真的消失再拆规则。
+  不打开排空窗口。审计记一条 `admin_stop`。
+- `admin_conns`：此刻连在守护进程上的连接，含用户、客户端名、连接时长。
+
+对应 `sudo slurmate admin sessions` / `admin stop` / `admin conns`。权限判在
+服务端：调用者 uid 不是 0 一律 `4 forbidden`，绕过 CLI 直接连 socket 也拦得住。
+普通用户的 `list` / `status` / `job_log` 仍只看得见自己的会话，别人的会话与
+不存在的会话回同一句 `not_found`。
+
+### Added — `slurmate admin` 是四页的全屏界面
+
+不带子命令时进终端界面：会话、连接、服务、插件。会话页可看详情、结束后端一条
+或一个用户的全部；服务页可启动、停止、重启、热重载、自检；插件页可安装、卸载、
+对齐。结束会话与服务、插件的写动作都走二次确认，输出进一个可滚动的面板。
+
+界面用 Python 标准库的 curses，没有新依赖；中文按显示列数排版。它只通过子进程
+调用既有的 `slurmate` 子命令，协议、权限与释放流程没有第二份实现。非 tty 时
+CLI 拒绝进入界面，并指路到纯文本子命令。
+
+### Changed — `service status --json`
+
+输出 `{systemd, daemon}` 两个字段。查询本身成功就返回 0，未运行与不应答放在
+字段里，界面与脚本不必从退出码反推。纯文本输出不变。
+
+### Fixed — 普通用户跑 `doctor` 时，不再从规则名里看到别人的会话
+
+`rule_missing` / `rule_orphan` / `rule_unparsable` 的 `detail` 原先会列出规则
+comment 的前三条，而 comment 里带着 uid、作业号、端口与插件。普通用户跑
+`slurmate doctor` 只报条数，root 照旧看具体规则名。
+
+**判据**：`cluster/test-sessiond-logic.py` 第 37 节（非 root 三个 op 全拒、
+全站列表与 uid 过滤、按会话与按用户结束的范围、参数错误、连接列表、doctor
+分档、CLI 发送形状）与第 38 节（中文宽度、截断、表格对齐、过滤、提示状态机、
+数据读取、CLI 入口）。
+
 ## [0.39] — 2026-12-01
 
 > 协议版本是 **0.39**：`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着

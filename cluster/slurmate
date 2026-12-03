@@ -41,8 +41,11 @@ slurmate — Slurmate 用户态 CLI
 
 import argparse
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
+import pwd
 import selectors
 import socket
 import subprocess
@@ -55,14 +58,14 @@ import time
 #
 # 第四处（package-lock）最容易漏：`npm ci` 不比较 lock 里根那个 version 字段，
 # 它停在旧值也没人会发现。
-VERSION = "0.39"
+VERSION = "0.40"
 # 发布标识：这一份包是哪一次发出来的。`--version` 报它，站点包名用它。
 #   形状是 `VERSION` 后面跟可选的 `-<后缀>`；正式版没有后缀，那时它与
 #   `VERSION` 逐字相同。它不是协议版本：`ping` 报的仍是 `VERSION`，
 #   因为 rc 与正式版之间的协议完全一样，说成不同反而会让两端判得不对。
 #   后缀与 `cluster/slurmate-sessiond` 的那一行必须相同，由
 #   .github/workflows/checks.yml 断言。
-RELEASE = "0.39"
+RELEASE = "0.40-rc1"
 DEFAULT_SOCKET = "/run/slurmate-session/ctl.sock"
 DEFAULT_SESSIOND = "/usr/local/sbin/slurmate-sessiond"
 # systemd 单元的名字。与 `cluster/slurmate-sessiond.service` 的 `[Unit]` 与
@@ -432,6 +435,12 @@ def cmd_service_status(args):
     """systemd 的状态 + 守护进程自己的状态。只读，不需要 root。"""
     state = service_state()
     data = _service_status_data()
+    if getattr(args, "json", False):
+        # 查询本身成功就返回 0：未运行与不应答是两种可判定的状态，放在字段里，
+        #   而不是让调用方从退出码反推。界面与脚本都能直接读。
+        print(json.dumps({"systemd": state, "daemon": data},
+                         ensure_ascii=False))
+        return EXIT_OK
     if data is None:
         if state == "active":
             if args.quiet:
@@ -1041,6 +1050,25 @@ def human_state(state):
     }.get(state, state)
 
 
+def human_state_short(state):
+    """终端界面表格用的短名。列宽有限，长句会挤掉别的列。
+
+    只换说法，不换判据。它与 `human_state()` 必须覆盖同一组状态；多一个
+    或少一个都只是显示得不好，不影响任何行为。
+    """
+    return {
+        "reserved": "已分配",
+        "submitted": "已提交",
+        "enrolled": "运行中",
+        "suspect": "连接中断",
+        "orphaned": "异常退出",
+        "releasing": "释放中",
+        "released": "已结束",
+        "rejected": "已拒绝",
+        "expired": "已过期",
+    }.get(state, state)
+
+
 def parse_gres_spec(s):
     """`--gres` 的取值 → 描述符。写法就是 sbatch 那个：`名字[:型号]:数量`。
 
@@ -1521,6 +1549,135 @@ def cmd_list(args):
     return 0
 
 
+def _human_span(sec):
+    """秒数说成人话。管理面报"连了多久"与"最后心跳"要用。"""
+    sec = max(0, int(sec))
+    if sec < 60:
+        return "%d 秒" % sec
+    if sec < 3600:
+        return "%d 分钟" % (sec // 60)
+    if sec < 86400:
+        return "%d 小时" % (sec // 3600)
+    return "%d 天" % (sec // 86400)
+
+
+def _ago(ts):
+    if not ts:
+        return "-"
+    return _human_span(time.time() - ts) + "前"
+
+
+def _uid_of(text):
+    """用户名或 uid 文本 → uid。找不到返回 None，由调用方说清是哪一种。"""
+    t = str(text).strip()
+    if t.isdigit():
+        return int(t)
+    try:
+        return pwd.getpwnam(t).pw_uid
+    except KeyError:
+        return None
+
+
+def cmd_admin_tui(args):
+    """不带子命令时进全屏界面。界面本体在同目录的 `slurmate-tui`。
+
+    单独一个文件而不是塞在这里：curses 的绘制与事件循环与协议 CLI 是两件
+    事，混在一起之后，脚本调用 `slurmate rpc` 也要先 import 一整套界面代码。
+    界面只通过子进程调用本 CLI，不复制任何判据。
+    """
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return _error("管理界面要在终端里打开。脚本里用 `slurmate admin sessions`。")
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        "slurmate-tui")
+    if not os.path.isfile(path):
+        return _error("未找到管理界面文件 %s。站点包不完整，重新部署一次。" % path)
+    loader = importlib.machinery.SourceFileLoader("slurmate_tui", path)
+    spec = importlib.util.spec_from_loader("slurmate_tui", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod.run(os.path.realpath(__file__), human_state_short, _human_span)
+
+
+def cmd_admin_sessions(args):
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin sessions")
+    req = {"op": "admin_sessions"}
+    if args.user:
+        uid = _uid_of(args.user)
+        if uid is None:
+            return _error("未找到用户 %s" % args.user)
+        req["uid"] = uid
+    r = call(req, args.json)
+    if isinstance(r, int):
+        return r
+    rows = r["data"]["sessions"]
+    if not rows:
+        print("（没有占用中的会话）")
+        return 0
+    print("%-12s %-6s %-20s %-8s %-10s %-10s %-6s %-16s %-16s %s"
+          % ("用户", "uid", "会话 ID", "作业", "状态", "节点", "端口",
+             "插件", "看护者", "最后心跳"))
+    print("-" * 118)
+    for s in rows:
+        print("%-12s %-6s %-20s %-8s %-10s %-10s %-6s %-16s %-16s %s"
+              % (s.get("user") or "-", s.get("uid"),
+                 s.get("session_id"), s.get("job_id") or "-",
+                 human_state(s.get("state")), s.get("node") or "-",
+                 s.get("service_port") or "-",
+                 s.get("service_kind") or s.get("service_plugin") or "-",
+                 (s.get("keeper") or "-")[:16],
+                 _ago(s.get("last_hb_at"))))
+    return 0
+
+
+def cmd_admin_conns(args):
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin conns")
+    r = call({"op": "admin_conns"}, args.json)
+    if isinstance(r, int):
+        return r
+    rows = r["data"]["conns"]
+    if not rows:
+        print("（此刻没有连接）")
+        return 0
+    print("%-12s %-6s %-20s %-12s %s"
+          % ("用户", "uid", "客户端", "连接时长", "常驻"))
+    print("-" * 66)
+    for c in rows:
+        name = c.get("client_name") or c.get("client_id") or "-"
+        print("%-12s %-6s %-20s %-12s %s"
+              % (c.get("user") or "-", c.get("uid"), name[:20],
+                 _human_span(c.get("connected_seconds") or 0),
+                 "是" if c.get("subscribed") else "否"))
+    return 0
+
+
+def cmd_admin_stop(args):
+    if os.geteuid() != 0:
+        return _error("这一步要 root：sudo slurmate admin stop")
+    req = {"op": "admin_stop"}
+    if args.session:
+        req["session_id"] = args.session
+    else:
+        uid = _uid_of(args.user)
+        if uid is None:
+            return _error("未找到用户 %s" % args.user)
+        req["uid"] = uid
+    r = call(req, args.json)
+    if isinstance(r, int):
+        return r
+    d = r["data"]
+    print("已结束 %d 条会话（另有 %d 条占位记录作废）。"
+          % (len(d.get("stopped") or []), len(d.get("expired") or [])))
+    if d.get("cancel_failed"):
+        print("  另有 %d 条 scancel 没有发成功，作业自行结束后已释放。"
+              % len(d["cancel_failed"]))
+    print("本站仍有 %d 条占用中的会话。" % (d.get("remaining") or 0))
+    return 0
+
+
 def cmd_wait(args):
     """轮询直到会话登记完成（拿到隧道目标）或失败/超时。"""
     deadline = time.time() + args.timeout
@@ -1760,6 +1917,9 @@ def build_parser():
         if name == "status":
             sp.add_argument("--quiet", action="store_true",
                             help="只打一行结论")
+            sp.add_argument("--json", action="store_true",
+                            help="输出 {systemd, daemon} 两个字段；查询本身成功"
+                                 "就是 0，未运行不当作错误")
         if needs_root:
             sp.add_argument("--quiet", action="store_true",
                             help="只打结论行与错误")
@@ -1782,6 +1942,28 @@ def build_parser():
     add_service("reload", cmd_service_reload,
                 "自检 → 对齐派生物 → 热重载 → 等它报出接受还是拒绝",
                 config=True, needs_root=True)
+
+    # `admin` 是第三个管理动词组（要 root），与 `plugin`、`service` 同一条
+    # 理由：它管的是全站所有用户，不是某一次会话。普通用户的 `list` 只看得见
+    # 自己那几条，这个组是唯一跨用户的入口。
+    p = add("admin", cmd_admin_tui, "管理全站的会话与连接（要 root）")
+    asub = p.add_subparsers(dest="admin_cmd")
+
+    a = asub.add_parser("sessions", help="列出全站占用中的会话")
+    a.add_argument("--user", help="只看这个用户（用户名或 uid）")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_admin_sessions)
+
+    a = asub.add_parser("conns", help="列出此刻连着的客户端")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_admin_conns)
+
+    a = asub.add_parser("stop", help="结束一条会话，或一个用户的全部会话")
+    g = a.add_mutually_exclusive_group(required=True)
+    g.add_argument("--session", help="会话 ID")
+    g.add_argument("--user", help="用户名或 uid")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_admin_stop)
 
     p = add("whoami", cmd_whoami, "显示当前用户、计算账户与可用分区")
     p.add_argument("--json", action="store_true")

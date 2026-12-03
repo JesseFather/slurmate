@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# Copyright 2026 JesseFather
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+slurmate-tui — 站点管理的全屏终端界面
+==============================================================================
+
+由 `slurmate admin`（不带子命令）加载，本身不直接执行。界面只通过子进程
+调用 `slurmate` 的既有子命令，不复制协议、权限与释放流程的任何判据。
+
+四页：会话、连接、服务、插件。数据来自：
+
+    会话    slurmate admin sessions --json
+    连接    slurmate admin conns --json
+    服务    slurmate service status --json
+    插件    slurmate plugins --json
+
+写动作也走子命令（`admin stop`、`service restart`、`plugin install` 等），
+所以界面里的每一次操作与在命令行里敲那一行是同一件事。
+
+为什么用 curses 而不是第三方库：站点端只发一个包，目标机只保证有 python3
+与 systemd，不能引入 Rust、Node 或 pip 包。标准库的 curses 够用。
+
+中文宽度：终端按列排版，一个中文字符占两列。`dwidth` / `clip` / `pad` 按
+显示列数算，不按字符数算；否则表格在中文用户名或插件名下面会错位。
+"""
+
+import curses
+import json
+import subprocess
+import sys
+import time
+import unicodedata
+
+PAGE_SESSIONS, PAGE_CONNS, PAGE_SERVICE, PAGE_PLUGINS = range(4)
+PAGE_NAMES = ("会话", "连接", "服务", "插件")
+REFRESH_SECONDS = 3.0
+
+# 颜色对的名字。初始化失败时（终端不支持颜色）全部退回默认。
+C_TITLE, C_OK, C_WARN, C_ERR, C_DIM, C_SEL = 1, 2, 3, 4, 5, 6
+
+
+# ── 显示宽度 ────────────────────────────────────────────────────────────────
+def ch_width(ch):
+    """一个字符占几列。组合字符 0 列，东亚宽字符 2 列，其余 1 列。"""
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def dwidth(text):
+    return sum(ch_width(c) for c in str(text))
+
+
+def clip(text, width):
+    """按显示列数截断，不把一个宽字符切成半个。"""
+    out, used = [], 0
+    for ch in str(text):
+        w = ch_width(ch)
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def pad(text, width, align="left"):
+    """补空格到显示列数。已经超宽的先截断。"""
+    text = clip(text, width)
+    gap = width - dwidth(text)
+    if gap <= 0:
+        return text
+    return (" " * gap + text) if align == "right" else (text + " " * gap)
+
+
+def table_row(cells, widths, sep="  "):
+    return sep.join(pad(str(c), w) for c, w in zip(cells, widths))
+
+
+def ago(ts, span):
+    """`span` 由 CLI 传进来。秒数怎么说是用户可见文案，只留那一份实现。"""
+    if not ts:
+        return "-"
+    return span(time.time() - ts) + "前"
+
+
+# ── 数据 ────────────────────────────────────────────────────────────────────
+class ScreenError(Exception):
+    pass
+
+
+class Runner(object):
+    """调用 `slurmate` 自身。测试可以换成一个返回固定输出的可调用对象。"""
+
+    def __init__(self, cli_path, python=None):
+        self.cli_path = cli_path
+        self.python = python or sys.executable
+
+    def __call__(self, args, timeout=120.0):
+        try:
+            p = subprocess.run(
+                [self.python, self.cli_path] + list(args),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "", "命令超时（%d 秒）" % int(timeout)
+        except OSError as e:
+            return 127, "", "无法启动命令：%s" % e
+        return p.returncode, p.stdout, p.stderr
+
+
+def load_json(runner, args, timeout=20.0):
+    rc, out, err = runner(list(args) + ["--json"], timeout=timeout)
+    if rc != 0:
+        raise ScreenError((err or out).strip() or "命令失败（退出码 %d）" % rc)
+    try:
+        return json.loads(out)
+    except ValueError as e:
+        raise ScreenError("命令输出不是合法 JSON：%s" % e)
+
+
+def filter_sessions(rows, query):
+    q = (query or "").strip().lower()
+    if not q:
+        return list(rows)
+    keys = ("user", "uid", "job_id", "state", "node",
+            "service_kind", "service_plugin", "keeper")
+    out = []
+    for s in rows:
+        hay = " ".join(str(s.get(k) or "") for k in keys).lower()
+        if q in hay:
+            out.append(s)
+    return out
+
+
+def filter_plugins(rows, query):
+    q = (query or "").strip().lower()
+    if not q:
+        return list(rows)
+    out = []
+    for p in rows:
+        hay = " ".join(str(p.get(k) or "") for k in
+                       ("id", "name", "title", "version")).lower()
+        if q in hay:
+            out.append(p)
+    return out
+
+
+# ── 提示状态机（确认 / 输入）──────────────────────────────────────────────
+class Prompt(object):
+    """底部的确认与输入。不依赖 curses，测试直接喂字符。"""
+
+    def __init__(self, kind, message, action=None, secret=False):
+        self.kind = kind          # "confirm" 或 "input"
+        self.message = message
+        self.action = action
+        self.buffer = ""
+        self.secret = secret
+
+    def key(self, ch):
+        """返回 (状态, 结果)：状态是 open / done / cancel。"""
+        if self.kind == "confirm":
+            if ch in (ord("y"), ord("Y"), 10, 13):
+                return "done", self.action
+            if ch in (ord("n"), ord("N"), 27):
+                return "cancel", None
+            return "open", None
+        if ch in (10, 13):
+            return "done", self.buffer
+        if ch in (27,):
+            return "cancel", None
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            self.buffer = self.buffer[:-1]
+            return "open", None
+        if 32 <= ch < 127:
+            self.buffer += chr(ch)
+        return "open", None
+
+
+# ── 界面 ────────────────────────────────────────────────────────────────────
+class App(object):
+    def __init__(self, stdscr, runner, state_text, span):
+        self.scr = stdscr
+        self.runner = runner
+        self.state_text = state_text
+        self.span = span
+        self.page = PAGE_SESSIONS
+        self.status = ""
+        self.status_kind = "info"
+        self.prompt = None
+        self.detail = None
+        self.output = None
+        self.output_title = ""
+        self.output_top = 0
+        self.sel = [0, 0, 0, 0]
+        self.query = {PAGE_SESSIONS: "", PAGE_PLUGINS: ""}
+        self.sessions = []
+        self.conns = []
+        self.service = None
+        self.plugins = []
+        self.problems = []
+        self.last_refresh = 0.0
+        self.colors = False
+        self.loaded = {PAGE_SESSIONS: False, PAGE_CONNS: False,
+                       PAGE_SERVICE: False, PAGE_PLUGINS: False}
+
+    # ── 数据 ──
+    def refresh(self, page=None, quiet=True):
+        page = self.page if page is None else page
+        try:
+            if page == PAGE_SESSIONS:
+                d = load_json(self.runner, ["admin", "sessions"])
+                self.sessions = d.get("sessions") or []
+            elif page == PAGE_CONNS:
+                d = load_json(self.runner, ["admin", "conns"])
+                self.conns = d.get("conns") or []
+            elif page == PAGE_SERVICE:
+                self.service = load_json(self.runner, ["service", "status"])
+            elif page == PAGE_PLUGINS:
+                d = load_json(self.runner, ["plugins"])
+                self.plugins = d.get("plugins") or []
+                self.problems = d.get("problems") or []
+            self.loaded[page] = True
+            if not quiet:
+                self.set_status("已刷新", "ok")
+        except ScreenError as e:
+            self.set_status(str(e), "err")
+        self.last_refresh = time.monotonic()
+
+    def set_status(self, text, kind="info"):
+        self.status = text
+        self.status_kind = kind
+
+    def visible(self, page):
+        if page == PAGE_SESSIONS:
+            return filter_sessions(self.sessions, self.query[PAGE_SESSIONS])
+        if page == PAGE_PLUGINS:
+            return filter_plugins(self.plugins, self.query[PAGE_PLUGINS])
+        return []
+
+    # ── 颜色 ──
+    def init_colors(self):
+        self.colors = False
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(C_TITLE, curses.COLOR_CYAN, -1)
+            curses.init_pair(C_OK, curses.COLOR_GREEN, -1)
+            curses.init_pair(C_WARN, curses.COLOR_YELLOW, -1)
+            curses.init_pair(C_ERR, curses.COLOR_RED, -1)
+            curses.init_pair(C_DIM, curses.COLOR_WHITE, -1)
+            curses.init_pair(C_SEL, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            self.colors = True
+        except curses.error:
+            self.colors = False
+
+    def attr(self, pair=0, extra=0):
+        if not self.colors:
+            return extra
+        return curses.color_pair(pair) | extra
+
+    # ── 绘制 ──
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 10 or w < 60:
+            scr.addstr(0, 0, "终端过小：至少需要 60 列 × 10 行。")
+            scr.refresh()
+            return
+        self.draw_header(w)
+        if self.page == PAGE_SESSIONS:
+            self.draw_sessions(2, h - 3, w)
+        elif self.page == PAGE_CONNS:
+            self.draw_conns(2, h - 3, w)
+        elif self.page == PAGE_SERVICE:
+            self.draw_service(2, h - 3, w)
+        else:
+            self.draw_plugins(2, h - 3, w)
+        self.draw_footer(h - 1, w)
+        if self.prompt:
+            self.draw_prompt(h - 2, w)
+        if self.detail is not None:
+            self.draw_detail(h, w)
+        if self.output is not None:
+            self.draw_output(h, w)
+        scr.refresh()
+
+    def draw_header(self, w):
+        title = " Slurmate 站点管理 "
+        self.scr.addstr(0, 0, pad(title, w), self.attr(C_TITLE, curses.A_BOLD))
+        x = dwidth(title)
+        for i, name in enumerate(PAGE_NAMES):
+            label = " %s " % name
+            if x + dwidth(label) >= w:
+                break
+            if i == self.page:
+                self.scr.addstr(0, x, label, self.attr(C_SEL, curses.A_BOLD))
+            else:
+                self.scr.addstr(0, x, label, self.attr(C_DIM))
+            x += dwidth(label)
+        clock = time.strftime("%Y-%m-%d %H:%M:%S")
+        if w - dwidth(clock) - 1 > x:
+            self.scr.addstr(0, w - dwidth(clock) - 1, clock,
+                            self.attr(C_DIM))
+
+    def _line(self, y, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if y >= h:
+            return
+        self.scr.addstr(y, 0, pad(text, w - 1), attr)
+
+    def draw_sessions(self, top, height, w):
+        rows = self.visible(PAGE_SESSIONS)
+        q = self.query[PAGE_SESSIONS]
+        head = "会话 %d 条%s" % (len(rows), ("，过滤：%s" % q) if q else "")
+        self._line(top, head, self.attr(C_TITLE, curses.A_BOLD))
+        header = ["用户", "uid", "作业", "状态", "节点", "端口", "插件", "心跳"]
+        widths = [12, 6, 8, 10, 12, 6, 18, 10]
+        if w < 100:
+            widths = [10, 5, 7, 9, 10, 5, 14, 10]
+        if w >= 120:
+            header.append("看护者")
+            widths.append(16)
+        self._line(top + 1, table_row(header, widths), self.attr(C_DIM))
+        self._line(top + 2, "-" * min(w - 1, sum(widths) + 2 * len(widths)))
+        body = top + 3
+        room = max(1, height - 3)
+        if not rows:
+            self._line(body, "（没有占用中的会话）")
+            return
+        sel = min(self.sel[PAGE_SESSIONS], len(rows) - 1)
+        self.sel[PAGE_SESSIONS] = sel
+        start = max(0, sel - room + 1)
+        for i, s in enumerate(rows[start:start + room]):
+            cells = [s.get("user") or "-", s.get("uid"),
+                     s.get("job_id") or "-", self.state_text(s.get("state")),
+                     s.get("node") or "-", s.get("service_port") or "-",
+                     s.get("service_kind") or s.get("service_plugin") or "-",
+                     ago(s.get("last_hb_at"), self.span)]
+            if len(header) == 9:
+                cells.append((s.get("keeper") or "-")[:16])
+            line = table_row(cells, widths)
+            attr = self.attr(C_SEL, curses.A_BOLD) if start + i == sel else 0
+            self._line(body + i, line, attr)
+
+    def draw_conns(self, top, height, w):
+        rows = self.conns
+        self._line(top, "连接 %d 条（瞬时）" % len(rows),
+                   self.attr(C_TITLE, curses.A_BOLD))
+        header = ["用户", "uid", "客户端", "连接时长", "常驻"]
+        widths = [12, 6, 24, 12, 6]
+        self._line(top + 1, table_row(header, widths), self.attr(C_DIM))
+        self._line(top + 2, "-" * min(w - 1, sum(widths) + 2 * len(widths)))
+        body = top + 3
+        room = max(1, height - 3)
+        if not rows:
+            self._line(body, "（此刻没有连接）")
+            return
+        sel = min(self.sel[PAGE_CONNS], len(rows) - 1)
+        self.sel[PAGE_CONNS] = sel
+        start = max(0, sel - room + 1)
+        for i, c in enumerate(rows[start:start + room]):
+            name = c.get("client_name") or c.get("client_id") or "-"
+            cells = [c.get("user") or "-", c.get("uid"), name,
+                     self.span(c.get("connected_seconds") or 0),
+                     "是" if c.get("subscribed") else "否"]
+            attr = self.attr(C_SEL, curses.A_BOLD) if start + i == sel else 0
+            self._line(body + i, table_row(cells, widths), attr)
+
+    def draw_service(self, top, height, w):
+        d = self.service or {}
+        state = d.get("systemd") or "未知"
+        state = {"active": "运行中", "inactive": "未运行", "failed": "启动失败",
+                 "missing": "没有 systemctl", "unknown": "未知"}.get(state, state)
+        daemon = d.get("daemon")
+        self._line(top, "服务", self.attr(C_TITLE, curses.A_BOLD))
+        y = top + 1
+        self._line(y, "systemd：%s" % state)
+        y += 1
+        if daemon is None:
+            self._line(y, "守护进程：不应答（看日志：journalctl -u slurmate-sessiond）",
+                       self.attr(C_ERR))
+            y += 1
+        elif daemon.get("old"):
+            self._line(y, "守护进程：运行中（版本 %s，不报详细状态）"
+                          % (daemon.get("version") or "?"))
+            y += 1
+        else:
+            cfg = daemon.get("config") or {}
+            lr = cfg.get("last_reload") or {}
+            sessions = daemon.get("sessions") or {}
+            plugins = daemon.get("plugins") or {}
+            rng = daemon.get("port_range") or [0, 0]
+            lines = [
+                "版本：%s    pid：%s" % (daemon.get("version") or "?",
+                                         daemon.get("pid") or "?"),
+                "配置：%s" % (cfg.get("path") or "-"),
+                "载入：%s（摘要 %s）" % (
+                    time.strftime("%Y-%m-%d %H:%M:%S",
+                                  time.localtime(cfg.get("loaded_at") or 0)),
+                    (cfg.get("digest") or "")[:12]),
+                "会话：%s 个占着位置" % sessions.get("active", 0),
+                "插件：%s 个，%s 个启用" % (plugins.get("total", 0),
+                                           plugins.get("enabled", 0)),
+                "端口池：%s-%s；nft 表：%s" % (
+                    rng[0], rng[1],
+                    "在位" if daemon.get("nft_table") else "读取失败"),
+            ]
+            if cfg.get("digest") and cfg.get("on_disk_digest") \
+                    and cfg.get("digest") != cfg.get("on_disk_digest"):
+                lines.append("!! 盘上的配置与已载入的不一致，有改动尚未生效")
+            if lr.get("seq"):
+                lines.append("上一次重载：%s（%s）%s" % (
+                    "接受" if lr.get("ok") else "拒绝",
+                    time.strftime("%H:%M:%S",
+                                  time.localtime(lr.get("at") or 0)),
+                    lr.get("error") or ""))
+            for line in lines:
+                if y >= top + height - 2:
+                    break
+                attr = self.attr(C_WARN) if line.startswith("!!") else 0
+                self._line(y, line, attr)
+                y += 1
+        y += 1
+        self._line(y, "操作：s 启动  S 停止  R 重启  L 热重载  c 自检",
+                   self.attr(C_DIM))
+
+    def draw_plugins(self, top, height, w):
+        rows = self.visible(PAGE_PLUGINS)
+        q = self.query[PAGE_PLUGINS]
+        self._line(top, "插件 %d 个%s" % (len(rows),
+                                          ("，过滤：%s" % q) if q else ""),
+                   self.attr(C_TITLE, curses.A_BOLD))
+        header = ["插件", "状态", "版本", "缺省资源", "说明"]
+        widths = [18, 8, 9, 30, 24]
+        self._line(top + 1, table_row(header, widths), self.attr(C_DIM))
+        self._line(top + 2, "-" * min(w - 1, sum(widths) + 2 * len(widths)))
+        body = top + 3
+        room = max(1, height - 5)
+        if not rows:
+            self._line(body, "（本站没有安装任何插件）")
+        else:
+            sel = min(self.sel[PAGE_PLUGINS], len(rows) - 1)
+            self.sel[PAGE_PLUGINS] = sel
+            start = max(0, sel - room + 1)
+            for i, p in enumerate(rows[start:start + room]):
+                df = p.get("defaults") or {}
+                res = "%s 核 / %s / %s" % (df.get("cpus"), df.get("mem"),
+                                           df.get("time") or "?")
+                cells = [p.get("name"), "已启用" if p.get("enabled") else "已停用",
+                         p.get("version") or "?", res, p.get("title") or ""]
+                attr = self.attr(C_SEL, curses.A_BOLD) if start + i == sel else 0
+                self._line(body + i, table_row(cells, widths), attr)
+        if self.problems:
+            y = min(top + height - 1, body + room)
+            self._line(y, "有 %d 个插件未能加载（见 `slurmate plugins`）"
+                       % len(self.problems), self.attr(C_WARN))
+
+    def draw_footer(self, y, w):
+        hints = {
+            PAGE_SESSIONS: "j/k 移动  Enter 详情  d 结束  u 结束该用户  / 过滤  r 刷新  1-4 换页  q 退出",
+            PAGE_CONNS: "j/k 移动  r 刷新  1-4 换页  q 退出",
+            PAGE_SERVICE: "s 启动  S 停止  R 重启  L 热重载  c 自检  r 刷新  1-4 换页  q 退出",
+            PAGE_PLUGINS: "j/k 移动  d 卸载  i 安装  s 同步  / 过滤  r 刷新  1-4 换页  q 退出",
+        }[self.page]
+        if self.status:
+            attr = {"ok": C_OK, "err": C_ERR, "warn": C_WARN}.get(
+                self.status_kind, C_DIM)
+            self._line(y, self.status, self.attr(attr, curses.A_BOLD))
+        else:
+            self._line(y, hints, self.attr(C_DIM))
+
+    def draw_prompt(self, y, w):
+        p = self.prompt
+        if p.kind == "confirm":
+            text = "%s  [y/N]" % p.message
+        else:
+            text = "%s%s_" % (p.message, p.buffer)
+        self._line(y, text, self.attr(C_WARN, curses.A_BOLD))
+
+    def draw_detail(self, h, w):
+        s = self.detail
+        res = s.get("resources") or {}
+        if isinstance(res, dict):
+            res_text = "%s 核 / %s" % (res.get("cpus") or "?",
+                                       res.get("mem") or "?")
+            g = res.get("gres")
+            if isinstance(g, dict) and g.get("count"):
+                res_text += " / %s%s:%s" % (
+                    g.get("name") or "", (":" + g["type"]) if g.get("type") else "",
+                    g.get("count"))
+        else:
+            res_text = str(res)
+        lines = [
+            "会话详情",
+            "会话 ID    %s" % (s.get("session_id") or "-"),
+            "用户       %s（uid %s）" % (s.get("user") or "-", s.get("uid")),
+            "作业       %s" % (s.get("job_id") or "-"),
+            "状态       %s" % self.state_text(s.get("state")),
+            "分区       %s" % (s.get("partition") or "-"),
+            "资源       %s" % res_text,
+            "节点       %s（%s）" % (s.get("node") or "-",
+                                      s.get("node_ip") or "-"),
+            "端口       %s" % (s.get("service_port") or "-"),
+            "隧道       %s" % (s.get("tunnel_target") or "-"),
+            "插件       %s" % (s.get("service_plugin")
+                                or s.get("service_kind") or "-"),
+            "看护者     %s" % (s.get("keeper") or "-"),
+            "最后心跳   %s" % ago(s.get("last_hb_at"), self.span),
+            "续期次数   %s" % (s.get("renew_count") or 0),
+            "认证       %s" % (s.get("auth_mode") or "-"),
+            "账户       %s" % (s.get("account") or "-"),
+            "备注       %s" % (s.get("note") or "-"),
+            "",
+            "任意键关闭",
+        ]
+        body_top, body_bottom = 2, h - 2
+        top = body_top + max(0, (body_bottom - body_top - len(lines)) // 2)
+        box_w = min(w - 4, max(dwidth(x) for x in lines) + 4)
+        # 先擦掉整个内容区：详情是覆盖层，不清底色的话下面那一页的表格会从
+        #   弹窗左边与右边露出来，读起来像两页叠在一起。
+        for y in range(body_top, body_bottom):
+            self.scr.addstr(y, 0, " " * (w - 1))
+        for i, line in enumerate(lines):
+            y = top + i
+            if y >= h - 1:
+                break
+            self.scr.addstr(y, 2, pad(line, box_w - 2),
+                            self.attr(C_SEL if i == 0 else 0,
+                                      curses.A_BOLD if i == 0 else 0))
+
+    def draw_output(self, h, w):
+        lines = self.output
+        top = 2
+        box_h = h - 4
+        for y in range(top, min(h - 1, top + box_h)):
+            self.scr.addstr(y, 0, " " * (w - 1))
+        self._line(top, self.output_title, self.attr(C_TITLE, curses.A_BOLD))
+        start = min(self.output_top, max(0, len(lines) - (box_h - 3)))
+        for i, line in enumerate(lines[start:start + box_h - 3]):
+            self._line(top + 1 + i, line)
+        self._line(top + box_h - 2, "j/k 滚动  q 关闭",
+                   self.attr(C_DIM))
+
+    # ── 事件 ──
+    def loop(self):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.scr.keypad(True)
+        self.scr.timeout(200)
+        self.init_colors()
+        self.refresh()
+        while True:
+            self.draw()
+            ch = self.scr.getch()
+            if self.output is not None:
+                self.handle_output(ch)
+                continue
+            if self.detail is not None:
+                self.detail = None
+                continue
+            if self.prompt is not None:
+                self.handle_prompt(ch)
+                continue
+            if time.monotonic() - self.last_refresh >= REFRESH_SECONDS \
+                    and self.page in (PAGE_SESSIONS, PAGE_CONNS, PAGE_SERVICE):
+                self.refresh(quiet=True)
+            if self.handle_key(ch):
+                return 0
+
+    def handle_output(self, ch):
+        if ch in (ord("q"), 27):
+            self.output = None
+            return True
+        if ch in (ord("j"), curses.KEY_DOWN):
+            self.output_top = min(self.output_top + 1,
+                                  max(0, len(self.output) - 1))
+        elif ch in (ord("k"), curses.KEY_UP):
+            self.output_top = max(0, self.output_top - 1)
+        return True
+
+    def handle_prompt(self, ch):
+        state, result = self.prompt.key(ch)
+        if state == "open":
+            return
+        action = self.prompt.action
+        self.prompt = None
+        if state == "cancel":
+            self.set_status("已取消", "info")
+            return
+        if action and action[0] == "filter":
+            page = action[1]
+            self.query[page] = result or ""
+            self.sel[page] = 0
+            return
+        if action and action[0] == "install":
+            self.do_install(result)
+            return
+        if action:
+            self.do_action(action)
+
+    def handle_key(self, ch):
+        if ch in (ord("q"), 27):
+            return True
+        if ch in (ord("1"), ord("2"), ord("3"), ord("4")):
+            page = ch - ord("1")
+            if not self.loaded[page]:
+                self.refresh(page=page)
+            self.page = page
+            return False
+        if ch == ord("r"):
+            self.refresh(quiet=False)
+            return False
+        if self.page == PAGE_SESSIONS:
+            return self.key_sessions(ch)
+        if self.page == PAGE_CONNS:
+            return self.key_conns(ch)
+        if self.page == PAGE_SERVICE:
+            return self.key_service(ch)
+        return self.key_plugins(ch)
+
+    def move(self, page, delta):
+        rows = (self.visible(page) if page in (PAGE_SESSIONS, PAGE_PLUGINS)
+                else self.conns)
+        if not rows:
+            return
+        self.sel[page] = max(0, min(len(rows) - 1, self.sel[page] + delta))
+
+    def key_sessions(self, ch):
+        if ch in (ord("j"), curses.KEY_DOWN):
+            self.move(PAGE_SESSIONS, 1)
+        elif ch in (ord("k"), curses.KEY_UP):
+            self.move(PAGE_SESSIONS, -1)
+        elif ch in (10, 13):
+            rows = self.visible(PAGE_SESSIONS)
+            if rows:
+                self.detail = rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)]
+        elif ch == ord("/"):
+            self.prompt = Prompt("input", "过滤：")
+            self.prompt.action = ("filter", PAGE_SESSIONS)
+        elif ch == ord("d"):
+            rows = self.visible(PAGE_SESSIONS)
+            if rows:
+                s = rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)]
+                self.prompt = Prompt(
+                    "confirm", "结束 %s 的作业 %s？"
+                    % (s.get("user") or s.get("uid"), s.get("job_id") or "-"),
+                    action=("stop_session", s.get("session_id")))
+        elif ch == ord("u"):
+            rows = self.visible(PAGE_SESSIONS)
+            if rows:
+                s = rows[min(self.sel[PAGE_SESSIONS], len(rows) - 1)]
+                n = sum(1 for x in self.sessions if x.get("uid") == s.get("uid"))
+                self.prompt = Prompt(
+                    "confirm", "结束 %s 的全部 %d 条会话？"
+                    % (s.get("user") or s.get("uid"), n),
+                    action=("stop_user", s.get("uid")))
+        return False
+
+    def key_conns(self, ch):
+        if ch in (ord("j"), curses.KEY_DOWN):
+            self.move(PAGE_CONNS, 1)
+        elif ch in (ord("k"), curses.KEY_UP):
+            self.move(PAGE_CONNS, -1)
+        return False
+
+    def key_service(self, ch):
+        acts = {
+            ord("s"): ("启动守护进程？", ["service", "start"], 130),
+            ord("S"): ("停止服务会取消本站全部会话，确定？",
+                       ["service", "stop"], 130),
+            ord("R"): ("重启守护进程？会先排空，不会取消会话。",
+                       ["service", "restart"], 150),
+            ord("L"): ("热重载配置与派生物？", ["service", "reload"], 130),
+            ord("c"): None,
+        }
+        if ch == ord("c"):
+            self.run_blocking(["service", "check"], "配置自检", 60)
+        elif ch in acts and acts[ch] is not None:
+            msg, argv, timeout = acts[ch]
+            self.prompt = Prompt("confirm", msg,
+                                 action=("run", argv, timeout))
+        return False
+
+    def key_plugins(self, ch):
+        if ch in (ord("j"), curses.KEY_DOWN):
+            self.move(PAGE_PLUGINS, 1)
+        elif ch in (ord("k"), curses.KEY_UP):
+            self.move(PAGE_PLUGINS, -1)
+        elif ch == ord("/"):
+            self.prompt = Prompt("input", "过滤：")
+            self.prompt.action = ("filter", PAGE_PLUGINS)
+        elif ch == ord("i"):
+            self.prompt = Prompt("input", "输入 .splug 路径：")
+            self.prompt.action = ("install",)
+        elif ch == ord("s"):
+            self.prompt = Prompt("confirm", "对齐站点的插件配置与作业脚本？",
+                                 action=("run", ["plugin", "sync"], 60))
+        elif ch == ord("d"):
+            rows = self.visible(PAGE_PLUGINS)
+            if rows:
+                p = rows[min(self.sel[PAGE_PLUGINS], len(rows) - 1)]
+                self.prompt = Prompt(
+                    "confirm", "卸载插件 %s（%s）？"
+                    % (p.get("name"), p.get("version") or "?"),
+                    action=("run", ["plugin", "uninstall", p.get("id")], 90))
+        return False
+
+    def do_action(self, action):
+        kind = action[0]
+        if kind == "stop_session":
+            self.run_blocking(["admin", "stop", "--session", action[1]],
+                              "结束会话", 40)
+            return
+        if kind == "stop_user":
+            self.run_blocking(["admin", "stop", "--user", str(action[1])],
+                              "结束该用户的会话", 60)
+            return
+        if kind == "run":
+            self.run_blocking(action[1], "执行 %s" % " ".join(action[1]),
+                              action[2])
+
+    def do_install(self, path):
+        path = (path or "").strip()
+        if not path:
+            self.set_status("路径为空", "warn")
+            return
+        self.prompt = Prompt("confirm", "安装 %s？" % path,
+                             action=("run", ["plugin", "install", path], 120))
+
+    def run_blocking(self, argv, title, timeout):
+        self.set_status("正在执行：%s" % " ".join(argv), "warn")
+        self.draw()
+        rc, out, err = self.runner(argv, timeout=timeout)
+        text = ((out or "") + ("\n" if out and err else "") + (err or "")).strip()
+        lines = text.splitlines() if text else ["（没有输出）"]
+        lines.append("")
+        lines.append("退出码：%d" % rc)
+        self.output = lines
+        self.output_title = title
+        self.output_top = 0
+        self.set_status("完成（退出码 %d）" % rc if rc == 0 else
+                        "失败（退出码 %d）" % rc, "ok" if rc == 0 else "err")
+        self.refresh(quiet=True)
+
+
+def run(cli_path, state_text, span):
+    """入口。`state_text` 与 `span` 由 CLI 传进来，界面不复制这两份文案。"""
+    return curses.wrapper(_main, cli_path, state_text, span)
+
+
+def _main(stdscr, cli_path, state_text, span):
+    app = App(stdscr, Runner(cli_path), state_text, span)
+    try:
+        return app.loop()
+    except KeyboardInterrupt:
+        return 130

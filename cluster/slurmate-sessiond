@@ -69,14 +69,14 @@ import time
 #   第四处（package-lock）容易漏：`npm ci` 不比较 lock 里根那个
 #   version 字段，所以它可能停在旧值而没人发现。
 #   规则见下面「版本号：两套方案」。
-VERSION = "0.39"
+VERSION = "0.40"
 # 发布标识：这一份是哪一个预览版（或正式版）。`--version`、`daemon` 应答里那
 #   一格、审计与启动日志报它，站点包名也用它。形状是 `VERSION` 后面跟可选的
 #   `-<后缀>`；正式版没有后缀，那时它与 `VERSION` 逐字相同。
 #   它不是协议版本：`ping` 报的仍是 `VERSION`。rc 与正式版之间的协议
 #   完全一样，把它报成两个号会让客户端判成"对面不是我们的守护进程"。
 #   与 `cluster/slurmate` 的那一行必须相同，由 .github/workflows/checks.yml 断言。
-RELEASE = "0.39"
+RELEASE = "0.40-rc1"
 # 这一版在基线之上多支持的几样东西。客户端据此决定用不用新行为，而不是
 #   拿版本号猜 —— 后者在 0.y 期间连拦都不拦（见 docs/PROTOCOL.md〈三方〉）。
 # 缺省即基线：不在这一个列表里的，客户端必须按最老的行为处理。
@@ -8413,7 +8413,7 @@ class Conn(object):
     __slots__ = ("cfg", "sock", "uid", "gid", "inbuf", "out", "out_off",
                  "rx_eof", "eof_at", "subscribed", "seq", "stale",
                  "pushed_at", "sent_digest", "want", "closing",
-                 "client_id", "client_name")
+                 "client_id", "client_name", "since")
 
     def __init__(self, cfg, sock, uid, gid):
         # 拿 cfg 而不是直接读模块常量：两个水位是实测调出来的，而用例要
@@ -8441,6 +8441,9 @@ class Conn(object):
         #   它能不能写会话行上那一格 `keeper`。见 op_heartbeat 的 docstring。
         self.client_id = None       # 自报的客户端 id；None = 没报名（老客户端）
         self.client_name = None     # 只用于显示，判等从不看它
+        # 连接建立的那一刻。管理面报"连了多久"要用，别在查询时另起一个
+        #   起点：那会把一条一直连着的连接越报越短。
+        self.since = time.time()
 
     # ── 出站 ────────────────────────────────────────────────────────────────
     def pending(self):
@@ -10516,6 +10519,14 @@ class Sessiond(object):
                 return self.op_cluster(uid)
             if op == "history":
                 return self.op_history(uid)
+            # 管理面：只有 root。判断在各个 op 里，与 drain / stop_all 同一条
+            #   判据，不靠"CLI 不给普通用户这个子命令"（socket 谁都连得上）。
+            if op == "admin_sessions":
+                return self.op_admin_sessions(uid, req)
+            if op == "admin_stop":
+                return self.op_admin_stop(uid, req)
+            if op == "admin_conns":
+                return self.op_admin_conns(uid)
             return self._err(2, "unknown_op", op)
         except Exception as e:                               # noqa: BLE001
             log.exception("RPC %s 处理异常", op)
@@ -10621,6 +10632,129 @@ class Sessiond(object):
             "remaining": len(self.store.by_state(OCCUPYING_STATES)),
             "draining": {"until": int(self.drain_until)},
         })
+
+    # ── RPC：管理（root）───────────────────────────────────────────────────
+    # 这一组是站点管理员的入口。判据只有一条：调用者的 uid 是 0。不能按
+    #   "CLI 有没有这个子命令"来判：socket 是 0666，任何本地用户都连得上，
+    #   而 `slurmate` 那个脚本本身也是所有用户可执行的。
+    #
+    # 它们与用户自己的 `list` / `status` 是两件事，不合并：后者按调用者
+    #   的 uid 过滤，别人的会话与不存在的会话回同一句 not_found。管理面是
+    #   root 跨用户看，所以它必须是一个单独的、root 专属的门。
+    def op_admin_sessions(self, uid, req):
+        """全站的会话，可按 uid 过滤。
+
+        只列占用中的那几种状态（与 `stop_all` 同一份名单）：管理员问的
+        "谁在连"就是这一组。已结束的会话不在这里，历史是另一件事。
+        """
+        if uid != 0:
+            return self._err(4, "forbidden",
+                             "只有 root 能查看全部会话（它会显示别人的会话）。")
+        want = req.get("uid")
+        if want is None:
+            rows = self.store.by_state(OCCUPYING_STATES)
+        elif isinstance(want, bool) or not isinstance(want, int) or want < 0:
+            return self._err(2, "bad_request", "uid 必须是非负整数")
+        else:
+            rows = self.store.by_uid(want, OCCUPYING_STATES)
+        rows.sort(key=lambda s: (s["uid"], s["created_at"] or 0))
+        out = []
+        for s in rows:
+            d = self.session_view(s, with_secret=False)
+            # 用户名按 NSS 现查，取不到就是 null。不拿数据库里那一列：
+            #   它是提交时抄下来的，改名之后会与系统对不上，而管理要看的是
+            #   "此刻这个 uid 是谁"。
+            d["uid"] = s["uid"]
+            d["user"] = self.user_name(s["uid"])
+            out.append(d)
+        return self._ok({"sessions": out})
+
+    def op_admin_stop(self, uid, req):
+        """结束一条会话，或者一个用户的全部会话。
+
+        两个目标二选一，不是"先按用户再按会话"：同时给的话，调用者以为
+        自己在做一件事，实际做了另一件，而回包说不清是哪一件。
+
+        释放走 `begin_release` / `_release_quietly` 那一份，与 `goodbye`、
+        `stop_all` 同一条路。这里不打开排空窗口：它只停目标，不替全站
+        拒新提交。
+        """
+        if uid != 0:
+            return self._err(4, "forbidden",
+                             "只有 root 能结束别人的会话。")
+        sid = req.get("session_id")
+        want = req.get("uid")
+        if (sid is None) == (want is None):
+            return self._err(2, "bad_request",
+                             "session_id 与 uid 必须恰好给一个")
+        if sid is not None:
+            s = self.store.get(str(sid))
+            if not s or s["state"] not in OCCUPYING_STATES:
+                return self._err(3, "not_found")
+            rows = [s]
+            target = {"session_id": s["session_id"]}
+        else:
+            if isinstance(want, bool) or not isinstance(want, int) or want < 0:
+                return self._err(2, "bad_request", "uid 必须是非负整数")
+            rows = self.store.by_uid(want, OCCUPYING_STATES)
+            target = {"uid": want}
+        stopped, expired, failed = [], [], []
+        for s in rows:
+            if s["state"] == ST_RELEASING:
+                # 已经在释放流程里：不重复 scancel，等 phase_release 收尾。
+                continue
+            if not s["job_id"]:
+                # reserved：没有作业可取消，走同一个释放入口落到 expired。
+                self.begin_release(s, "admin_stop", final_state=ST_EXPIRED)
+                expired.append({"session_id": s["session_id"],
+                                "uid": s["uid"]})
+                continue
+            item = {"session_id": s["session_id"], "uid": s["uid"],
+                    "job_id": s["job_id"]}
+            if self._release_quietly(s, "admin_stop"):
+                stopped.append(item)
+            else:
+                failed.append(item)
+        remaining = len(self.store.by_state(OCCUPYING_STATES))
+        self.audit("admin_stop", target=target,
+                   stopped=[x["session_id"] for x in stopped],
+                   expired=[x["session_id"] for x in expired],
+                   cancel_failed=[x["session_id"] for x in failed],
+                   remaining=remaining)
+        return self._ok({
+            "target": target,
+            "stopped": stopped,
+            "expired": expired,
+            "cancel_failed": failed,
+            "remaining": remaining,
+        })
+
+    def op_admin_conns(self, uid):
+        """此刻连在守护进程上的连接。
+
+        这是瞬时的：连接一断就从列表里消失，没有历史。会话与连接是两件
+        事（断开不影响作业），所以这里报的是"谁此刻连着控制通道"，不是
+        "谁有作业在跑"；后者看 `admin_sessions`。
+
+        `client_id` / `client_name` 是客户端自报的，只适合显示，不能当
+        身份；身份是 `uid`，它来自内核的 `SO_PEERCRED`。
+        """
+        if uid != 0:
+            return self._err(4, "forbidden",
+                             "只有 root 能查看连接列表。")
+        now = time.time()
+        out = []
+        for c in self.conns():
+            out.append({
+                "uid": c.uid,
+                "user": self.user_name(c.uid),
+                "client_id": c.client_id,
+                "client_name": c.client_name,
+                "subscribed": bool(c.subscribed),
+                "connected_seconds": int(max(0.0, now - c.since)),
+            })
+        out.sort(key=lambda x: (x["uid"], -x["connected_seconds"]))
+        return self._ok({"conns": out, "at": now_ts()})
 
     # ── RPC：只读操作 ───────────────────────────────────────────────────────
     def op_whoami(self, uid, gid):
@@ -11327,22 +11461,28 @@ class Sessiond(object):
                                           s["service_port"],
                                           s.get("service_plugin"))] = s
 
+        # 规则名里带着别人的 uid、作业号与端口。普通用户跑 doctor 只报
+        #   条数，不列名字：别人的会话不该从这个入口露出来，与 `op_status`
+        #   回 not_found 是同一条判据。root 照旧看全，排查要用。
+        def names(rows):
+            if uid != 0 or not rows:
+                return ""
+            return "：" + "、".join(rows[:3]) + ("…" if len(rows) > 3 else "")
+
         if rules is not None:
             # 双向比较，不是数数量：数量相等而集合不等，保护照样是错的。
             missing = sorted(set(expected) - set(rules))
             checked += 1
             if missing:
                 note("rule_missing",
-                     "有 %d 条会话该有的 ACL 规则不在：%s"
-                     % (len(missing), "、".join(missing[:3])
-                        + ("…" if len(missing) > 3 else "")))
+                     "有 %d 条会话该有的 ACL 规则不在%s"
+                     % (len(missing), names(missing)))
             orphans = sorted(set(rules) - set(expected))
             checked += 1
             if orphans:
                 note("rule_orphan",
-                     "有 %d 条 ACL 规则与任何活跃会话都不一致：%s"
-                     % (len(orphans), "、".join(orphans[:3])
-                        + ("…" if len(orphans) > 3 else "")))
+                     "有 %d 条 ACL 规则与任何活跃会话都不一致%s"
+                     % (len(orphans), names(orphans)))
             # 每条会话规则都要能拆回 (uid, job, port)。判据用全量列举：
             #   `session_rules()` 只收认得出的那些，而"认不出"正是这里要报的
             #   状态 —— 少这一路，一条 `slurmate-sess-` 开头却拼不出字段的规则
@@ -11357,9 +11497,8 @@ class Sessiond(object):
                 note("rules_unreadable", "读取链上现有的全部规则 comment 失败")
             elif unparsable:
                 note("rule_unparsable",
-                     "有 %d 条规则的 comment 拆不开：%s"
-                     % (len(unparsable), "、".join(unparsable[:3])
-                        + ("…" if len(unparsable) > 3 else "")))
+                     "有 %d 条规则的 comment 拆不开%s"
+                     % (len(unparsable), names(unparsable)))
 
         out["consistent"] = rules is not None and set(rules) == set(expected)
 

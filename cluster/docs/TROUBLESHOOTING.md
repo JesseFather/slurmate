@@ -41,7 +41,17 @@ slurmate status --json
 ls -l ~/.slurmate/logs/slurm-*.{out,err}
 tail -100 ~/.slurmate/logs/slurm-<job_id>.out
 tail -100 ~/.slurmate/logs/slurm-<job_id>.err     # 抱怨都在这一份里
+
+# 5. 全站的会话与连接（要 root）
+sudo slurmate admin                             # 全屏界面：会话、连接、服务、插件
+sudo slurmate admin sessions                    # 谁有什么作业在哪台节点
+sudo slurmate admin conns                       # 此刻谁连着控制通道
+sudo slurmate admin stop --session <会话 ID>    # 结束一条
+sudo slurmate admin stop --user <用户名或 uid>   # 结束一个用户的全部
 ```
+
+`admin conns` 是瞬时的，断开就消失；`admin sessions` 看的是占用中的会话。
+两者不重合：断开连接不影响作业。
 
 审计日志里的事件名是最快的线索（`audit()`，`cluster/slurmate-sessiond`）：
 `submitted` / `enrolled` / `suspect` / `suspect_recovered` / `orphaned` / `releasing` /

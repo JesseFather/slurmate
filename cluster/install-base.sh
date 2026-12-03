@@ -837,7 +837,7 @@ fi
 # ── 源文件清单与可信性 ──────────────────────────────────────────────────────
 # 安装路径用它决定要不要自拷贝；卸载路径用它决定能不能执行同目录的
 #   `conf-merge.py`（那个文件会以 root 跑）。
-SRC_FILES=(slurmate-sessiond slurmate slurmate-uninstall run.sbatch slurmate.conf.example slurmate-sessiond.service nft-compare.py conf-merge.py)
+SRC_FILES=(slurmate-sessiond slurmate slurmate-tui slurmate-uninstall run.sbatch slurmate.conf.example slurmate-sessiond.service nft-compare.py conf-merge.py)
 ALL_SRC_FILES=()
 while IFS= read -r f; do
     [[ -n "$f" ]] && ALL_SRC_FILES+=("$f")
@@ -1040,7 +1040,8 @@ if [[ "$MODE" == "uninstall" ]]; then
 
     # 删文件前逐项确认"这确实是本系统装的文件"。
     # 站点配置单独判：它按设计就不含产品名。
-    for f in "$DAEMON" "$CLI" "$UNINSTALL" "$CONF" "$UNIT" \
+    for f in "$DAEMON" "$CLI" "$(dirname "$CLI")/slurmate-tui" \
+             "$UNINSTALL" "$CONF" "$UNIT" \
              "${SHARE_DIR}/nft-compare.py" \
              "${SHARE_DIR}/run.sbatch.template"; do
         if [[ ! -e "$f" ]]; then
@@ -1951,6 +1952,8 @@ fi
 
 install_one "${SRC_DIR}/slurmate-sessiond"  "$DAEMON"  755
 install_one "${SRC_DIR}/slurmate"           "$CLI"     755
+# 管理界面与 CLI 同目录。CLI 按 `__file__` 的旁边找它，所以两处必须同一次安装。
+install_one "${SRC_DIR}/slurmate-tui"       "$(dirname "$CLI")/slurmate-tui" 755
 install_one "${SRC_DIR}/nft-compare.py"     "${SHARE_DIR}/nft-compare.py" 644
 # 作业模板装到 `<SHARE_DIR>/run.sbatch.template`。
 #
