@@ -43,7 +43,7 @@ tail -100 ~/.slurmate/logs/slurm-<job_id>.out
 tail -100 ~/.slurmate/logs/slurm-<job_id>.err     # 抱怨都在这一份里
 
 # 5. 全站的会话与连接（要 root）
-sudo slurmate admin                             # 全屏界面：会话、连接、服务、插件
+sudo slurmate admin                             # 全屏界面：会话、连接、服务、插件、设置
 sudo slurmate admin sessions                    # 谁有什么作业在哪台节点
 sudo slurmate admin conns                       # 此刻谁连着控制通道
 sudo slurmate admin stop --session <会话 ID>    # 结束一条

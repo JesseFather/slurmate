@@ -14545,6 +14545,256 @@ exit 0
           and _cli_adm.human_state("suspect") == "连接中断（作业仍在运行）",
           _cli_adm.human_state("suspect"))
 
+    # ── 38 之后：配置的读与写（`--dump-config` 与 `slurmate config`）──────
+    #
+    # 这一组判两件事：界面看到的每一个键都来自配置本身（行号对得上），
+    #   以及写入只动那一个键那一行。改文件那条路先预演、后落盘，所以
+    #   「一个字节不动」也是判据的一部分。
+
+    _dump_keys = {k for k, _a, _k in mod.GLOBAL_DUMP_KEYS}
+    check("配置编辑面覆盖了全部站点通用键",
+          _dump_keys == set(mod.GLOBAL_KEYS),
+          "少了 %s；多了 %s" % (sorted(set(mod.GLOBAL_KEYS) - _dump_keys),
+                               sorted(_dump_keys - set(mod.GLOBAL_KEYS))))
+
+    _confdir = tempfile.mkdtemp(dir=tmpdir)
+    _conf = os.path.join(_confdir, "slurmate.conf")
+    with open(os.path.join(HERE, "slurmate.conf.example"), "r",
+              encoding="utf-8") as _f:
+        _orig_text = _f.read()
+    with open(_conf, "w", encoding="utf-8") as _f:
+        _f.write(_orig_text)
+
+    _dump = mod.dump_config(mod.Config(_conf), _conf)
+    _gmap = {g["key"]: g for g in _dump["globals"]}
+    check("摊开的配置每个键都带生效值，写过的还带行号",
+          len(_dump["globals"]) == len(mod.GLOBAL_KEYS)
+          and _gmap["candidates_per_session"]["value"] == "6"
+          and _gmap["candidates_per_session"]["line"] == 4
+          and _gmap["max_sessions_per_user"]["raw"] == "1",
+          repr(_gmap["candidates_per_session"]))
+    check("没写的那几项报的是缺省，不编一个原文",
+          _gmap["renew_increment"]["raw"] is None
+          and _gmap["renew_increment"]["value"] == "01:00:00",
+          repr(_gmap["renew_increment"]))
+
+    # 纯函数：三种位置各改一次，行尾注释与其余行原样留着。
+    _edit_path = os.path.join(_confdir, "edits.conf")
+    with open(_edit_path, "w", encoding="utf-8") as _f:
+        _f.write("a = 1\n# b = 2\nc = 3  # 说明\n")
+    _edited = _cli_adm._conf_file_edits(_edit_path, [
+        {"key": "a", "value": "9", "line": 1, "comment_line": None,
+         "raw": "1"},
+        {"key": "b", "value": "x", "line": None, "comment_line": 2,
+         "raw": None},
+        {"key": "c", "unset": True, "line": 3, "comment_line": None,
+         "raw": "3"},
+        {"key": "d", "value": "new", "line": None, "comment_line": None,
+         "raw": None},
+    ])
+    check("改文件只动那几行：替换、解锁注释、注释掉、追加",
+          _edited == "a = 9\nb = x\n# c = 3  # 说明\nd = new\n",
+          repr(_edited))
+
+    # 端到端：写入真的落到盘上，且另一行一个字节都没变。
+    _old_root = _cli_adm._config_require_root
+    _old_lock = _cli_adm.acquire_deploy_lock
+    _old_sessiond = _cli_adm.sessiond_path
+    _cli_adm._config_require_root = lambda _a: None
+    _cli_adm.acquire_deploy_lock = lambda: None
+    _cli_adm.sessiond_path = lambda: DAEMON
+
+    class _ConfigArgs(object):
+        json = False
+        reload = False
+        config = _conf
+
+    try:
+        # 这一条成功时会打一屏"写好了"，用例不需要它出现在汇总里。
+        _saved_out = sys.stdout
+        sys.stdout = open(os.devnull, "w")
+        try:
+            _rc = _cli_adm._config_apply(_ConfigArgs(), [
+                {"scope": "site", "key": "candidates_per_session",
+                 "value": "9"}])
+        finally:
+            sys.stdout.close()
+            sys.stdout = _saved_out
+        with open(_conf, "r", encoding="utf-8") as _f:
+            _after = _f.read()
+        check("改一个站点键：只换那一行，其余原样",
+              _rc == 0
+              and "candidates_per_session = 9" in _after
+              and _after.replace("candidates_per_session = 9",
+                                 "candidates_per_session = 6") == _orig_text,
+              repr(_after[:120]))
+
+        _before_bad = _after
+        _rc2 = _cli_adm._config_apply(_ConfigArgs(), [
+            {"scope": "site", "key": "candidates_per_session", "value": "abc"}])
+        with open(_conf, "r", encoding="utf-8") as _f:
+            _after2 = _f.read()
+        check("值不成立时文件一个字节都不动",
+              _rc2 != 0 and _after2 == _before_bad,
+              repr(_after2[:120]))
+
+        _rc3 = _cli_adm._config_apply(_ConfigArgs(), [
+            {"scope": "site", "key": "candidates_per_session"}])
+        check("没给值（又不是 unset）当场拒绝",
+              _rc3 != 0)
+
+        _rc4 = _cli_adm._config_apply(_ConfigArgs(), [
+            {"scope": "site", "key": "candidates_per_session",
+             "value": "9\nmax_sessions_per_user = 99"}])
+        _rc5 = _cli_adm._config_apply(_ConfigArgs(), [
+            {"scope": "site", "key": "candidates_per_session",
+             "value": "9 # 注释"}])
+        check("值里带换行或 # 当场拒绝（不让人往配置里塞一行、也不让值被悄悄截断）",
+              _rc4 != 0 and _rc5 != 0)
+    finally:
+        _cli_adm._config_require_root = _old_root
+        _cli_adm.acquire_deploy_lock = _old_lock
+        _cli_adm.sessiond_path = _old_sessiond
+
+    # 插件那一份：装一个夹具插件，看摊开后的键与缺省。
+    _plugdir = os.path.join(_confdir, "plugins")
+    _fixture = os.path.join(HERE, os.pardir, "tools", "fixtures", "plugins",
+                            "web-demo")
+    install_package(_plugdir, plugin_files_of(_fixture))
+    _old_pdir = mod.default_plugins_dir
+    mod.default_plugins_dir = lambda: _plugdir
+    try:
+        _pdump = mod.dump_config(mod.Config(_conf), _conf)
+    finally:
+        mod.default_plugins_dir = _old_pdir
+    _prow = {p["name"]: p for p in _pdump["plugins"]}.get("web-demo")
+    _pkey = {k["key"]: k for k in (_prow or {}).get("keys") or []}
+    check("插件那一份摊开了七项，外加它自己声明的枚举键",
+          _prow is not None
+          and _pkey.get("enabled", {}).get("value") == "yes"
+          and "auth_mode" in _pkey
+          and _pkey["auth_mode"].get("choices") == ["password", "none"],
+          repr(sorted(_pkey)))
+    check("插件那一份没写的键报的是清单里的缺省",
+          _pkey.get("default_cpus", {}).get("raw") is None
+          and _pkey["default_cpus"].get("default") == "2",
+          repr(_pkey.get("default_cpus")))
+
+    # ── TUI：设置页的行、移动、改值、应用 ────────────────────────────────
+    def _settings_app(globals_, plugins=None, draft=None):
+        _a = object.__new__(_tui.App)
+        _a.config = {"path": "/tmp/slurmate.conf", "globals": globals_,
+                     "plugins": plugins or []}
+        _a.draft = draft or {}
+        _a.setting_sel = 0
+        _a.plugin_detail = None
+        _a.plugin_sel = 0
+        _a.status = ""
+        _a.status_kind = "info"
+        _a.prompt = None
+        _a.set_status = lambda *x, **k: None
+        return _a
+
+    _fake_globals = [dict(g) for g in _dump["globals"]]
+    _app = _settings_app(_fake_globals)
+    _rows = _app.setting_rows()
+    _items = [r for r in _rows if r[0] == "item"]
+    check("设置页列出了全部站点键（分组行不算可编辑项）",
+          len(_items) == len(mod.GLOBAL_KEYS),
+          "%d / %d" % (len(_items), len(mod.GLOBAL_KEYS)))
+    _first = _rows.index(_items[0])
+    _second = _rows.index(_items[1])
+    _app.setting_sel = _first
+    _app.setting_sel = _app.move_items(_rows, _app.setting_sel, 1)
+    check("方向键跳过分组标题，落在下一个可编辑项上",
+          _app.setting_sel == _second, "%d / %d" % (_app.setting_sel, _second))
+
+    _bool_meta = {"key": "enabled", "kind": "bool", "value": "yes",
+                  "raw": None}
+    _app.edit_field(_bool_meta, ("plugin", "web-demo", "enabled"), "启用")
+    check("布尔项按一次换到另一头",
+          _app.draft[("plugin", "web-demo", "enabled")] == "no",
+          repr(_app.draft))
+
+    _enum_meta = {"key": "auth_mode", "kind": "enum", "value": "password",
+                  "raw": None, "choices": ["password", "none"]}
+    _app.edit_field(_enum_meta, ("plugin", "web-demo", "auth_mode"), "认证方式")
+    check("枚举项在它自己声明的取值里循环",
+          _app.draft[("plugin", "web-demo", "auth_mode")] == "none",
+          repr(_app.draft))
+
+    _sent = []
+
+    def _apply_runner(args, timeout=0, stdin_text=None):
+        _sent.append((list(args), stdin_text))
+        return 0, json.dumps({"ok": True, "code": 0,
+                              "data": {"files": ["/tmp/x"],
+                                       "changes": 2}}), ""
+
+    _app.runner = _apply_runner
+    _app.refresh = lambda *x, **k: None
+    _app.run_blocking = lambda *x, **k: None
+    _app.draft = {("site", "candidates_per_session"): "9",
+                  ("plugin", "web-demo", "enabled"): None}
+    _app.apply_draft()
+    _payload = json.loads(_sent[0][1])
+    _by_key = {(c.get("plugin"), c["key"]): c for c in _payload["changes"]}
+    check("应用时把攒着的改动一次交给 CLI：站点一项、插件一项（含恢复缺省）",
+          _sent and _sent[0][0] == ["config", "apply", "--json"]
+          and _by_key[(None, "candidates_per_session")]["value"] == "9"
+          and _by_key[("web-demo", "enabled")]["unset"] is True,
+          repr(_payload))
+    check("应用成功之后草稿清空", _app.draft == {}, repr(_app.draft))
+
+    def _reject_runner(args, timeout=0, stdin_text=None):
+        return 1, json.dumps({"ok": False, "code": 1, "data": None,
+                              "error": {"kind": "config",
+                                        "detail": "改动没有通过自检"}}), ""
+
+    _app2 = _settings_app(_fake_globals)
+    _app2.runner = _reject_runner
+    _app2.refresh = lambda *x, **k: None
+    _app2.run_blocking = lambda *x, **k: None
+    _messages = []
+    _app2.set_status = lambda text, kind="info": _messages.append((text, kind))
+    _app2.draft = {("site", "candidates_per_session"): "abc"}
+    _app2.apply_draft()
+    check("写入被拒时草稿留着，状态说的是那一句话",
+          _app2.draft == {("site", "candidates_per_session"): "abc"}
+          and _messages and "自检" in _messages[-1][0],
+          repr((_app2.draft, _messages)))
+
+    _app3 = _settings_app(_fake_globals)
+    _app3.setting_sel = next(i for i, r in enumerate(_app3.setting_rows())
+                             if r[0] == "item")
+    _app3.unset_setting()
+    check("恢复缺省记成一条 unset 草稿（写盘时那一行会被注释掉）",
+          _app3.draft == {("site", "range_start"): None},
+          repr(_app3.draft))
+
+    _dp_meta = next(g for g in _fake_globals if g["key"] == "default_plugin")
+    _dp_meta["choices"] = ["editor", "relay"]
+    _app3.edit_field(_dp_meta, ("site", "default_plugin"), "缺省插件")
+    check("缺省插件按插件短名循环，不是自由文本",
+          _app3.draft.get(("site", "default_plugin")) == "editor",
+          repr(_app3.draft))
+
+    _app4 = _settings_app(_fake_globals)
+    _app4.prompt = None
+    _app4.draft = {("site", "range_start"): "1"}
+    _quit_now = _app4.handle_key(ord("q"))
+    check("有未应用改动时 q 先确认，不直接退出",
+          _quit_now is False and _app4.prompt is not None,
+          repr((_quit_now, _app4.prompt)))
+    check("确认之后才退出", _app4.handle_prompt(ord("y")) is True)
+
+    _app4.prompt = None
+    _app4.handle_key(ord("q"))
+    check("取消确认就留在界面里，草稿还在",
+          _app4.handle_prompt(ord("n")) is False
+          and _app4.draft == {("site", "range_start"): "1"},
+          repr(_app4.draft))
+
     # ── 汇总前的核账：源码里有几节，就真的跑了几节 ──────────────────────
     #
     # 没有这一条时，汇总只判 `FAIL == 0`：中间有整节没跑（异常被某个 `with`

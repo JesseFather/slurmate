@@ -21,15 +21,17 @@ slurmate-tui — 站点管理的全屏终端界面
 由 `slurmate admin`（不带子命令）加载，本身不直接执行。界面只通过子进程
 调用 `slurmate` 的既有子命令，不复制协议、权限与释放流程的任何判据。
 
-四页：会话、连接、服务、插件。数据来自：
+五页：会话、连接、服务、插件、设置。数据来自：
 
     会话    slurmate admin sessions --json
     连接    slurmate admin conns --json
     服务    slurmate service status --json
     插件    slurmate plugins --json
+    设置    slurmate config list --json
 
-写动作也走子命令（`admin stop`、`service restart`、`plugin install` 等），
-所以界面里的每一次操作与在命令行里敲那一行是同一件事。
+写动作也走子命令（`admin stop`、`service restart`、`plugin install`、
+`config apply` 等），所以界面里的每一次操作与在命令行里敲那一行是同一件事。
+设置页的改动先攒在内存里，按 R 才一次交给 `config apply`，再让服务重载。
 
 为什么用 curses 而不是第三方库：站点端只发一个包，目标机只保证有 python3
 与 systemd，不能引入 Rust、Node 或 pip 包。标准库的 curses 够用。
@@ -45,8 +47,8 @@ import sys
 import time
 import unicodedata
 
-PAGE_SESSIONS, PAGE_CONNS, PAGE_SERVICE, PAGE_PLUGINS = range(4)
-PAGE_NAMES = ("会话", "连接", "服务", "插件")
+PAGE_SESSIONS, PAGE_CONNS, PAGE_SERVICE, PAGE_PLUGINS, PAGE_SETTINGS = range(5)
+PAGE_NAMES = ("会话", "连接", "服务", "插件", "设置")
 REFRESH_SECONDS = 3.0
 # 状态提示自己消失之前停多久。它单独占一行（底部提示行的上面一行），
 # 不与操作提示抢同一行：刷新之后用户最需要看的就是"接下来按什么"。
@@ -93,6 +95,23 @@ def table_row(cells, widths, sep="  "):
     return sep.join(pad(str(c), w) for c, w in zip(cells, widths))
 
 
+def wrap_text(text, width):
+    """按显示列宽折行。中文可以在任何两个字之间断，不做按词断行。"""
+    if width <= 0:
+        return [str(text)]
+    out, cur, used = [], "", 0
+    for ch in str(text):
+        cw = ch_width(ch)
+        if used + cw > width and cur:
+            out.append(cur)
+            cur, used = "", 0
+        cur += ch
+        used += cw
+    if cur:
+        out.append(cur)
+    return out
+
+
 def ago(ts, span):
     """`span` 由 CLI 传进来。秒数怎么说是用户可见文案，只留那一份实现。"""
     if not ts:
@@ -112,10 +131,11 @@ class Runner(object):
         self.cli_path = cli_path
         self.python = python or sys.executable
 
-    def __call__(self, args, timeout=120.0):
+    def __call__(self, args, timeout=120.0, stdin_text=None):
         try:
             p = subprocess.run(
                 [self.python, self.cli_path] + list(args),
+                input=stdin_text,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 universal_newlines=True, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -180,6 +200,69 @@ def filter_plugins(rows, query):
     return out
 
 
+# ── 配置页的文案 ───────────────────────────────────────────────────────────
+#
+# 键名是文件里的标识符，界面给人看的是中文名与一句后果。这两张表只影响显示：
+#   写错一个字的后果是那一项的名字与说明不对，不影响任何行为。键不在表里时
+#   退回键名本身，新增一个配置键不会让它从界面上消失。
+SLURM_BINS = ("sbatch", "scancel", "squeue", "scontrol", "sacctmgr",
+              "sinfo", "sshare", "sacct")
+
+SITE_GROUPS = (
+    ("端口池", ("range_start", "range_end", "reserved_ranges",
+                "candidates_per_session")),
+    ("配额", ("max_sessions_per_user", "max_connections_per_user",
+              "max_rpc_per_second")),
+    ("提交缺省", ("default_plugin",)),
+    ("续期", ("renew_increment", "renew_threshold", "renew_max_total")),
+    ("作业日志", ("log_keep_days", "log_dir_max_bytes")),
+    ("外部命令", ("sbatch", "scancel", "squeue", "scontrol", "sacctmgr",
+                  "sinfo", "sshare", "sacct")),
+)
+
+SITE_LABELS = {
+    "range_start": ("起始端口", "服务端口池从这里开始。"),
+    "range_end": ("结束端口", "端口池的终点，要大于起点。"),
+    "reserved_ranges": ("避让区间", "其他系统占着的区间，写成 起-止,起-止。"),
+    "candidates_per_session": (
+        "候选端口数", "一次提交分几个候选，被占就试下一个。"),
+    "max_sessions_per_user": (
+        "每人最多会话", "占着位置的都算，排队中的也算。"),
+    "max_connections_per_user": (
+        "每人最多连接", "超出的新连接被拒，已在的不动。"),
+    "max_rpc_per_second": (
+        "每秒请求上限", "所有请求都算，调低会让心跳更容易被拒。"),
+    "default_plugin": ("缺省插件", "提交时不指名用哪个插件。"),
+    "renew_increment": ("每次续期加", "自动续期一次加多少时间。"),
+    "renew_threshold": ("剩余多少时续", "剩余时间少于它就续。"),
+    "renew_max_total": ("累计上限", "一条会话最多活多久，到顶不再续。"),
+    "log_keep_days": ("日志保留天数", "更早的作业日志整份删掉。"),
+    "log_dir_max_bytes": ("日志目录上限", "超过之后从最老的开始删。"),
+}
+
+# 外部命令那八项的说明共用一句：留空的语义是"按 PATH 与候选目录找"。
+SLURM_BIN_HINT = "留空就自动查找；写死之后必须是它。"
+
+PLUGIN_LABELS = {
+    "enabled": ("启用", "关掉之后用户提交不了这个插件。"),
+    "default_cpus": ("默认核数", "客户端没给核数时用这个。"),
+    "default_mem": ("默认内存", "客户端没给内存时用这个，写法同 Slurm。"),
+    "default_time": ("默认时限", "客户端没给时限时用这个，最小一分钟。"),
+    "default_gpus": ("默认显卡", "写成 --gres= 后面那一段；不写就是不占。"),
+    "max_sessions": ("每人最多会话", "不写就跟随站点通用的那一格。"),
+    "bin": ("可执行文件", "作业在计算节点上执行的那一个；留空按插件声明找。"),
+}
+
+
+def site_label(key):
+    return SITE_LABELS.get(
+        key, (key, SLURM_BIN_HINT if key in SLURM_BINS else ""))
+
+
+def plugin_label(key):
+    return PLUGIN_LABELS.get(key, (key, "这个键由插件自己声明。"))
+
+
 # ── 提示状态机（确认 / 输入）──────────────────────────────────────────────
 class Prompt(object):
     """底部的确认与输入。不依赖 curses，测试直接喂字符。"""
@@ -227,17 +310,28 @@ class App(object):
         self.output = None
         self.output_title = ""
         self.output_top = 0
-        self.sel = [0, 0, 0, 0]
+        self.sel = [0, 0, 0, 0, 0]
         self.query = {PAGE_SESSIONS: "", PAGE_PLUGINS: ""}
         self.sessions = []
         self.conns = []
         self.service = None
         self.plugins = []
         self.problems = []
+        # ── 设置页与插件设置 ──
+        #   `config` 是 `slurmate config list --json` 的那份摊开的配置；
+        #   `draft` 是攒着还没写盘的改动，键是 ("site", 键) 或
+        #   ("plugin", 插件名, 键)，值是字符串，None 表示恢复缺省。
+        #   写盘与重载只发生在按 R 的时候：中途只是记下来，文件一个字节不动。
+        self.config = None
+        self.draft = {}
+        self.setting_sel = 0
+        self.plugin_detail = None
+        self.plugin_sel = 0
         self.last_refresh = 0.0
         self.colors = False
         self.loaded = {PAGE_SESSIONS: False, PAGE_CONNS: False,
-                       PAGE_SERVICE: False, PAGE_PLUGINS: False}
+                       PAGE_SERVICE: False, PAGE_PLUGINS: False,
+                       PAGE_SETTINGS: False}
 
     # ── 数据 ──
     def refresh(self, page=None, quiet=True):
@@ -256,6 +350,9 @@ class App(object):
                 d = load_json(self.runner, ["plugins"])
                 self.plugins = d.get("plugins") or []
                 self.problems = d.get("problems") or []
+            elif page == PAGE_SETTINGS:
+                self.config = load_json(self.runner, ["config", "list"])
+                self.sync_plugin_detail()
             self.loaded[page] = True
             if not quiet:
                 self.set_status("已刷新", "ok")
@@ -294,6 +391,205 @@ class App(object):
                 return
         self.detail = None
         self.set_status("这条会话已不在列表里（可能刚结束）", "warn")
+
+    def sync_plugin_detail(self):
+        """刷新之后让插件设置页跟着同一个插件走。
+
+        插件被卸载了就把这一层关掉并说明；留着旧的那一份，用户会以为改的是
+        一个还在本站的东西。
+        """
+        if self.plugin_detail is None:
+            return
+        name = self.plugin_detail.get("name")
+        for p in (self.config or {}).get("plugins") or []:
+            if p.get("name") == name:
+                self.plugin_detail = p
+                return
+        self.plugin_detail = None
+        self.set_status("这个插件已不在本站", "warn")
+
+    def setting_rows(self):
+        """设置页的扁平行：分组标题 + 可编辑项。选中只停在可编辑项上。
+
+        表里没列到的键补在「其他」下面：界面漏一个键的后果是它永远改不了，
+        而那与"这个键不存在"在屏幕上分不开。
+        """
+        by_key = {}
+        for g in (self.config or {}).get("globals") or []:
+            by_key[g.get("key")] = g
+        rows = []
+        seen = set()
+        for group, keys in SITE_GROUPS:
+            rows.append(("group", group, None))
+            for key in keys:
+                g = by_key.get(key)
+                if g is not None:
+                    rows.append(("item", key, g))
+                    seen.add(key)
+        rest = [g for g in (self.config or {}).get("globals") or []
+                if g.get("key") not in seen]
+        if rest:
+            rows.append(("group", "其他", None))
+            for g in rest:
+                rows.append(("item", g.get("key"), g))
+        return rows
+
+    def setting_value(self, meta):
+        k = ("site", meta.get("key"))
+        if k in self.draft:
+            v = self.draft[k]
+            return "（恢复缺省）" if v is None else v
+        return meta.get("value") or ""
+
+    def plugin_value(self, plugin, meta):
+        k = ("plugin", plugin.get("id"), meta.get("key"))
+        if k in self.draft:
+            v = self.draft[k]
+            return "（恢复缺省）" if v is None else v
+        return meta.get("value") or ""
+
+    def dirty(self, *key):
+        return key in self.draft
+
+    def move_items(self, rows, cur, delta):
+        """在只停可编辑项的那一串行号里挪一格，返回新的行号。"""
+        items = [i for i, r in enumerate(rows) if r[0] == "item"]
+        if not items:
+            return 0
+        if cur not in items:
+            return items[0]
+        j = max(0, min(len(items) - 1, items.index(cur) + delta))
+        return items[j]
+
+    def edit_field(self, meta, draft_key, label):
+        """布尔与枚举用空格式的切换，其余弹一行输入。"""
+        kind = meta.get("kind")
+        choices = meta.get("choices")
+        if kind == "bool":
+            choices = ["yes", "no"]
+        # 有可选值的都按循环走：站点的缺省插件也带一张短名表，不是自由文本。
+        if choices:
+            cur = self.draft.get(draft_key, meta.get("value"))
+            try:
+                i = choices.index(cur)
+            except ValueError:
+                i = -1
+            nxt = choices[(i + 1) % len(choices)]
+            self.draft[draft_key] = nxt
+            self.set_status("%s：%s（按 R 应用）" % (label, nxt), "info")
+            return
+        cur = self.draft.get(draft_key, meta.get("value")) or ""
+        self.prompt = Prompt("input", "%s 当前 %s，新值：" % (label, cur))
+        self.prompt.action = ("edit", draft_key)
+
+    def edit_setting(self):
+        rows = self.setting_rows()
+        if not any(i == self.setting_sel and r[0] == "item"
+                   for i, r in enumerate(rows)):
+            return
+        meta = rows[self.setting_sel][2]
+        label, hint = site_label(meta.get("key"))
+        if hint:
+            self.set_status(hint, "info")
+        self.edit_field(meta, ("site", meta.get("key")), label)
+
+    def edit_plugin_setting(self):
+        p = self.plugin_detail
+        if not p:
+            return
+        keys = p.get("keys") or []
+        if not keys:
+            return
+        i = max(0, min(self.plugin_sel, len(keys) - 1))
+        meta = keys[i]
+        label, hint = plugin_label(meta.get("key"))
+        if hint:
+            self.set_status(hint, "info")
+        self.edit_field(meta, ("plugin", p.get("id"), meta.get("key")), label)
+
+    def unset_setting(self):
+        """把选中项恢复成缺省：写盘时那一行会被注释掉。
+
+        没有这一步，用户把一项改错之后只能去命令行 `config unset`；而「空」
+        本身就是一个有意义的取值（缺省插件留空 = 提交时必须指名）。
+        """
+        rows = self.setting_rows()
+        if not any(i == self.setting_sel and r[0] == "item"
+                   for i, r in enumerate(rows)):
+            return
+        meta = rows[self.setting_sel][2]
+        self.draft[("site", meta.get("key"))] = None
+        self.set_status("%s：恢复缺省（按 R 应用）"
+                        % site_label(meta.get("key"))[0], "info")
+
+    def unset_plugin_setting(self):
+        p = self.plugin_detail
+        keys = (p or {}).get("keys") or []
+        if not keys:
+            return
+        i = max(0, min(self.plugin_sel, len(keys) - 1))
+        meta = keys[i]
+        self.draft[("plugin", p.get("id"), meta.get("key"))] = None
+        self.set_status("%s：恢复缺省（按 R 应用）"
+                        % plugin_label(meta.get("key"))[0], "info")
+
+    def open_plugin_setting(self):
+        rows = self.visible(PAGE_PLUGINS)
+        if not rows:
+            return
+        name = rows[min(self.sel[PAGE_PLUGINS], len(rows) - 1)].get("name")
+        if self.config is None:
+            self.refresh(PAGE_SETTINGS)
+        for p in (self.config or {}).get("plugins") or []:
+            if p.get("name") == name:
+                self.plugin_detail = p
+                self.plugin_sel = 0
+                return
+        self.set_status("没有找到插件 %s 的配置" % name, "warn")
+
+    def apply_draft(self):
+        """攒着的改动一次写盘，然后让守护进程重载。
+
+        校验在写入之前：CLI 先把改动后的全文在临时目录里跑一遍同一个自检，
+        不过就一个字节都不写。这里的三种结果分开说：写不进去（文件没动）、
+        写进去了但重载被拒（文件已改，服务仍用旧的）、全部接受。
+        """
+        if not self.draft:
+            self.set_status("没有改动", "warn")
+            return
+        changes = []
+        for k, v in self.draft.items():
+            if k[0] == "site":
+                ch = {"scope": "site", "key": k[1]}
+            else:
+                ch = {"scope": "plugin", "plugin": k[1], "key": k[2]}
+            if v is None:
+                ch["unset"] = True
+            else:
+                ch["value"] = v
+            changes.append(ch)
+        payload = json.dumps({"changes": changes}, ensure_ascii=False)
+        rc, out, err = self.runner(["config", "apply", "--json"], timeout=60,
+                                   stdin_text=payload)
+        try:
+            doc = json.loads(out)
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict) or not doc.get("ok"):
+            if isinstance(doc, dict):
+                msg = (doc.get("error") or {}).get("detail") or "写入失败"
+            else:
+                msg = (err or out).strip() or "写入失败（退出码 %d）" % rc
+            # 状态只占一行：自检报错是多行的，换行会把下面的提示行挤走。
+            self.set_status(str(msg).replace("\n", " "), "err")
+            return
+        n = len(self.draft)
+        self.draft.clear()
+        self.refresh(PAGE_SETTINGS, quiet=True)
+        self.run_blocking(["service", "reload"], "应用配置", 130)
+        self.refresh(PAGE_SETTINGS, quiet=True)
+        if n:
+            self.set_status("已写入并请求重载", "ok")
 
     def open_detail(self):
         rows = self.visible(PAGE_SESSIONS)
@@ -362,8 +658,10 @@ class App(object):
             self.draw_conns(top, height, cw)
         elif self.page == PAGE_SERVICE:
             self.draw_service(top, height, cw)
-        else:
+        elif self.page == PAGE_PLUGINS:
             self.draw_plugins(top, height, cw)
+        else:
+            self.draw_settings(top, height, cw)
         self.draw_footer(h - 2, cw)
         if self.prompt:
             self.draw_prompt(h - 3, cw)
@@ -371,6 +669,8 @@ class App(object):
             self.draw_status(h - 3, cw)
         if self.detail is not None:
             self.draw_detail(h, w)
+        if self.plugin_detail is not None:
+            self.draw_plugin_setting(h, cw)
         if self.output is not None:
             self.draw_output(h, w)
         scr.refresh()
@@ -414,6 +714,74 @@ class App(object):
             return
         # 左边留一列：内容贴着边框读起来太挤。
         self.scr.addstr(y, 1, pad(" " + text, w - 2), attr)
+
+    def _line_at(self, y, x, text, width, attr=0):
+        """从指定列画一行，宽度受给的那个数限制。
+
+        设置页分左右两栏，列表那一侧不能再按整行画：`_line` 会一直铺到右边框，
+        把说明框盖掉。
+        """
+        h, _w = self.scr.getmaxyx()
+        if y < 1 or y >= h - 1 or width <= 0:
+            return
+        self.scr.addstr(y, x, pad(text, width), attr)
+
+    def note_layout(self, top, height, w):
+        """说明框放哪：宽屏在右边，窄屏在下面。
+
+        返回 `(列表宽, 列表行数, 框的列, 框的行, 框宽, 框高)`。两处调用（站点
+        设置与插件设置）用同一份布局，免得一边能放下、另一边把说明挤没。
+        """
+        if w >= 96:
+            bw = min(44, max(32, w // 3))
+            lw = w - bw - 3
+            return lw, height, 1 + lw + 1, top, bw, min(5, height)
+        bh = 4
+        lw = w - 1
+        room = max(1, height - bh)
+        return lw, room, 1, top + room, w - 2, bh
+
+    def draw_note_box(self, y, x, bw, bh, lines):
+        """说明块：整块用与选中行同一个反显色，把说明围在里面。
+
+        不画线框：选中行的反显一直铺到这里，读起来是同一块亮区，而不是
+        列表旁边另挂一个框。
+        """
+        if bh < 2 or bw < 8:
+            return
+        a = self.sel_attr()
+        try:
+            for yy in range(y, y + bh):
+                self.scr.addstr(yy, x, " " * bw, a)
+            self.scr.addstr(y, x + 1, " 说明 ", a | curses.A_BOLD)
+        except curses.error:
+            return
+        flat = []
+        for line in lines:
+            flat.extend(wrap_text(line, bw - 2))
+        for i, line in enumerate(flat[:bh - 1]):
+            self.scr.addstr(y + 1 + i, x + 1, pad(line, bw - 2), a)
+
+    def setting_note(self, meta):
+        """选中项的那一句说明，以及它现在是从哪来的。"""
+        _label, hint = site_label(meta.get("key"))
+        if self.dirty("site", meta.get("key")):
+            state = "未应用"
+        elif meta.get("raw") is None:
+            state = "缺省"
+        else:
+            state = "已写"
+        return [hint, "%s  ·  %s" % (meta.get("key"), state)]
+
+    def plugin_note(self, p, meta):
+        _label, hint = plugin_label(meta.get("key"))
+        if self.dirty("plugin", p.get("id"), meta.get("key")):
+            state = "未应用"
+        elif meta.get("raw") is None:
+            state = "缺省"
+        else:
+            state = "已写"
+        return [hint, "%s  ·  %s" % (meta.get("key"), state)]
 
     def draw_sessions(self, top, height, w):
         rows = self.visible(PAGE_SESSIONS)
@@ -567,10 +935,97 @@ class App(object):
             self._line(y, "有 %d 个插件未能加载（见 `slurmate plugins`）"
                        % len(self.problems), self.attr(C_WARN))
 
+    def draw_settings(self, top, height, w):
+        """站点设置。分组标题不可选，选中只落在可编辑项上。"""
+        if self.config is None:
+            self._line(top, "设置（读取中）")
+            return
+        rows = self.setting_rows()
+        if not rows:
+            self._line(top, "（没有可显示的配置项）")
+            return
+        self._line(top, "站点设置  %s" % (self.config.get("path") or ""),
+                   self.attr(C_TITLE, curses.A_BOLD))
+        body = top + 1
+        lw, room, bx, by, bw, bh = self.note_layout(body, max(1, height - 1), w)
+        if not (0 <= self.setting_sel < len(rows)):
+            self.setting_sel = 0
+        sel = self.setting_sel
+        start = max(0, min(sel - room + 1, len(rows) - room))
+        name_w, val_w = (16, 24) if lw >= 56 else (
+            (14, 18) if lw >= 40 else (10, 12))
+        for i in range(start, min(len(rows), start + room)):
+            kind, key, meta = rows[i]
+            y = body + (i - start)
+            if kind == "group":
+                self._line_at(y, 1, " " + key, lw,
+                              self.attr(C_DIM, curses.A_BOLD))
+                continue
+            tail = "*" if self.dirty("site", key) else (
+                "缺省" if meta.get("raw") is None else "")
+            val = self.setting_value(meta) or "（空）"
+            line = "%s%s  %s" % (pad(site_label(key)[0], name_w),
+                                 pad(val, val_w), tail)
+            attr = self.sel_attr() if i == sel else 0
+            # 选中的那一行一直铺到右边，与说明块连成一块亮区。
+            width = (w - 1) if (i == sel and w >= 96) else lw
+            self._line_at(y, 1, " " + line, width, attr)
+        if rows[sel][0] == "item":
+            note_y = by
+            if w >= 96:
+                sel_y = body + (sel - start)
+                note_y = min(max(body, sel_y),
+                             body + max(1, height - 1) - bh)
+            self.draw_note_box(note_y, bx, bw, bh,
+                               self.setting_note(rows[sel][2]))
+
+    def draw_plugin_setting(self, h, w):
+        """一个插件那一份配置的覆盖层。只盖内容区，底栏留着说怎么操作。"""
+        p = self.plugin_detail
+        body_top, body_bottom = 3, h - 4
+        for y in range(body_top, body_bottom):
+            self.scr.addstr(y, 1, " " * w)
+        title = "插件 %s 的站点设置" % (p.get("title") or p.get("name"))
+        where = "配置文件  %s" % (p.get("file") or "（还没有它那一份）")
+        self.scr.addstr(body_top, 2, pad(title, w - 2),
+                        self.attr(C_TITLE, curses.A_BOLD))
+        self.scr.addstr(body_top + 1, 2, pad(where, w - 2), self.attr(C_DIM))
+        keys = p.get("keys") or []
+        y0 = body_top + 2
+        lw, room, bx, by, bw, bh = self.note_layout(
+            y0, max(1, body_bottom - y0), w)
+        if not (0 <= self.plugin_sel < len(keys)):
+            self.plugin_sel = 0
+        sel = self.plugin_sel
+        start = max(0, min(sel - room + 1, len(keys) - room))
+        name_w, val_w = (16, 24) if lw >= 56 else (
+            (14, 18) if lw >= 40 else (10, 12))
+        for j in range(start, min(len(keys), start + room)):
+            meta = keys[j]
+            tail = "*" if self.dirty("plugin", p.get("id"),
+                                     meta.get("key")) else (
+                "缺省" if meta.get("raw") is None else "")
+            val = self.plugin_value(p, meta) or "（空）"
+            line = "%s%s  %s" % (pad(plugin_label(meta.get("key"))[0], name_w),
+                                 pad(val, val_w), tail)
+            attr = self.sel_attr() if j == sel else 0
+            width = (w - 1) if (j == sel and w >= 96) else lw
+            self._line_at(y0 + (j - start), 1, " " + line, width, attr)
+        if keys:
+            note_y = by
+            if w >= 96:
+                sel_y = y0 + (sel - start)
+                note_y = min(max(y0, sel_y),
+                             y0 + max(1, body_bottom - y0) - bh)
+            self.draw_note_box(note_y, bx, bw, bh,
+                               self.plugin_note(p, keys[sel]))
+
     def draw_footer(self, y, w):
         """最后一行永远是操作提示。状态与弹窗在它上面那一行，不占这一行。"""
         if self.output is not None:
             hints = "↑/↓ 滚动  q 关闭"
+        elif self.plugin_detail is not None:
+            hints = "↑/↓ 选择  Enter 修改  u 恢复缺省  R 应用  r 刷新  q 返回"
         elif self.detail is not None:
             hints = "↑/↓ 换一条  d 结束  u 结束该用户  r 刷新  q 关闭"
         elif self.prompt is not None:
@@ -582,9 +1037,13 @@ class App(object):
                 PAGE_CONNS: "↑/↓ 选择  ←/→ 换页  r 刷新  q 退出",
                 PAGE_SERVICE: "←/→ 换页  s 启动  S 停止  R 重启  L 热重载  "
                               "c 自检  r 刷新  q 退出",
-                PAGE_PLUGINS: "↑/↓ 选择  ←/→ 换页  d 卸载  i 安装  s 同步  "
-                              "/ 过滤  r 刷新  q 退出",
+                PAGE_PLUGINS: "↑/↓ 选择  ←/→ 换页  Enter 设置  d 卸载  "
+                              "i 安装  s 同步  / 过滤  r 刷新  q 退出",
+                PAGE_SETTINGS: "↑/↓ 选择  ←/→ 换页  Enter 修改  "
+                               "u 恢复缺省  R 应用  r 刷新  q 退出",
             }[self.page]
+            if self.draft:
+                hints = "有 %d 项改动未应用  %s" % (len(self.draft), hints)
         self._line(y, hints, self.attr(C_DIM))
 
     def draw_status(self, y, w):
@@ -695,10 +1154,14 @@ class App(object):
                 self.handle_output(ch)
                 continue
             if self.prompt is not None:
-                self.handle_prompt(ch)
+                if self.handle_prompt(ch):
+                    return 0
                 continue
             if self.detail is not None:
                 self.handle_detail(ch)
+                continue
+            if self.plugin_detail is not None:
+                self.handle_plugin_setting(ch)
                 continue
             self.maybe_refresh()
             if self.handle_key(ch):
@@ -722,6 +1185,27 @@ class App(object):
         elif ch == ord("r"):
             self.refresh(quiet=False)
 
+    def handle_plugin_setting(self, ch):
+        """一个插件那份配置的覆盖层。q 或 Esc 回到插件列表。"""
+        keys = (self.plugin_detail or {}).get("keys") or []
+        if ch in (ord("q"), 27, ord("x")):
+            self.plugin_detail = None
+            return
+        if ch in (curses.KEY_DOWN, ord("j")):
+            if keys:
+                self.plugin_sel = max(0, min(len(keys) - 1, self.plugin_sel + 1))
+        elif ch in (curses.KEY_UP, ord("k")):
+            if keys:
+                self.plugin_sel = max(0, self.plugin_sel - 1)
+        elif ch in (10, 13):
+            self.edit_plugin_setting()
+        elif ch == ord("u"):
+            self.unset_plugin_setting()
+        elif ch == ord("R"):
+            self.apply_draft()
+        elif ch == ord("r"):
+            self.refresh(PAGE_SETTINGS, quiet=False)
+
     def handle_output(self, ch):
         if ch in (ord("q"), 27):
             self.output = None
@@ -734,32 +1218,60 @@ class App(object):
         return True
 
     def handle_prompt(self, ch):
+        """返回 True 表示这个提示要求退出整个界面。"""
         state, result = self.prompt.key(ch)
         if state == "open":
-            return
+            return False
         action = self.prompt.action
         self.prompt = None
         if state == "cancel":
             self.set_status("已取消", "info")
-            return
+            return False
+        if action and action[0] == "quit":
+            return True
         if action and action[0] == "filter":
             page = action[1]
             self.query[page] = result or ""
             self.sel[page] = 0
-            return
+            return False
         if action and action[0] == "install":
             self.do_install(result)
-            return
+            return False
+        if action and action[0] == "edit":
+            val = (result or "").strip()
+            if not val:
+                self.set_status("没有输入，改动取消", "warn")
+                return False
+            self.draft[action[1]] = val
+            self.set_status("已记下改动，按 R 应用", "info")
+            return False
         if action:
             self.do_action(action)
+        return False
 
     def switch_page(self, page):
         if not self.loaded[page]:
             self.refresh(page=page)
+        if page == PAGE_SETTINGS:
+            # 第一行是分组标题，不能停在它上面：进去之后按回车要有反应。
+            rows = self.setting_rows()
+            first = next((i for i, r in enumerate(rows) if r[0] == "item"),
+                         None)
+            if first is not None and (
+                    not (0 <= self.setting_sel < len(rows))
+                    or rows[self.setting_sel][0] != "item"):
+                self.setting_sel = first
         self.page = page
 
     def handle_key(self, ch):
         if ch in (ord("q"), 27):
+            # 有没写盘的改动时先问一句：按 q 丢掉的是用户刚改的几项，
+            #   而它们不在任何文件里，退出之后找不回来。
+            if self.draft:
+                self.prompt = Prompt(
+                    "confirm", "有 %d 项改动未应用，退出会丢掉它们？"
+                    % len(self.draft), action=("quit",))
+                return False
             return True
         if ch in (curses.KEY_LEFT, ord("h")):
             self.switch_page((self.page - 1) % len(PAGE_NAMES))
@@ -767,7 +1279,7 @@ class App(object):
         if ch in (curses.KEY_RIGHT, ord("l")):
             self.switch_page((self.page + 1) % len(PAGE_NAMES))
             return False
-        if ch in (ord("1"), ord("2"), ord("3"), ord("4")):
+        if ord("1") <= ch <= ord("1") + len(PAGE_NAMES) - 1:
             self.switch_page(ch - ord("1"))
             return False
         if ch == ord("r"):
@@ -779,7 +1291,25 @@ class App(object):
             return self.key_conns(ch)
         if self.page == PAGE_SERVICE:
             return self.key_service(ch)
-        return self.key_plugins(ch)
+        if self.page == PAGE_PLUGINS:
+            return self.key_plugins(ch)
+        return self.key_settings(ch)
+
+    def key_settings(self, ch):
+        if ch in (ord("j"), curses.KEY_DOWN):
+            self.setting_sel = self.move_items(self.setting_rows(),
+                                               self.setting_sel, 1)
+        elif ch in (ord("k"), curses.KEY_UP):
+            self.setting_sel = self.move_items(self.setting_rows(),
+                                               self.setting_sel, -1)
+        elif ch in (10, 13):
+            self.edit_setting()
+        elif ch == ord("u"):
+            self.unset_setting()
+        elif ch == ord("R"):
+            self.apply_draft()
+        # `r` 由 handle_key 统一处理（刷新当前页），这里不再接一次。
+        return False
 
     def move(self, page, delta):
         rows = (self.visible(page) if page in (PAGE_SESSIONS, PAGE_PLUGINS)
@@ -840,6 +1370,8 @@ class App(object):
             self.move(PAGE_PLUGINS, 1)
         elif ch in (ord("k"), curses.KEY_UP):
             self.move(PAGE_PLUGINS, -1)
+        elif ch in (10, 13):
+            self.open_plugin_setting()
         elif ch == ord("/"):
             self.prompt = Prompt("input", "过滤：")
             self.prompt.action = ("filter", PAGE_PLUGINS)
