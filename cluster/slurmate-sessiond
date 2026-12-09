@@ -76,7 +76,7 @@ VERSION = "0.40"
 #   它不是协议版本：`ping` 报的仍是 `VERSION`。rc 与正式版之间的协议
 #   完全一样，把它报成两个号会让客户端判成"对面不是我们的守护进程"。
 #   与 `cluster/slurmate` 的那一行必须相同，由 .github/workflows/checks.yml 断言。
-RELEASE = "0.40-rc2"
+RELEASE = "0.40-rc3"
 # 这一版在基线之上多支持的几样东西。客户端据此决定用不用新行为，而不是
 #   拿版本号猜 —— 后者在 0.y 期间连拦都不拦（见 docs/PROTOCOL.md〈三方〉）。
 # 缺省即基线：不在这一个列表里的，客户端必须按最老的行为处理。
@@ -2237,8 +2237,12 @@ def plugin_conf_path(conf_path, plugin_id):
     return os.path.join(plugin_conf_dir(conf_path), plugin_id + ".conf")
 
 
-def parse_config(path):
+def parse_config(path, main_text=None):
     """读主文件 + 它的 drop-in 目录 → `(通用键, {插件名: {键: 值}}, {插件名: 来源})`。
+
+    `main_text` 非空时，主文件的内容取它，而不是取 `path` 那一个文件；
+    `.d` 目录仍按 `path` 推导。它是 `slurmate config` 的预演入口：改动还没落盘
+    时，先拿改动后的全文跑一遍同一个解析与同一个 `validate()`。
 
     第三个返回值里每一条是 `{"file": 那一份文件在哪}`，报错要说得出"是哪个
     文件写错了"，因为插件配置不再住在主文件里，只说个名字等于让管理员去翻一个
@@ -2247,8 +2251,10 @@ def parse_config(path):
     读的是两个来源，但它们不会打架：主文件里不许有 `[plugin:...]` 块
       （见 `parse_main_text`），所以一个插件只可能有一个文件、一个来源。
     """
-    with open(path, "r", encoding="utf-8") as f:
-        global_out = parse_main_text(f.read(), path)
+    if main_text is None:
+        with open(path, "r", encoding="utf-8") as f:
+            main_text = f.read()
+    global_out = parse_main_text(main_text, path)
 
     sections = {}
     meta = {}
@@ -2363,21 +2369,34 @@ def parse_plugin_file_text(text, path):
         "插件配置")
 
 
-def _parse_kv_text(text, where, section_hint, what):
-    """一个没有块头的配置文件 → `{键: 值}`。
+def _parse_kv_with_lines(text, where, section_hint, what):
+    """一个没有块头的配置文件 → `(键值, 键所在行, 被注释掉的那一行)`。
 
     行尾的 `# …` 也算注释（所以值里不能出现 `#`）。空行忽略。
     重复的键报错，写两遍说明作者对哪个生效有不同看法，而任何「取最后一个」
     的选择都会让其中一处永远不被执行。
 
     行号从 1 起，报错里带上它：这一份文件是给人改的，说不出"第几行"的报错
-      等于让他自己找。
+      等于让他自己找。第三张表是给人改文件的那条路用的（`--dump-config` 与
+      `slurmate config`）：一个键没写活、却有一行 `# 键 = 值` 时，改它应当是
+      把那行开头的 `# ` 去掉，而不是在文件末尾再补一行。两张表由同一遍扫描
+      得出，规则没有第二份。
     """
     out = {}
     seen = {}
+    lines = {}
+    commented = {}
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
+            stripped = raw.strip()
+            if stripped.startswith("#"):
+                body = stripped.lstrip("#").strip()
+                if "=" in body:
+                    ck, _, cv = body.partition("=")
+                    ck = ck.strip()
+                    if ck and ck not in commented:
+                        commented[ck] = (lineno, cv.strip())
             continue
         if line.startswith("["):
             raise ValueError("%s 第 %d 行：这里不写 `[plugin:...]` 块头。%s"
@@ -2393,8 +2412,23 @@ def _parse_kv_text(text, where, section_hint, what):
             raise ValueError("%s 第 %d 行：%s里键 %r 重复出现（第 %d 行已经"
                              "出现过）" % (where, lineno, what, key, seen[key]))
         seen[key] = lineno
+        lines[key] = lineno
         out[key] = val.strip()
+    return out, lines, commented
+
+
+def _parse_kv_text(text, where, section_hint, what):
+    """只要键值的那个入口（读配置的调用方用这一个）。"""
+    out, _lines, _commented = _parse_kv_with_lines(
+        text, where, section_hint, what)
     return out
+
+
+def scan_conf_lines(text, where, section_hint, what):
+    """`(生效键的行号, 被注释掉的键的行号与值)`。给改文件的那条路用。"""
+    _out, lines, commented = _parse_kv_with_lines(
+        text, where, section_hint, what)
+    return lines, commented
 
 
 def parse_yes_no(raw, default, what):
@@ -5852,13 +5886,176 @@ def parse_reserved_ranges(spec):
     return out
 
 
+# ── 配置的编辑面（`--dump-config --json`）──────────────────────────────────
+#
+# 站点的 21 个通用键与每个插件那一份的键，摊成给 `slurmate config` 与终端
+#   界面用的结构。只读：不写文件、不连 Slurm、不启动守护进程。
+#
+# 顺序就是界面上出现的顺序，按管理员一次会连着看哪几项排，不按字母。分组与
+#   中文名在界面那一侧：这一层只回答"这个键现在是什么"。
+#
+# 这张表必须覆盖 `GLOBAL_KEYS` 全集，用例钉着两者的集合相等：漏一个的后果
+#   是那个键在界面上永远缺席，而配置里它明明在。
+GLOBAL_DUMP_KEYS = (
+    ("range_start", "port_start", "int"),
+    ("range_end", "port_end", "int"),
+    ("reserved_ranges", "reserved_ranges", "ranges"),
+    ("candidates_per_session", "candidates_per_session", "int"),
+    ("max_sessions_per_user", "max_sessions_per_user", "int"),
+    ("max_connections_per_user", "max_connections_per_user", "int"),
+    ("max_rpc_per_second", "max_rpc_per_second", "int"),
+    ("default_plugin", "default_plugin", "text"),
+    ("renew_increment", "renew_increment", "text"),
+    ("renew_threshold", "renew_threshold", "duration"),
+    ("renew_max_total", "renew_max_total", "duration"),
+    ("log_keep_days", "log_keep_days", "int"),
+    ("log_dir_max_bytes", "log_dir_max_bytes", "bytes"),
+    ("sbatch", "sbatch", "path"),
+    ("scancel", "scancel", "path"),
+    ("squeue", "squeue", "path"),
+    ("scontrol", "scontrol", "path"),
+    ("sacctmgr", "sacctmgr", "path"),
+    ("sinfo", "sinfo", "path"),
+    ("sshare", "sshare", "path"),
+    ("sacct", "sacct", "path"),
+)
+
+
+def _dump_global_value(cfg, attr, kind):
+    """一个站点键的生效值，转成界面直接显示的那个串。"""
+    if kind == "ranges":
+        return ",".join("%d-%d" % (a, b) for a, b in getattr(cfg, attr))
+    v = getattr(cfg, attr)
+    if v is None:
+        return ""
+    if kind == "duration":
+        return fmt_slurm_time(v)
+    if kind == "bytes":
+        return human_bytes(v)
+    return str(v)
+
+
+def _plugin_dump_rows(p):
+    """一个插件那份配置的全部键 → `(键, 类型, 生效值, 没写时的值, 可选值)`。
+
+    七项是每个插件都认的；后面跟着它自己在清单里声明的枚举键（可能一个都没有）。
+    `default_*` 的"没写时"来自插件清单，不是这里编的：界面要说清"这一项用的是
+    插件声明的缺省"，而那个值只有清单知道。
+    """
+    spec = p.spec
+    rows = [
+        ("enabled", "bool", "yes" if p.enabled else "no",
+         "yes" if spec.default_enabled else "no", None),
+        ("default_cpus", "int", str(p.default_cpus),
+         str(spec.default_cpus), None),
+        ("default_mem", "text", p.default_mem, spec.default_mem, None),
+        ("default_time", "text", p.default_time, spec.default_time, None),
+        ("default_gpus", "text", gres_spec(p.default_gpus) or "", "", None),
+        ("max_sessions", "int",
+         "" if p.max_sessions is None else str(p.max_sessions), "", None),
+        ("bin", "text", p.bin or "", "", None),
+    ]
+    for key, choices, default in spec.enum_keys:
+        rows.append((key, "enum", p.enum[key], default, list(choices)))
+    return rows
+
+
+def dump_config(cfg, path):
+    """把站点与插件的配置摊成给编辑界面用的结构。
+
+    `raw` 是文件里那一行写的原文（没写就是 None），`value` 是生效值（没写时
+    就是缺省），`line` 是活行在第几行。行号是给人改文件那条路用的：改一个键
+    只需要替换那一行，不必自己再解析一遍文件。
+
+    `comment_line` / `comment_value` 是同一把钥匙的另一种姿势：一个键没有活行、
+    却有一行 `# 键 = 值` 时（安装器生成的插件配置就是这个形状），改它应当把
+    那一行的 `#` 去掉，而不是在文件末尾再补一行。两张表由同一遍扫描得出。
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            main_text = f.read()
+    except OSError:
+        main_text = ""
+    lines, commented = scan_conf_lines(main_text, path, _MAIN_NO_SECTION,
+                                       "站点通用键")
+    globals_ = []
+    for key, attr, kind in GLOBAL_DUMP_KEYS:
+        c = commented.get(key)
+        globals_.append({
+            "key": key,
+            "kind": kind,
+            "raw": cfg.raw.get(key),
+            "value": _dump_global_value(cfg, attr, kind),
+            "line": lines.get(key),
+            "comment_line": c[0] if c else None,
+            "comment_value": c[1] if c else None,
+        })
+    for row in globals_:
+        if row["key"] == "default_plugin":
+            row["choices"] = sorted({p.name for p in cfg.plugins.values()})
+
+    plugins = []
+    for p in sorted(cfg.plugins.values(), key=lambda c: (c.name, c.spec.id)):
+        plines, pcommented = {}, {}
+        if p.present and p.where:
+            try:
+                with open(p.where, "r", encoding="utf-8") as f:
+                    plines, pcommented = scan_conf_lines(
+                        f.read(), p.where,
+                        "这个文件的文件名已经说了它属于哪个插件。",
+                        "插件配置")
+            except OSError:
+                pass
+        keys = []
+        for key, kind, value, default, choices in _plugin_dump_rows(p):
+            c = pcommented.get(key)
+            item = {
+                "key": key,
+                "kind": kind,
+                "raw": p.raw.get(key),
+                "value": value,
+                "default": default,
+                "line": plines.get(key),
+                "comment_line": c[0] if c else None,
+                "comment_value": c[1] if c else None,
+            }
+            if choices is not None:
+                item["choices"] = choices
+            keys.append(item)
+        plugins.append({
+            "id": p.spec.id,
+            "name": p.name,
+            "title": p.title,
+            "version": p.spec.version,
+            # 没写那一份时 `where` 是短名（`PluginConfig` 的兜底），不是文件
+            # 路径。报 null，调用方按安装器的命名惯例算 `<id>.conf`。
+            "file": p.where if p.present else None,
+            "present": p.present,
+            "keys": keys,
+        })
+
+    return {
+        "path": path,
+        "conf_dir": plugin_conf_dir(path),
+        "globals": globals_,
+        "plugins": plugins,
+        "errors": list(cfg.validate()),
+        "problems": (list(cfg.plugin_problems)
+                     + list(cfg.stale_conf_problems)),
+    }
+
+
 class Config(object):
-    def __init__(self, path):
+    def __init__(self, path, main_text=None):
         self.path = path
         # 载入时刻那一份来源的摘要。热重载换上的 `Config` 自带新的那份，
         #   于是"已载入的是哪一份"与"盘上现在的是哪一份"可以分开回答。
+        #
+        # 主文本由调用方给的时候（预演一份还没落盘的改动），摘要算的是盘上
+        #   那一份：它只回答"已载入的是不是磁盘上这一份"，与预演的内容无关。
         self.digest = config_digest(path)
-        raw, sections, self.plugin_conf_files = parse_config(path)
+        raw, sections, self.plugin_conf_files = parse_config(
+            path, main_text=main_text)
         # 原始键值原样留着：热重载要判"哪些键变了"，而判据
         #   必须是配置里写了什么，不是"解析出来的属性等不等"。后者会漏掉：
         #     · 两个写法不同而解析结果相同的值；
@@ -12276,6 +12473,10 @@ def main():
                     help="前台运行（systemd 下用，日志直接进 journal）")
     ap.add_argument("--check", action="store_true",
                     help="只做配置校验与连通性自检，不启动")
+    ap.add_argument("--dump-config", action="store_true",
+                    help="把站点与每个插件的配置摊成 JSON 输出，然后退出。"
+                         "只读：不写文件、不连 Slurm、不启动。"
+                         "`slurmate config` 与终端界面用它读现状")
     ap.add_argument("--check-plugins", action="store_true",
                     help="只扫插件目录并对账每个插件（读记录表 + 逐份比 + 验签），"
                          "不读配置、不启动。判据与守护进程启动时逐字相同"
@@ -12342,6 +12543,23 @@ def main():
             return 1
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
+        return 0
+
+    # ── 摊开配置（`slurmate config` 与终端界面读现状用）────────────────────
+    # 与 --extract-package 一起排在 log_setup() 之前，理由相同：它的输出是一份
+    #   JSON，任何一行日志混进去都会让调用方解析失败。
+    if args.dump_config:
+        try:
+            cfg = Config(args.config)
+            data = dump_config(cfg, args.config)
+        except Exception as e:                                   # noqa: BLE001
+            print(json.dumps({"ok": False, "code": 2, "data": None,
+                              "error": {"kind": "config",
+                                        "detail": str(e)}},
+                             ensure_ascii=False))
+            return 1
+        print(json.dumps({"ok": True, "code": 0, "data": data},
+                         ensure_ascii=False))
         return 0
 
     # ── 装插件（`slurmate plugin install` 用）────────────────────────────────

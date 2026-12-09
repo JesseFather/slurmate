@@ -47,9 +47,11 @@ import json
 import os
 import pwd
 import selectors
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 # 框架版本是 x.y（`major` 无上限、`minor` ∈ 0..255，禁止前导零）。四处声明
@@ -65,7 +67,7 @@ VERSION = "0.40"
 #   因为 rc 与正式版之间的协议完全一样，说成不同反而会让两端判得不对。
 #   后缀与 `cluster/slurmate-sessiond` 的那一行必须相同，由
 #   .github/workflows/checks.yml 断言。
-RELEASE = "0.40-rc2"
+RELEASE = "0.40-rc3"
 DEFAULT_SOCKET = "/run/slurmate-session/ctl.sock"
 DEFAULT_SESSIOND = "/usr/local/sbin/slurmate-sessiond"
 # systemd 单元的名字。与 `cluster/slurmate-sessiond.service` 的 `[Unit]` 与
@@ -1463,6 +1465,371 @@ def cmd_plugins(args):
     return 0
 
 
+# ── 配置的编辑（`slurmate config`）────────────────────────────────────────
+#
+# 写的是守护进程读的那两份文件（主文件与它的 `.d` 目录），所以与装插件、
+#   对齐派生物同族：要 root，不经过 socket。
+#
+# 判据一处都没有复制：
+#   · "每个键现在是什么、在第几行"来自守护进程的 `--dump-config`；
+#   · "改完还能不能起来"是在临时目录里对改动后的全文再跑一遍同一个
+#     `--dump-config`，错误就是 `Config.validate()` 的原话。
+# 于是这一组只做两件事：按行号替换一行，校验通过后原子地放到真位置。
+#
+# 改文件只动那一个键那一行：行尾注释、其余行、文件顺序都原样留着。整体重写
+#   会把管理员手写的注释和示例一起丢掉，而"改一个数"不该有那种代价。
+
+
+def _config_dump(config_path):
+    """跑一次 `slurmate-sessiond --dump-config`，返回它的 `data`。"""
+    argv = [sys.executable, sessiond_path(), "--dump-config"]
+    if config_path:
+        argv += ["--config", config_path]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True)
+    except OSError as e:
+        raise ValueError("未找到守护进程脚本（%s）：%s" % (sessiond_path(), e))
+    try:
+        doc = json.loads(p.stdout)
+    except ValueError:
+        raise ValueError(
+            "守护进程没有返回可读的配置（退出码 %d）：%s"
+            % (p.returncode, (p.stderr or p.stdout).strip()[:400]))
+    if not doc.get("ok"):
+        e = doc.get("error") or {}
+        raise ValueError(e.get("detail") or "读取配置失败")
+    return doc["data"]
+
+
+def _config_fail(args, msg, code=1):
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": False, "code": code, "data": None,
+                          "error": {"kind": "config", "detail": msg}},
+                         ensure_ascii=False))
+    else:
+        print(msg, file=sys.stderr)
+    return code
+
+
+def _split_tail(line):
+    """`键 = 值   # 说明` → `(键 = 值, "  # 说明")`。
+
+    行尾注释原样留着：改一个值不该顺手把旁边的说明删掉。值里不许出现 `#`
+    （解析规则），所以第一个 `#` 一定属于注释。
+    """
+    if "#" not in line:
+        return line.rstrip(), ""
+    body, _, comment = line.partition("#")
+    return body.rstrip(), "  # " + comment.strip()
+
+
+def _conf_file_edits(path, items):
+    """按 dump 给的位置改一份配置文本。`items` 是这次要动的那几个键。
+
+    每个 item 带 `line`（活行在第几行，没有就是 None）与 `comment_line`
+    （同一把钥匙被注释掉的那一行）。三件事：
+
+      · 活行在：替换那一行（unset 时把它注释掉，值留着）；
+      · 只有一行 `# 键 = 值`：set 时把那一行的 `#` 去掉，unset 时不动；
+      · 都没有：set 时追加到末尾，unset 时什么也不做。
+
+    行号替换从后往前做：前面替换成两行或行数变化的情形今天没有，但"从后往前"
+      不依赖这个前提。
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    lines = text.splitlines()
+
+    live = [it for it in items if it.get("line")]
+    for it in sorted(live, key=lambda x: x["line"], reverse=True):
+        i = it["line"] - 1
+        if not (0 <= i < len(lines)):
+            continue
+        if it.get("unset"):
+            lines[i] = "# " + lines[i]
+        else:
+            _body, tail = _split_tail(lines[i])
+            lines[i] = "%s = %s%s" % (it["key"], it["value"], tail)
+
+    appended = []
+    for it in items:
+        if it.get("line") or it.get("unset"):
+            continue
+        if it.get("comment_line"):
+            i = it["comment_line"] - 1
+            if 0 <= i < len(lines):
+                lines[i] = "%s = %s" % (it["key"], it["value"])
+                continue
+        appended.append("%s = %s" % (it["key"], it["value"]))
+    if appended:
+        lines.extend(appended)
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _write_conf_atomic(path, text):
+    """同目录临时文件 + rename。模式与属主照原样（新文件是 0644 root）。"""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        st = os.stat(path)
+        mode, uid, gid = st.st_mode & 0o7777, st.st_uid, st.st_gid
+    except FileNotFoundError:
+        mode, uid, gid = 0o644, os.geteuid(), os.getegid()
+    fd, tmp = tempfile.mkstemp(prefix=".slurmate-conf-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        try:
+            os.chown(tmp, uid, gid)
+        except PermissionError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _config_require_root(args):
+    """配置要动的文件归 root。这个判断单独一层，用例才能在没有 root 的机器上
+    走完写入那条路。"""
+    if os.geteuid() == 0:
+        return None
+    return _config_fail(args, "这一步要 root：sudo slurmate config ...")
+
+
+def _config_apply(args, changes):
+    """把一串改动写成文件。先预演，后落盘；任何一步不过，真文件一个字节不动。"""
+    bad = _config_require_root(args)
+    if bad is not None:
+        return bad
+    if not changes:
+        return _config_fail(args, "没有要改的内容", EXIT_USAGE)
+    try:
+        acquire_deploy_lock()
+    except ServiceBusy as e:
+        return _error(str(e))
+    try:
+        dump = _config_dump(getattr(args, "config", ""))
+    except ValueError as e:
+        return _config_fail(args, str(e))
+
+    site = {g["key"]: g for g in dump["globals"]}
+    # 短名可以撞：不同 id 同名的插件允许并存。写短名指不到具体哪一个时
+    #   必须拒绝，不能按遍历次序挑一个 —— 挑错的后果是改了一份不生效的配置。
+    plugins = {}
+    ambiguous = set()
+    for p in dump["plugins"]:
+        for k in (p["name"], p["id"]):
+            prev = plugins.get(k)
+            if prev is not None and prev["id"] != p["id"]:
+                ambiguous.add(k)
+            plugins[k] = p
+
+    # 文件 → 这次要在它里面动的键。
+    files = {}
+    for ch in changes:
+        key = ch.get("key")
+        if not key:
+            return _config_fail(args, "每一条改动都要有 key", EXIT_USAGE)
+        scope = ch.get("scope") or "site"
+        if scope == "site":
+            src = site.get(key)
+            if src is None:
+                return _config_fail(
+                    args, "站点配置里没有 %r 这个键。看 `slurmate config list`"
+                    % key)
+            path = dump["path"]
+        elif scope == "plugin":
+            who = ch.get("plugin")
+            if who in ambiguous:
+                return _config_fail(
+                    args, "%r 是几个插件共用的短名，改不了具体哪一个，"
+                    "请改用插件的 id" % who)
+            p = plugins.get(who)
+            if p is None:
+                return _config_fail(args, "本站没有叫 %r 的插件" % who)
+            src = {x["key"]: x for x in p["keys"]}.get(key)
+            if src is None:
+                return _config_fail(
+                    args, "插件 %s 的配置里没有 %r 这个键" % (p["name"], key))
+            path = p["file"] or os.path.join(
+                dump["conf_dir"], p["id"] + ".conf")
+        else:
+            return _config_fail(args, "不认识的 scope: %r" % scope, EXIT_USAGE)
+        item = {
+            "key": key,
+            "value": ch.get("value"),
+            "unset": bool(ch.get("unset")),
+            "line": src.get("line"),
+            "comment_line": src.get("comment_line"),
+            "raw": src.get("raw"),
+        }
+        if not item["unset"]:
+            if item["value"] is None:
+                return _config_fail(args, "%s 没有给值" % key, EXIT_USAGE)
+            item["value"] = str(item["value"])
+            # 值是写进 `键 = 值` 那一行的：换行会把一行变成两行（多出一个键），
+            # 而 `#` 会被解析成注释的开头，写下去的值与解析出来的不是一个。
+            if any(c in item["value"] for c in "\n\r#"):
+                return _config_fail(
+                    args, "%s 的值里不能有换行或 #" % key, EXIT_USAGE)
+        files.setdefault(path, []).append(item)
+
+    # 改动后的文本只算一次：预演与落盘用的是同一份字节。两次各读一次文件
+    #   的话，这中间有人手改过一份，预演通过的东西与写下去的东西就不是一回事。
+    new_texts = {}
+    for path, items in files.items():
+        new_texts[path] = _conf_file_edits(path, items)
+
+    # 预演：把改动后的主文件与整个 `.d` 复制到临时目录，跑同一份解析与自检。
+    tmp = tempfile.mkdtemp(prefix=".slurmate-conf-probe-")
+    try:
+        base = os.path.basename(dump["path"])
+        tmp_main = os.path.join(tmp, base)
+        for path, text in new_texts.items():
+            if path == dump["path"]:
+                with open(tmp_main, "w", encoding="utf-8") as f:
+                    f.write(text)
+            else:
+                if not os.path.isdir(tmp_main + ".d"):
+                    os.makedirs(tmp_main + ".d")
+                with open(os.path.join(tmp_main + ".d",
+                                       os.path.basename(path)),
+                          "w", encoding="utf-8") as f:
+                    f.write(text)
+        # 没被改动的那些也要在临时目录里：不然预演看到的是一个残缺的站点。
+        try:
+            names = sorted(n for n in os.listdir(dump["conf_dir"])
+                           if n.endswith(".conf"))
+        except OSError:
+            names = []
+        if not os.path.isdir(tmp_main + ".d") and names:
+            os.makedirs(tmp_main + ".d")
+        for name in names:
+            dst = os.path.join(tmp_main + ".d", name)
+            if os.path.exists(dst):
+                continue
+            with open(os.path.join(dump["conf_dir"], name), "r",
+                      encoding="utf-8") as f:
+                data = f.read()
+            with open(dst, "w", encoding="utf-8") as f:
+                f.write(data)
+        try:
+            probe = _config_dump(tmp_main)
+        except ValueError as e:
+            return _config_fail(args, "改动没有通过自检：%s" % e)
+        before = set(dump.get("errors") or [])
+        added = [e for e in (probe.get("errors") or []) if e not in before]
+        if added:
+            return _config_fail(
+                args, "改动没有通过自检，文件一个字节都没有动：\n  "
+                + "\n  ".join(added))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 落盘。
+    written = []
+    try:
+        for path, text in new_texts.items():
+            # 恢复缺省而那一份文件本来就不在：没有可写的东西，也不该因此
+            #   凭空造一个空文件出来。
+            if not text.strip() and not os.path.exists(path):
+                continue
+            if not os.path.isdir(os.path.dirname(path)):
+                os.makedirs(os.path.dirname(path))
+            _write_conf_atomic(path, text)
+            written.append(path)
+    except OSError as e:
+        return _config_fail(args, "写入失败：%s" % e)
+
+    if getattr(args, "reload", False):
+        rc = reload_and_report(quiet=False)
+    else:
+        rc = 0
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "code": 0,
+                          "data": {"files": written,
+                                   "changes": len(changes),
+                                   "reloaded": bool(getattr(args, "reload",
+                                                            False))}},
+                         ensure_ascii=False))
+    else:
+        print("已写入 %d 处改动，动了 %d 个文件：" % (len(changes), len(written)))
+        for p in written:
+            print("  %s" % p)
+        if not getattr(args, "reload", False):
+            print("还没有让守护进程用上：sudo slurmate service reload")
+    return rc
+
+
+def cmd_config_apply(args):
+    try:
+        doc = json.load(sys.stdin)
+    except ValueError:
+        return _config_fail(args, "标准输入不是合法的 JSON", EXIT_USAGE)
+    changes = doc.get("changes") if isinstance(doc, dict) else None
+    if not isinstance(changes, list):
+        return _config_fail(args, "标准输入里要有 changes 列表", EXIT_USAGE)
+    return _config_apply(args, changes)
+
+
+def cmd_config_set(args):
+    ch = {"scope": "plugin" if args.plugin else "site",
+          "key": args.key, "value": args.value}
+    if args.plugin:
+        ch["plugin"] = args.plugin
+    return _config_apply(args, [ch])
+
+
+def cmd_config_unset(args):
+    ch = {"scope": "plugin" if args.plugin else "site",
+          "key": args.key, "unset": True}
+    if args.plugin:
+        ch["plugin"] = args.plugin
+    return _config_apply(args, [ch])
+
+
+def _config_line(key, value, raw):
+    return "  %-26s %-24s %s" % (key, value, "已写" if raw is not None else "未写")
+
+
+def cmd_config_list(args):
+    bad = _config_require_root(args)
+    if bad is not None:
+        return bad
+    try:
+        dump = _config_dump(getattr(args, "config", ""))
+    except ValueError as e:
+        return _config_fail(args, str(e))
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "code": 0, "data": dump},
+                         ensure_ascii=False))
+        return 0
+    print("站点配置：%s" % dump["path"])
+    for g in dump["globals"]:
+        print(_config_line(g["key"], g["value"], g.get("raw")))
+    for p in dump["plugins"]:
+        print()
+        print("插件 %s（id %s，版本 %s）"
+              % (p["name"], p["id"], p.get("version") or "?"))
+        print("  配置文件：%s" % (p["file"] or "（还没有它那一份）"))
+        for k in p["keys"]:
+            print(_config_line(k["key"], k["value"], k.get("raw")))
+    errs = dump.get("errors") or []
+    if errs:
+        print()
+        print("这份配置现在通不过自检：")
+        for e in errs:
+            print("  %s" % e)
+    return 0
+
+
 def cmd_submit(args):
     # 所有字段都是可选的：不传 = 让服务端用它的默认值（2 核 / 8G / 随机分区）。
     # 这里【不】替服务端填默认值：客户端填了就等于客户端说了算，而"省略字段"
@@ -1973,6 +2340,45 @@ def build_parser():
 
     p = add("plugins", cmd_plugins, "列出本站的插件、开关状态与缺省资源")
     p.add_argument("--json", action="store_true")
+
+    # 配置的编辑。它写的是站点那两个文件，所以与管理动作同族（要 root）。
+    #   读的部分与终端界面共用 `slurmate-sessiond --dump-config`，写之前先在
+    #   临时目录里预演一遍同一个自检。
+    p = add("config", None, "读写本站的配置（要 root）")
+    csub = p.add_subparsers(dest="config_cmd")
+    _cfg_help = ("主配置的路径（/etc/slurmate/slurmate.conf）")
+    c = csub.add_parser("list", help="列出站点与每个插件的配置")
+    c.add_argument("--config", default="", help=_cfg_help)
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(func=cmd_config_list)
+    c = csub.add_parser("set", help="改一个键（写进文件，不改运行中的服务）")
+    c.add_argument("key")
+    c.add_argument("value")
+    c.add_argument("--plugin", default=None,
+                   help="改这个插件那一份配置（省略则改站点通用键）")
+    c.add_argument("--config", default="", help=_cfg_help)
+    _g = c.add_mutually_exclusive_group()
+    _g.add_argument("--reload", action="store_true",
+                    help="写完之后一并让守护进程重载")
+    _g.add_argument("--json", action="store_true")
+    c.set_defaults(func=cmd_config_set)
+    c = csub.add_parser("unset", help="把一个键恢复成缺省（注释掉那一行）")
+    c.add_argument("key")
+    c.add_argument("--plugin", default=None,
+                   help="改这个插件那一份配置（省略则改站点通用键）")
+    c.add_argument("--config", default="", help=_cfg_help)
+    _g = c.add_mutually_exclusive_group()
+    _g.add_argument("--reload", action="store_true",
+                    help="写完之后一并让守护进程重载")
+    _g.add_argument("--json", action="store_true")
+    c.set_defaults(func=cmd_config_unset)
+    c = csub.add_parser("apply", help="从 stdin 读一批改动（界面用）")
+    c.add_argument("--config", default="", help=_cfg_help)
+    _g = c.add_mutually_exclusive_group()
+    _g.add_argument("--reload", action="store_true",
+                    help="写完之后一并让守护进程重载")
+    _g.add_argument("--json", action="store_true")
+    c.set_defaults(func=cmd_config_apply)
 
     p = add("submit", cmd_submit, "提交一个开发会话（所有参数都可省略）")
     p.add_argument("--partition",

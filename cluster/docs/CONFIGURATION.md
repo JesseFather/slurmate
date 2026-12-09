@@ -923,13 +923,33 @@ rm -f /var/lib/slurmate-session/claims.db
 不需要重启：改完让守护进程重读一遍就行，正在跑的会话一条都不断。它还会先把
 作业模板与已织的作业脚本对齐 —— 那份工作守护进程在沙箱里做不了，由 CLI 做。
 
+改法有三种，写的是同一处：
+
+| 改法 | 适合 |
+|---|---|
+| 直接编辑文件 | 一次改很多、要顺手写注释 |
+| `sudo slurmate config set 键 值`（加 `--plugin 名字` 改插件那一份） | 改一个键，或者放进脚本 |
+| 全屏界面的「设置」页 | 一边看当前值与缺省、一边改 |
+
+`config` 与界面不复制任何判据：现状与行号来自守护进程的 `--dump-config`，
+写入之前把改动后的全文在临时目录里再跑一遍同一个自检，不过就一个字节都不写。
+写入只动那一个键那一行，其余行、行尾注释与文件次序都原样留着。
+
+写入不等于生效。`config set` 之后还要 `service reload`；`config apply --reload`
+把两步合成一次。界面里攒着改动，按 R 才写盘并重载。
+
 ```bash
-# 1. 改配置（主文件，或者 slurmate.conf.d/ 下某一份）
+# 1. 改配置（三种改法之一）
 # 2. 自检（非 root 也能跑）
 sudo /usr/local/sbin/slurmate-sessiond --check --config=/etc/slurmate/slurmate.conf
 # 3. 让它重读，并等它报出接受还是拒绝
 sudo slurmate service reload
 ```
+
+`slurmate config list` 列出站点与每个插件的当前值；`--json` 给界面与脚本。
+`unset` 把那一行注释掉，取值回到这一版代码里的缺省。
+
+插件那一份的七个键之外，它自己在清单里声明的枚举键也在同一张表里。
 
 重载是全有或全无的：解析（主文件 + drop-in）、重扫插件目录、校验，全过才原子替换。
 任一步失败就一个字都不改，旧配置继续服务，而 `journalctl -u slurmate-sessiond` 里

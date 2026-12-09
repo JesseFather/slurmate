@@ -54,7 +54,7 @@ systemd 单元、只读自检脚本与这几份文档。
 
 | 命令 | 做什么 |
 |---|---|
-| `sudo slurmate admin` | 全屏管理界面：会话、连接、服务、插件四页 |
+| `sudo slurmate admin` | 全屏管理界面：会话、连接、服务、插件、设置五页 |
 | `sudo slurmate admin sessions [--user 用户名或 uid]` | 列出全站占用中的会话：用户、作业、状态、节点、端口、插件、看护者、最后心跳 |
 | `sudo slurmate admin conns` | 列出此刻连着的客户端：用户、客户端名、连接时长 |
 | `sudo slurmate admin stop --session 会话 ID` | 结束一条会话 |
@@ -62,6 +62,20 @@ systemd 单元、只读自检脚本与这几份文档。
 
 `admin stop` 走与用户自己 `stopjob`、`service stop` 同一条释放流程：
 `scancel` 之后由守护进程确认作业真的消失再拆规则。它不打开排空窗口。
+
+改配置用 `slurmate config`（要 root）。它写的是主文件与 `.d`，与界面里的
+「设置」页是同一件事：现状与行号取自守护进程的 `--dump-config`，写入之前
+先拿改动后的全文跑一遍同一个自检，不过就一个字节都不写。
+
+| 命令 | 做什么 |
+|---|---|
+| `sudo slurmate config list` | 列出站点与每个插件的当前值；`--json` 给界面与脚本 |
+| `sudo slurmate config set 键 值` | 改一个站点通用键 |
+| `sudo slurmate config set 键 值 --plugin 名字` | 改那个插件那一份 |
+| `sudo slurmate config unset 键` | 恢复缺省（把那一行注释掉） |
+| `sudo slurmate config apply [--reload]` | 从标准输入读一批改动（界面用） |
+
+写入不等于生效：再跑一次 `service reload`，或者给 `set` 加 `--reload`。
 
 卸载用装在本机的 `sudo slurmate-uninstall`（先取消本站全部会话，再停服务、
 删表、删文件；会话停不干净时加 `--force`）。安装包的 `--uninstall` 是退路。
