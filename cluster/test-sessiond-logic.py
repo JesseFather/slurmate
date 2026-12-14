@@ -10299,11 +10299,11 @@ exit 0
     # ── 27.0 认领的收敛（纯函数）───────────────────────────────────────
     check("client 认领：非 dict / 没有 id / 空的 id，认不出来"
           "（而不是拒绝这条请求 —— 报不好身份不该让人连不上集群）",
-          mod.parse_client_claim(None) == (None, None)
-          and mod.parse_client_claim({}) == (None, None)
-          and mod.parse_client_claim({"id": ""}) == (None, None)
-          and mod.parse_client_claim("m1") == (None, None)
-          and mod.parse_client_claim({"id": 42}) == (None, None),
+          mod.parse_client_claim(None) == (None, None, None)
+          and mod.parse_client_claim({}) == (None, None, None)
+          and mod.parse_client_claim({"id": ""}) == (None, None, None)
+          and mod.parse_client_claim("m1") == (None, None, None)
+          and mod.parse_client_claim({"id": 42}) == (None, None, None),
           str(mod.parse_client_claim(None)))
     _dirty = mod.parse_client_claim({"id": "a\x1bb\nc&d"})[0]
     check("client 认领：不可打印的字符被抹掉"
@@ -10315,8 +10315,17 @@ exit 0
           str(len(mod.parse_client_claim({"id": "x" * 9000})[0])))
     check("client 认领：name 不填就回落成 id（判等从不看 name ——"
           "一台机器改个名不该被当成换了一台电脑）",
-          mod.parse_client_claim({"id": "m1"}) == ("m1", "m1"),
+          mod.parse_client_claim({"id": "m1"}) == ("m1", "m1", None),
           str(mod.parse_client_claim({"id": "m1"})))
+    check("client 认领：版本号可选；合形状的收下，不合形状与没报相同",
+          mod.parse_client_claim(
+              {"id": "m1", "version": "0.40"}) == ("m1", "m1", "0.40")
+          and mod.parse_client_claim(
+              {"id": "m1", "version": "0.40.0"})[2] is None
+          and mod.parse_client_claim(
+              {"id": "m1", "version": " 0.40"})[2] is None
+          and mod.parse_client_claim({"id": "m1", "version": 40})[2] is None,
+          str(mod.parse_client_claim({"id": "m1", "version": "0.40.0"})))
     _cleanname = mod.parse_client_claim({"id": "m1", "name": "\x07" * 400 + "箱"})[1]
     check("client 认领：name 同样被收敛（不可打印的抹掉），并有它自己的上限",
           _cleanname == "箱"
@@ -14337,6 +14346,94 @@ exit 0
           and {c["client_name"] for c in _conns} == {"laptop-a", "desk-b"}
           and all(c["connected_seconds"] >= 0 for c in _conns),
           str(_conns))
+
+    # 看护者那一格存的是 client_id；管理列表要给人看的是主机名。名字只有
+    #   活着的连接知道，所以由 op_admin_sessions 现配；断开之后没有名字，
+    #   界面据此说"不在线"，而不是把 id 摆出来。
+    _conn2.client_id = "m-desk"
+    _adm.store.update("s-adm2", keeper="m-desk")
+    _adm.store.update("s-adm3", keeper="m-gone")
+    _by_sid = {s["session_id"]: s for s in _adm.dispatch(
+        0, os.getgid(), {"op": "admin_sessions"})["data"]["sessions"]}
+    check("管理列表给的是看护者的主机名；断开的看护者没有名字",
+          _by_sid["s-adm2"].get("keeper_name") == "desk-b"
+          and _by_sid["s-adm3"].get("keeper_name") is None,
+          repr([(k, v.get("keeper"), v.get("keeper_name"))
+                for k, v in _by_sid.items()]))
+
+    # ── 版本闸的两半：0.y 不强制，1.y 起按预览版/正式版分 ────────────────
+    #   规则（2026-12-14）：0.y 是内测期，客户端落后只说明、不拦；从 1.y
+    #   起，预览版放行更低的同大版本客户端，正式版要求客户端不低于自己。
+    #   只拦 submit —— 心跳、结束、查看照常，升级服务端不该替管理员取消
+    #   已经在跑的作业。
+    class _VerConn(object):
+        def __init__(self, cid=None, ver=None):
+            self.client_id = cid
+            self.client_version = ver
+
+    _old_rel = mod.RELEASE
+    _old_ver = mod.VERSION
+    try:
+        def _gate(c, op="submit"):
+            return _adm.client_version_problem(c, {"op": op})
+
+        _v_old = _VerConn("m1", None)
+        _v39 = _VerConn("m1", "0.39")
+        _v40 = _VerConn("m1", mod.VERSION)
+        _v_cli = _VerConn(None, None)
+
+        # 0.y：正式版也不启用这条闸。
+        mod.RELEASE = mod.VERSION
+        check("0.y 是内测期：正式版服务端也不拦更低的客户端",
+              _gate(_v_old) is None and _gate(_v39) is None,
+              str((_gate(_v_old), _gate(_v39))))
+
+        # 1.y：预览版放行，正式版拦。
+        mod.VERSION = "1.5"
+        mod.RELEASE = "1.5"
+        _v14 = _VerConn("m1", "1.4")
+        _v15 = _VerConn("m1", "1.5")
+        _v2 = _VerConn("m1", "2.0")
+        check("1.y 正式版：没报版本、或 1.4 的客户端不能新建会话",
+              (_gate(_v_old) or {}).get("error", {}).get("kind")
+              == "client_too_old"
+              and (_gate(_v14) or {}).get("error", {}).get("kind")
+              == "client_too_old",
+              str((_gate(_v_old), _gate(_v14))))
+        check("1.y 正式版：1.5 与跨大版本的放行",
+              _gate(_v15) is None and _gate(_v2) is None,
+              str((_gate(_v15), _gate(_v2))))
+        check("心跳不受版本闸影响（升级服务端不改动已经在跑的会话）",
+              _gate(_v_old, "heartbeat") is None,
+              str(_gate(_v_old, "heartbeat")))
+        check("没报身份的连接（本机 CLI / 退路）不拦",
+              _gate(_v_cli) is None, str(_gate(_v_cli)))
+        mod.RELEASE = "1.5-rc9"
+        check("1.y 预览版：1.4 与没报版本的客户端放行",
+              _gate(_v14) is None and _gate(_v_old) is None,
+              str((_gate(_v14), _gate(_v_old))))
+
+        # 接线：handle_line 在 dispatch 之前调它，被拒的 submit 走不到 op 里。
+        _c3, _conn3 = _pair(_adm, uid=UID)
+        _conn3.client_id = "m-old"
+        _conn3.client_version = None
+        _called = []
+        _real_submit = _adm.op_submit
+        _adm.op_submit = lambda *a, **k: (_called.append(True), _adm._ok({}))[1]
+        try:
+            mod.RELEASE = mod.VERSION
+            _adm.handle_line(_conn3,
+                             json.dumps({"op": "submit", "rid": 9}).encode())
+        finally:
+            _adm.op_submit = _real_submit
+        _out3 = _conn3.out.decode("utf-8", "replace")
+        check("被版本闸拒掉的 submit 走不到 op 里，回包带新的 rid",
+              not _called and "client_too_old" in _out3 and '"rid": 9' in _out3,
+              _out3[:300])
+        _c3.close()
+    finally:
+        mod.RELEASE = _old_rel
+        mod.VERSION = _old_ver
     _c1.close()
     _c2.close()
 
@@ -14778,6 +14875,52 @@ exit 0
     check("缺省插件按插件短名循环，不是自由文本",
           _app3.draft.get(("site", "default_plugin")) == "editor",
           repr(_app3.draft))
+
+    # 改回原值不算改动：来回按一次之后草稿里不留这一项。
+    _app5 = _settings_app(_fake_globals)
+    _app5.edit_field(_bool_meta, ("plugin", "web-demo", "enabled"), "启用")
+    _app5.edit_field(_bool_meta, ("plugin", "web-demo", "enabled"), "启用")
+    check("改回原值不算改动（草稿里不留下这一项）",
+          _app5.draft == {}, repr(_app5.draft))
+    _default_meta = next(g for g in _fake_globals
+                         if g["key"] == "renew_increment")
+    _app5.store_draft(_default_meta, ("site", "renew_increment"), None,
+                      "每次续期加")
+    check("本来就是缺省的项按 u 不算改动",
+          _app5.draft == {} and _default_meta["raw"] is None,
+          repr((_app5.draft, _default_meta.get("raw"))))
+
+    # 离开设置页 = 放弃这一页的改动；插件那一层的草稿不跟着走。
+    _app6 = _settings_app(_fake_globals)
+    _app6.page = _tui.PAGE_SETTINGS
+    _app6.loaded = {i: True for i in range(len(_tui.PAGE_NAMES))}
+    _app6.draft = {("site", "range_start"): "1",
+                   ("plugin", "web-demo", "enabled"): "no"}
+    _msgs6 = []
+    _app6.set_status = lambda text, kind="info": _msgs6.append((text, kind))
+    _app6.switch_page(_tui.PAGE_CONNS)
+    check("离开设置页丢掉这一页未应用的改动，并说一句",
+          _app6.page == _tui.PAGE_CONNS
+          and _app6.draft == {("plugin", "web-demo", "enabled"): "no"}
+          and _msgs6 and "放弃" in _msgs6[-1][0],
+          repr((_app6.draft, _msgs6)))
+
+    _app7 = _settings_app(_fake_globals)
+    _app7.plugin_detail = {"id": "web-demo", "name": "web-demo", "keys": []}
+    _app7.draft = {("plugin", "web-demo", "enabled"): "no"}
+    _msgs7 = []
+    _app7.set_status = lambda text, kind="info": _msgs7.append((text, kind))
+    _app7.handle_plugin_setting(ord("q"))
+    check("离开插件设置那一层也丢掉它的草稿",
+          _app7.plugin_detail is None and _app7.draft == {}
+          and _msgs7 and "放弃" in _msgs7[-1][0],
+          repr((_app7.draft, _msgs7)))
+
+    check("看护者显示自报的主机名；断开的说不在线；没有看护者时是 -",
+          _tui.keeper_text({"keeper": "m1",
+                            "keeper_name": "laptop-a"}) == "laptop-a"
+          and _tui.keeper_text({"keeper": "m1"}) == "（不在线）"
+          and _tui.keeper_text({"keeper": None}) == "-")
 
     _app4 = _settings_app(_fake_globals)
     _app4.prompt = None

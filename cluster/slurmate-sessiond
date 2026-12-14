@@ -76,7 +76,7 @@ VERSION = "0.40"
 #   它不是协议版本：`ping` 报的仍是 `VERSION`。rc 与正式版之间的协议
 #   完全一样，把它报成两个号会让客户端判成"对面不是我们的守护进程"。
 #   与 `cluster/slurmate` 的那一行必须相同，由 .github/workflows/checks.yml 断言。
-RELEASE = "0.40-rc3"
+RELEASE = "0.40-rc4"
 # 这一版在基线之上多支持的几样东西。客户端据此决定用不用新行为，而不是
 #   拿版本号猜 —— 后者在 0.y 期间连拦都不拦（见 docs/PROTOCOL.md〈三方〉）。
 # 缺省即基线：不在这一个列表里的，客户端必须按最老的行为处理。
@@ -1314,6 +1314,11 @@ def range_problem(rng):
             return None, "看不懂的范围片段 %r（版本号是 x.y 形式）" % p
         parts.append((m.group(1) or "=", c, p))
     return parts, ""
+
+
+def preview_release():
+    """这一份是不是预览版。发布标识的形状是 `VERSION` 或 `VERSION-<后缀>`。"""
+    return RELEASE != VERSION
 
 
 def cmp_framework(a, b):
@@ -8564,9 +8569,10 @@ def clean_claim_text(v, limit):
 
 
 def parse_client_claim(claim):
-    """解析连接自报的 `client` 字段，返回 `(client_id, client_name)`。
+    """解析连接自报的 `client` 字段，返回 `(client_id, client_name, version)`。
 
-    `claim` 形如 `{"id": "<稳定的 UUID>", "name": "<给人看的名字>"}`。
+    `claim` 形如 `{"id": "<稳定的 UUID>", "name": "<给人看的名字>",
+    "version": "0.40"}`。`version` 是 0.40 起才有的第三格。
 
     `id` 是身份，`name` 只是显示。 判等只用 `id`：`name` 是客户端自己
       报的（今天取主机名），一台机器改个名不该被当成换了一台电脑，那会让它
@@ -8574,15 +8580,22 @@ def parse_client_claim(claim):
       它自己的作业开始倒计时。
       反过来，`name` 不可信也无所谓：它只出现在发给同一个 uid 的通知里。
 
-    认不出来一律返回 `(None, None)`，而不是抛异常、也不是拒绝这条请求，
+    `version` 只给正式版的提交闸用（见 `client_version_problem`）。它必须
+      是合形状的 `x.y`；不合形状与没报一样，都返回 `None` —— 一个报得不好
+      的版本号不能当成"比 0.40 新"。
+
+    认不出来一律返回 `(None, None, None)`，而不是抛异常、也不是拒绝这条请求，
       一个报得不好的身份不该让人连不上集群，它只该是"这台没报名"。
     """
     if not isinstance(claim, dict):
-        return None, None
+        return None, None, None
     cid = clean_claim_text(claim.get("id"), CLIENT_ID_MAX)
     if not cid:
-        return None, None
-    return cid, clean_claim_text(claim.get("name"), CLIENT_NAME_MAX) or cid
+        return None, None, None
+    ver = claim.get("version")
+    if not isinstance(ver, str) or not FRAMEWORK_VERSION_RE.match(ver):
+        ver = None
+    return cid, clean_claim_text(claim.get("name"), CLIENT_NAME_MAX) or cid, ver
 
 
 # ==============================================================================
@@ -8610,7 +8623,7 @@ class Conn(object):
     __slots__ = ("cfg", "sock", "uid", "gid", "inbuf", "out", "out_off",
                  "rx_eof", "eof_at", "subscribed", "seq", "stale",
                  "pushed_at", "sent_digest", "want", "closing",
-                 "client_id", "client_name", "since")
+                 "client_id", "client_name", "client_version", "since")
 
     def __init__(self, cfg, sock, uid, gid):
         # 拿 cfg 而不是直接读模块常量：两个水位是实测调出来的，而用例要
@@ -8638,6 +8651,9 @@ class Conn(object):
         #   它能不能写会话行上那一格 `keeper`。见 op_heartbeat 的 docstring。
         self.client_id = None       # 自报的客户端 id；None = 没报名（老客户端）
         self.client_name = None     # 只用于显示，判等从不看它
+        # 自报的协议版本（0.40 起）。None = 没报 —— 那正是 0.39 及更早的
+        #   客户端，也是正式版拒绝它们的判据（见 client_version_problem）。
+        self.client_version = None
         # 连接建立的那一刻。管理面报"连了多久"要用，别在查询时另起一个
         #   起点：那会把一条一直连着的连接越报越短。
         self.since = time.time()
@@ -10594,6 +10610,14 @@ class Sessiond(object):
         # `client` 与 `rid` 在同一个位置、同一条理由上被认领：只有常驻通道
         #   发得出它们。见 register_client() 里的门槛。
         self.register_client(conn, req.get("client"))
+        # 正式版拒绝低于自己的客户端新建会话（预览版放行）。放在 dispatch
+        #   之前：被拒的请求不该走到 op 里面去碰任何东西。
+        too_old = self.client_version_problem(conn, req)
+        if too_old is not None:
+            if rid is not None:
+                too_old["rid"] = rid
+            conn.queue_msg(too_old)
+            return
         # 身份随请求一起交给 op，它是这条连接的属性（`register_client`
         #   刚在上面把它认下来），而两个用到它的 op（submit / heartbeat）都只
         #   读不写。没报身份的连接传进去的是 None，那是一个有意义的输入：
@@ -10628,12 +10652,59 @@ class Sessiond(object):
         """
         if conn.client_id or not conn.subscribed:
             return
-        cid, cname = parse_client_claim(claim)
+        cid, cname, cver = parse_client_claim(claim)
         if not cid:
             return
         conn.client_id = cid
         conn.client_name = cname
+        conn.client_version = cver
         self.audit("client_joined", uid=conn.uid, client=cid, name=cname)
+
+    def client_version_problem(self, conn, req):
+        """正式版不接受低于自己的客户端新建会话；预览版一律放行（从 1.y 起）。
+
+        - `VERSION` 还是 0.y 时不启用：内测期客户端落后只说明、不拦。
+          这一条写在下面，带到期条件。
+        - 预览版（`RELEASE` 带 `-<后缀>`）放行：预览版是可选的，用户不必为了
+          试预览版去升客户端。
+        - 正式版要求同大版本的客户端不低于 `VERSION`。客户端在常驻通道的
+          `client` 里自报版本；更老的客户端没有这一格，所以对正式版来说
+          "没报"就等于"低于"。
+        - 跨大版本不判（与 docs/PROTOCOL.md 同一条规则）。
+        - 只拦 `submit`。已经在跑的会话的心跳、结束、查看照常：版本闸的
+          后果不该是替管理员取消别人的作业。一次一请求的退路（`slurmate
+          rpc`）不带身份，与本机 CLI 在线上字节上分不开，所以那条路不拦；
+          这条边界写在 docs/PROTOCOL.md。
+        """
+        if str(req.get("op") or "") != "submit":
+            return None
+        # 0.y 是内测期：这条闸先不启用（2026-12-14 用户定：规则对 1.y 及之后说）。
+        #   到期条件：1.0 发布时删掉这两行 —— 那时预览版/正式版的分界才生效。
+        if VERSION.split(".")[0] == "0":
+            return None
+        if preview_release():
+            return None
+        if not conn.client_id:
+            return None
+        ver = conn.client_version
+        if ver is None:
+            return self._err(
+                2, "client_too_old",
+                "本站是 %s 正式版，要求客户端不低于 %s；这条连接没有报出版本"
+                "（比这一版更老的客户端都是这样）。请升级客户端之后重连。"
+                % (RELEASE, VERSION))
+        try:
+            same_major = ver.split(".")[0] == VERSION.split(".")[0]
+            if same_major and cmp_framework(ver, VERSION) < 0:
+                return self._err(
+                    2, "client_too_old",
+                    "本站是 %s，客户端是 %s。正式版要求同一大版本的客户端不低于"
+                    "服务端，请升级客户端之后重连。" % (RELEASE, ver))
+        except ValueError:
+            return self._err(
+                2, "client_too_old",
+                "客户端报的版本号 %r 不合形状，无法判定它是否够新。" % ver)
+        return None
 
     # ── RPC：限流与分发 ─────────────────────────────────────────────────────
     @staticmethod
@@ -10677,7 +10748,11 @@ class Sessiond(object):
             return self._err(7, "rate_limited")
         try:
             if op == "ping":
+                # `preview` 是给客户端版本闸用的：预览版容忍更低的客户端，
+                #   正式版不容忍（见 client_version_problem）。老客户端不读
+                #   这一格，多一个字段对它们没有影响。
                 return self._ok({"pong": True, "version": VERSION,
+                                 "preview": preview_release(),
                                  "caps": list(PING_CAPS), "time": now_ts()})
             # 服务生命周期用的两个 op。`daemon` 只读，任何用户都能问；
             #   `drain` 改的是"还收不收提交"，只有 root 能发。
@@ -10843,6 +10918,10 @@ class Sessiond(object):
 
         只列占用中的那几种状态（与 `stop_all` 同一份名单）：管理员问的
         "谁在连"就是这一组。已结束的会话不在这里，历史是另一件事。
+
+        每行是同一个会话视图，另加 `uid`、`user` 与 `keeper_name`。
+        `keeper_name` 是看护者此刻在线时自报的主机名，不在线就是 null：
+        会话行里那一格存的是 `client_id`，界面不该把它直接摆给人看。
         """
         if uid != 0:
             return self._err(4, "forbidden",
@@ -10855,6 +10934,13 @@ class Sessiond(object):
         else:
             rows = self.store.by_uid(want, OCCUPYING_STATES)
         rows.sort(key=lambda s: (s["uid"], s["created_at"] or 0))
+        # 看护者那一格存的是 `client_id`，对人没有意义。名字（客户端自报的
+        #   主机名）只有活着的连接才知道，所以在这里现配一份：看护者断开之后
+        #   就没有名字，界面要说"不在线"，而不是把 id 摆出来。
+        names = {}
+        for c in self.conns():
+            if c.client_id and c.client_name:
+                names[c.client_id] = c.client_name
         out = []
         for s in rows:
             d = self.session_view(s, with_secret=False)
@@ -10863,6 +10949,7 @@ class Sessiond(object):
             #   "此刻这个 uid 是谁"。
             d["uid"] = s["uid"]
             d["user"] = self.user_name(s["uid"])
+            d["keeper_name"] = names.get(s["keeper"])
             out.append(d)
         return self._ok({"sessions": out})
 

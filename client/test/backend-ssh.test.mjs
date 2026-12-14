@@ -551,10 +551,13 @@ test('★ 已经连着时再连一次：返回值里**仍然**要带着 daemonVe
   b._conn = {};                       // 假装连着（这一支不碰网络）
   b._whoami = { user: 'x' };
   b._daemonVersion = '2.5';
+  b._daemonPreview = true;
   const r = await b._open();
   assert.equal(r.ok, true);
   assert.equal(r.daemonVersion, '2.5',
     '短路那一支漏了 daemonVersion ⇒ 每次重连都误报"对面不是我们的守护进程"');
+  assert.equal(r.daemonPreview, true,
+    '短路那一支漏了 daemonPreview ⇒ 预览版被当成正式版，重连时误拦更低的客户端');
 });
 
 test('★★ 换一台机器再 connect：**必须真的拨号**，不许拿上一台的身份冒充', async () => {
@@ -612,8 +615,10 @@ test('★ 断开之后 daemonVersion 跟着清掉（下一条连接不许报上�
   const b = new sshBackend.SshBackend({});
   b._conn = {};
   b._daemonVersion = '2.5';
+  b._daemonPreview = true;
   await b.close();
   assert.equal(b._daemonVersion, null, '断开之后它必须回到"不知道"');
+  assert.equal(b._daemonPreview, null, '预览版那一格同生共死');
   assert.equal(b.connected, false);
 });
 

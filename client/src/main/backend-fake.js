@@ -468,6 +468,14 @@ class FakeBackend extends Backend {
      *   只是不该是默认行为。
      */
     this._daemonVersion = null;
+    /**
+     * 假站点是不是预览版（`ping` 应答里的 `preview`）。`null` = 跟着本客户端
+     *   走（本客户端这一份是 rc 就报 true）；调试开关把它设成一个具体值。
+     *
+     * 版本闸的规则是"预览版容忍更低的客户端、正式版不容忍"，所以造
+     *   `client_behind` 那一格时要同时指定两边。
+     */
+    this._daemonPreview = null;
     /** 造出「守护进程太旧，根本没有 plugins 这个 op」。见 _dispatch。 */
     this._noPluginsOp = false;
     /** 造出「有 plugins 这个 op，但不会分发」（v0.5 的守护进程）。 */
@@ -1019,6 +1027,8 @@ class FakeBackend extends Backend {
       // 与真实后端同一个形状：握手要的那个版本号。见 backend.js 的接口注释。
       daemonVersion: this._daemonVersion === null
         ? pluginFiles.hostVersion() : this._daemonVersion,
+      // 与真实后端同一个形状（`ping` 的 `preview`）。见 backend.js 的接口注释。
+      daemonPreview: this._preview(),
       daemonCaps: this._caps(),
     };
   }
@@ -1077,6 +1087,7 @@ class FakeBackend extends Backend {
           //      一句只在它身上不成立的协议，比没有它更坏。
           version: this._daemonVersion === null
             ? pluginFiles.hostVersion() : this._daemonVersion,
+          preview: this._preview(),
           // 演老守护进程时这一格整个不出现 —— 真老守护进程的 `ping` 里
           //   没有这个键，写成 `null` 会让"缺席"与"报了空"混成一种形状。
           ...(this._caps() === null ? {} : { caps: this._caps() }),
@@ -1376,6 +1387,34 @@ class FakeBackend extends Backend {
    */
   debugDaemonVersion(v) {
     this._daemonVersion = (v === null || v === undefined) ? null : String(v);
+  }
+
+  /**
+   * 让假站点报"是不是预览版"（`ping` 的 `preview`）。传 `null` 恢复成跟着
+   * 本客户端走；传布尔值就写死。
+   *
+   * 与 `debugDaemonVersion` 是一对：版本闸只在"客户端更低"那一格看它 ——
+   * 预览版放行、正式版拦。
+   */
+  debugDaemonPreview(v) {
+    this._daemonPreview = (v === null || v === undefined) ? null : Boolean(v);
+  }
+
+  _preview() {
+    return this._daemonPreview === null
+      ? this._isOwnReleasePreview() : this._daemonPreview;
+  }
+
+  /**
+   * 本客户端这一份是不是预览版。`hostVersion()` 只给两段，后缀在
+   * `package.json` 的整串里 —— 假站点默认演"与客户端同一份"。
+   */
+  _isOwnReleasePreview() {
+    try {
+      return String(require('../../package.json').version).includes('-');
+    } catch {
+      return false;
+    }
   }
 
   /**

@@ -457,7 +457,11 @@ function enginesProblem(manifest, host) {
  *   夹具 tools/version-fixtures.json 的 `check` 段是它们的判据）：
  *
  *   · 两个 `x` 相同，保证兼容，前提是客户端不低于服务端。这一格是承诺本身。
- *   · 同 `x` 而客户端更低，服务端要求客户端不低于它自己，要求用户升级。
+ *   · 同 `x` 而客户端更低：预览版服务端放行，正式版要求用户升级客户端。
+ * 预览版放行的理由：预览版是可选的，用户不必为了试预览版去升客户端；
+ *     正式版则要求同大版本的客户端不低于它自己。
+ *     `x == 0` 是内测期，这条分界先不生效 —— 0.y 里客户端落后只说明、不拦。
+ *     分界从 1.y 起生效（2026-12-14 定下；到期条件写在下面那个 `devPeriod`）。
  * 这一格从来没有被承诺过，所以拦它不与上面那条承诺打架 ——
  *     2.5 的服务端停 2.4 的客户端，而它承诺的是 2.5 与 2.6 一定行。
  *   · 两个 `x` 不同，不判为不兼容，两个方向都放行，但都要明确说明。
@@ -465,7 +469,7 @@ function enginesProblem(manifest, host) {
  *     兼容 1.28 ——「不一定，不是绝对不」。
  *
  * `blocked` 与 `verdict` 分开，是因为它们共用同一条判定而后果不同：
- *   `x == 0` 是内测期，不受版本约束（用户明确定下），该拦的降级成说明。
+ *   预览版服务端那一格该拦的降级成说明。
  *
  * 缺席不是"否"，也不许是"静默通过"——每一种缺席都有自己的名字：
  *   · 服务端版本 `null`（对面根本没有 `ping` 这个 op），`unknown_server`。
@@ -483,7 +487,7 @@ function enginesProblem(manifest, host) {
  *   其它一切（含 `undefined`）=答了，但里面没有一个能用的版本号。
  *   分不开这几件事，"不许把跳过伪装成通过"就变成一句空话。
  */
-function versionCheck(clientVersion, serverVersion) {
+function versionCheck(clientVersion, serverVersion, serverPreview) {
   if (serverVersion === null) {
     return { verdict: 'unknown_server', blocked: false, order: 0 };
   }
@@ -500,13 +504,18 @@ function versionCheck(clientVersion, serverVersion) {
     return { verdict: 'cross_major', blocked: false, order };
   }
   if (order >= 0) return { verdict: 'ok', blocked: false, order };
-  // 例外：`x == 0` 是内测期，不受版本约束 —— 每一次更新都可能有重大架构变动，
-  //   所以这个阶段"客户端落后"只说明、不拦。见 docs/PROTOCOL.md。
-  //   到期条件：1.0 发布时删掉这一行（连同 `blocked` 那个表达式），
-  //     删掉会让 boot.test.mjs 里 `check` 段那两条 `blocked:false` 的红 ——
-  //     于是摘除例外是一次刻意的动作，而不是一次手滑。
+  // 客户端更低。两条例外，按顺序判：
+  //   ① `x == 0` 是内测期：整条闸不强制，客户端落后只说明、不拦。
+  //      到期条件：1.0 发布时删掉 `devPeriod`（连同它那半边表达式），
+  //        删掉会让 boot.test.mjs 里 `0.x 正式版也不拦` 那一条红 ——
+  //        于是它是一次刻意的动作，而不是一次手滑。
+  //   ② 预览版服务端放行，正式版要求升级客户端。`serverPreview` 只有
+  //      `true` 才放行；对面没报按正式版处理（更老的守护进程不可能比客户端新，
+  //      所以这一支实际上走不到"客户端低"）。老客户端不读这一格：它们对
+  //      正式版的提交由服务端在 `submit` 那一关兜（同样从 1.y 起生效）。
   const devPeriod = major === '0';
-  return { verdict: 'client_behind', blocked: !devPeriod, order };
+  const preview = serverPreview === true;
+  return { verdict: 'client_behind', blocked: !devPeriod && !preview, order };
 }
 
 /**
