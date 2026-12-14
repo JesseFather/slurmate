@@ -32,6 +32,7 @@ slurmate-tui — 站点管理的全屏终端界面
 写动作也走子命令（`admin stop`、`service restart`、`plugin install`、
 `config apply` 等），所以界面里的每一次操作与在命令行里敲那一行是同一件事。
 设置页的改动先攒在内存里，按 R 才一次交给 `config apply`，再让服务重载。
+改动只活在它被改的那一页：离开设置页或插件的设置层就放弃；改回原值不算改动。
 
 为什么用 curses 而不是第三方库：站点端只发一个包，目标机只保证有 python3
 与 systemd，不能引入 Rust、Node 或 pip 包。标准库的 curses 够用。
@@ -263,6 +264,18 @@ def plugin_label(key):
     return PLUGIN_LABELS.get(key, (key, "这个键由插件自己声明。"))
 
 
+def keeper_text(s):
+    """看护者那一格给人看的样子。
+
+    会话行里存的是客户端自报的 id（一台电脑一个），那一串东西对人没有
+    意义。名字只在连接活着的时候知道：`admin_sessions` 从连接表里现查
+    `keeper_name`，断开的看护者就只剩"不在线"这一句。
+    """
+    if not s.get("keeper"):
+        return "-"
+    return s.get("keeper_name") or "（不在线）"
+
+
 # ── 提示状态机（确认 / 输入）──────────────────────────────────────────────
 class Prompt(object):
     """底部的确认与输入。不依赖 curses，测试直接喂字符。"""
@@ -322,12 +335,19 @@ class App(object):
         #   `draft` 是攒着还没写盘的改动，键是 ("site", 键) 或
         #   ("plugin", 插件名, 键)，值是字符串，None 表示恢复缺省。
         #   写盘与重载只发生在按 R 的时候：中途只是记下来，文件一个字节不动。
+        #   改动只活在它被改的那一页：离开设置页、或者离开插件设置那一层，
+        #   没应用的改动就丢掉。留着它们，用户会以为"我刚才在另一页改的
+        #   还在"，而屏幕上没有任何东西说得清它是从哪一页带过来的。
         self.config = None
         self.draft = {}
         self.setting_sel = 0
         self.plugin_detail = None
         self.plugin_sel = 0
         self.last_refresh = 0.0
+        # 内容区的原点与宽度。主菜单在顶部，所以现在就是整条内宽；每一页只认
+        #   这两个数，不再自己写 1 —— 将来换布局时只改这一处。
+        self.ox = 1
+        self.cw = 0
         self.colors = False
         self.loaded = {PAGE_SESSIONS: False, PAGE_CONNS: False,
                        PAGE_SERVICE: False, PAGE_PLUGINS: False,
@@ -406,6 +426,7 @@ class App(object):
                 self.plugin_detail = p
                 return
         self.plugin_detail = None
+        self.drop_draft("plugin")
         self.set_status("这个插件已不在本站", "warn")
 
     def setting_rows(self):
@@ -461,6 +482,36 @@ class App(object):
         j = max(0, min(len(items) - 1, items.index(cur) + delta))
         return items[j]
 
+    def store_draft(self, meta, draft_key, value, label):
+        """记一项改动。与现状相同就不记：改回原样不算改动。
+
+        `None` 表示恢复缺省；那一项本来就没写（raw 是 None）时它同样是
+        "与现状相同"。比较的是生效值（界面上显示的那一个），不是文件里
+        那一行原来怎么写的：`1:00:00` 与 `01:00:00` 对服务是一回事。
+        """
+        current = meta.get("value") or ""
+        if value is None:
+            if meta.get("raw") is None:
+                self.draft.pop(draft_key, None)
+                self.set_status("%s：本来就是缺省，不算改动" % label, "info")
+            else:
+                self.draft[draft_key] = None
+                self.set_status("%s：恢复缺省（按 R 应用）" % label, "info")
+            return
+        if value == current:
+            self.draft.pop(draft_key, None)
+            self.set_status("%s：与现状相同，不算改动" % label, "info")
+            return
+        self.draft[draft_key] = value
+        self.set_status("%s：%s（按 R 应用）" % (label, value), "info")
+
+    def drop_draft(self, scope):
+        """丢掉一页攒着的改动，返回丢了几项。"""
+        keys = [k for k in self.draft if k[0] == scope]
+        for k in keys:
+            del self.draft[k]
+        return len(keys)
+
     def edit_field(self, meta, draft_key, label):
         """布尔与枚举用空格式的切换，其余弹一行输入。"""
         kind = meta.get("kind")
@@ -469,18 +520,21 @@ class App(object):
             choices = ["yes", "no"]
         # 有可选值的都按循环走：站点的缺省插件也带一张短名表，不是自由文本。
         if choices:
-            cur = self.draft.get(draft_key, meta.get("value"))
+            cur = self.draft.get(draft_key)
+            if cur is None:
+                cur = meta.get("value")
             try:
                 i = choices.index(cur)
             except ValueError:
                 i = -1
             nxt = choices[(i + 1) % len(choices)]
-            self.draft[draft_key] = nxt
-            self.set_status("%s：%s（按 R 应用）" % (label, nxt), "info")
+            self.store_draft(meta, draft_key, nxt, label)
             return
-        cur = self.draft.get(draft_key, meta.get("value")) or ""
+        cur = self.draft.get(draft_key)
+        if cur is None:
+            cur = meta.get("value") or ""
         self.prompt = Prompt("input", "%s 当前 %s，新值：" % (label, cur))
-        self.prompt.action = ("edit", draft_key)
+        self.prompt.action = ("edit", draft_key, meta, label)
 
     def edit_setting(self):
         rows = self.setting_rows()
@@ -518,9 +572,8 @@ class App(object):
                    for i, r in enumerate(rows)):
             return
         meta = rows[self.setting_sel][2]
-        self.draft[("site", meta.get("key"))] = None
-        self.set_status("%s：恢复缺省（按 R 应用）"
-                        % site_label(meta.get("key"))[0], "info")
+        self.store_draft(meta, ("site", meta.get("key")), None,
+                         site_label(meta.get("key"))[0])
 
     def unset_plugin_setting(self):
         p = self.plugin_detail
@@ -529,9 +582,8 @@ class App(object):
             return
         i = max(0, min(self.plugin_sel, len(keys) - 1))
         meta = keys[i]
-        self.draft[("plugin", p.get("id"), meta.get("key"))] = None
-        self.set_status("%s：恢复缺省（按 R 应用）"
-                        % plugin_label(meta.get("key"))[0], "info")
+        self.store_draft(meta, ("plugin", p.get("id"), meta.get("key")), None,
+                         plugin_label(meta.get("key"))[0])
 
     def open_plugin_setting(self):
         rows = self.visible(PAGE_PLUGINS)
@@ -636,22 +688,66 @@ class App(object):
             return self.attr(C_SEL, curses.A_BOLD)
         return curses.A_REVERSE | curses.A_BOLD
 
+    # ── 布局 ──
+    def draw_header(self, w, h):
+        """标题行：左边是标题与五个页签，右边是服务状态与时间。
+
+        页签始终在顶部：←/→ 就是换页，主菜单放在顶上才和这两个键对得上。
+        右半边放不下时就先丢服务状态、再丢时间，不挤页签。
+        """
+        title = " Slurmate 站点管理 "
+        self.scr.addstr(1, 1, title, self.attr(C_TITLE, curses.A_BOLD))
+        x = 1 + dwidth(title)
+        for i, name in enumerate(PAGE_NAMES):
+            label = " %s " % name
+            if x + dwidth(label) > 1 + w:
+                break
+            if i == self.page:
+                self.scr.addstr(1, x, label, self.attr(C_SEL, curses.A_BOLD))
+            else:
+                self.scr.addstr(1, x, label, self.attr(C_DIM))
+            x += dwidth(label)
+
+        clock = time.strftime("%Y-%m-%d %H:%M:%S")
+        svc = (self.service or {}).get("systemd")
+        chip = {"active": ("运行中", C_OK), "inactive": ("未运行", C_DIM),
+                "failed": ("启动失败", C_ERR)}.get(svc)
+        # 从"状态 + 时间"往短里退：先丢状态，再丢时间。
+        right = clock
+        if chip is not None:
+            right = chip[0] + "    " + clock
+        xr = 1 + w - 1 - dwidth(right)
+        if xr <= x + 1:
+            right = clock
+            xr = 1 + w - 1 - dwidth(right)
+        if xr <= x + 1:
+            return
+        if chip is not None and right != clock:
+            self.scr.addstr(1, xr, chip[0],
+                            self.attr(chip[1], curses.A_BOLD))
+        self.scr.addstr(1, xr + dwidth(right) - dwidth(clock),
+                        clock, self.attr(C_DIM))
+
     # ── 绘制 ──
     def draw(self):
         scr = self.scr
         scr.erase()
         h, w = scr.getmaxyx()
-        if h < 10 or w < 60:
-            scr.addstr(0, 0, "终端过小：至少需要 60 列 × 10 行。")
+        if h < 12 or w < 60:
+            scr.addstr(0, 0, "终端过小：至少需要 60 列 × 12 行。")
             scr.refresh()
             return
         # 外框占掉最外一圈，内容坐标从 (1,1) 到 (h-2,w-2)。底栏是最后三行：
         #   h-4 分隔线、h-3 状态或弹窗、h-2 操作提示。
         self.draw_frame(h, w)
-        cw = w - 2
         top = 3
         height = h - 7
-        self.draw_header(cw)
+        # 主菜单在顶部，内容占满整条内宽。这两个数留给页面与说明框用：
+        #   它们不该各自去猜内容从第几列开始。
+        self.ox = 1
+        self.cw = w - 2
+        cw = self.cw
+        self.draw_header(w, h)
         if self.page == PAGE_SESSIONS:
             self.draw_sessions(top, height, cw)
         elif self.page == PAGE_CONNS:
@@ -690,30 +786,29 @@ class App(object):
         except curses.error:
             pass
 
-    def draw_header(self, w):
-        """标题行。时间紧挨着页签，不再贴到右边缘：贴边的那一列很难注意到。"""
-        title = " Slurmate 站点管理 "
-        self.scr.addstr(1, 1, title, self.attr(C_TITLE, curses.A_BOLD))
-        x = 1 + dwidth(title)
-        for i, name in enumerate(PAGE_NAMES):
-            label = " %s " % name
-            if x + dwidth(label) > 1 + w:
-                break
-            if i == self.page:
-                self.scr.addstr(1, x, label, self.attr(C_SEL, curses.A_BOLD))
-            else:
-                self.scr.addstr(1, x, label, self.attr(C_DIM))
-            x += dwidth(label)
-        clock = time.strftime("%Y-%m-%d %H:%M:%S")
-        if x + 3 + dwidth(clock) <= 1 + w:
-            self.scr.addstr(1, x + 3, clock, self.attr(C_DIM))
-
     def _line(self, y, text, attr=0):
+        """内容区的一行。左边留一列：内容贴着边框读起来太挤。"""
+        h, _w = self.scr.getmaxyx()
+        if y < 1 or y >= h - 1:
+            return
+        self.scr.addstr(y, self.ox, pad(" " + text, self.cw), attr)
+
+    def _full(self, y, text, attr=0):
+        """整条内宽的一行。底部状态、提示与输出面板用它，与内容区原点无关。"""
         h, w = self.scr.getmaxyx()
         if y < 1 or y >= h - 1:
             return
-        # 左边留一列：内容贴着边框读起来太挤。
         self.scr.addstr(y, 1, pad(" " + text, w - 2), attr)
+
+    def rule(self, y, width=None):
+        """内容区的一条横线。比一串 `-` 干净，而且与边框同一种笔画。"""
+        width = self.cw if width is None else width
+        try:
+            self.scr.attron(self.attr(C_DIM))
+            self.scr.hline(y, self.ox, curses.ACS_HLINE, max(0, width))
+            self.scr.attroff(self.attr(C_DIM))
+        except curses.error:
+            pass
 
     def _line_at(self, y, x, text, width, attr=0):
         """从指定列画一行，宽度受给的那个数限制。
@@ -735,11 +830,11 @@ class App(object):
         if w >= 96:
             bw = min(44, max(32, w // 3))
             lw = w - bw - 3
-            return lw, height, 1 + lw + 1, top, bw, min(5, height)
+            return lw, height, self.ox + lw + 1, top, bw, min(5, height)
         bh = 4
         lw = w - 1
         room = max(1, height - bh)
-        return lw, room, 1, top + room, w - 2, bh
+        return lw, room, self.ox, top + room, w - 2, bh
 
     def draw_note_box(self, y, x, bw, bh, lines):
         """说明块：整块用与选中行同一个反显色，把说明围在里面。
@@ -791,15 +886,21 @@ class App(object):
         header = ["用户", "uid", "作业", "状态", "节点", "端口", "插件", "心跳"]
         widths = [12, 6, 8, 10, 12, 6, 18, 10]
         sep = "  "
-        if w < 100:
+        if w < 70:
+            # 再窄就只留"这一条会话是什么"。插件与心跳在 60 列的终端上
+            #   会被截掉一半，而截掉一半的列比没有这一列更难读。
+            header = ["用户", "uid", "作业", "状态", "节点", "端口"]
+            widths = [10, 5, 7, 9, 10, 5]
+            sep = " "
+        elif w < 100:
             widths = [10, 5, 7, 9, 10, 5, 14, 10]
             sep = " "
         if w >= 118:
             header.append("看护者")
             widths.append(16)
-        self._line(top + 1, table_row(header, widths, sep), self.attr(C_DIM))
-        self._line(top + 2, "-" * min(
-            w - 2, sum(widths) + dwidth(sep) * (len(widths) - 1)))
+        self._line(top + 1, table_row(header, widths, sep), self.attr(C_DIM, curses.A_BOLD))
+        self.rule(top + 2, min(w, sum(widths)
+                              + dwidth(sep) * (len(widths) - 1)))
         body = top + 3
         room = max(1, height - 3)
         if not rows:
@@ -811,11 +912,14 @@ class App(object):
         for i, s in enumerate(rows[start:start + room]):
             cells = [s.get("user") or "-", s.get("uid"),
                      s.get("job_id") or "-", self.state_text(s.get("state")),
-                     s.get("node") or "-", s.get("service_port") or "-",
-                     s.get("service_kind") or s.get("service_plugin") or "-",
-                     ago(s.get("last_hb_at"), self.span)]
+                     s.get("node") or "-", s.get("service_port") or "-"]
+            if len(header) >= 7:
+                cells.append(s.get("service_kind")
+                             or s.get("service_plugin") or "-")
+            if len(header) >= 8:
+                cells.append(ago(s.get("last_hb_at"), self.span))
             if len(header) == 9:
-                cells.append((s.get("keeper") or "-")[:16])
+                cells.append(keeper_text(s))
             line = table_row(cells, widths, sep)
             attr = self.sel_attr() if start + i == sel else 0
             self._line(body + i, line, attr)
@@ -826,8 +930,11 @@ class App(object):
                    self.attr(C_TITLE, curses.A_BOLD))
         header = ["用户", "uid", "客户端", "连接时长", "常驻"]
         widths = [12, 6, 24, 12, 6]
-        self._line(top + 1, table_row(header, widths), self.attr(C_DIM))
-        self._line(top + 2, "-" * min(w - 2, sum(widths) + 2 * len(widths)))
+        if w < 70:
+            header = ["用户", "客户端", "连接时长"]
+            widths = [10, 24, 12]
+        self._line(top + 1, table_row(header, widths), self.attr(C_DIM, curses.A_BOLD))
+        self.rule(top + 2, min(w, sum(widths) + 2 * len(widths)))
         body = top + 3
         room = max(1, height - 3)
         if not rows:
@@ -841,6 +948,9 @@ class App(object):
             cells = [c.get("user") or "-", c.get("uid"), name,
                      self.span(c.get("connected_seconds") or 0),
                      "是" if c.get("subscribed") else "否"]
+            if len(header) == 3:
+                cells = [c.get("user") or "-", name,
+                         self.span(c.get("connected_seconds") or 0)]
             attr = self.sel_attr() if start + i == sel else 0
             self._line(body + i, table_row(cells, widths), attr)
 
@@ -908,12 +1018,16 @@ class App(object):
         header = ["插件", "状态", "版本", "缺省资源", "说明"]
         widths = [18, 8, 9, 30, 24]
         sep = "  "
-        if w < 100:
+        if w < 70:
+            header = ["插件", "状态", "版本"]
+            widths = [14, 6, 7]
+            sep = " "
+        elif w < 100:
             widths = [14, 6, 7, 24, 18]
             sep = " "
-        self._line(top + 1, table_row(header, widths, sep), self.attr(C_DIM))
-        self._line(top + 2, "-" * min(
-            w - 2, sum(widths) + dwidth(sep) * (len(widths) - 1)))
+        self._line(top + 1, table_row(header, widths, sep), self.attr(C_DIM, curses.A_BOLD))
+        self.rule(top + 2, min(w, sum(widths)
+                              + dwidth(sep) * (len(widths) - 1)))
         body = top + 3
         room = max(1, height - 5)
         if not rows:
@@ -926,8 +1040,13 @@ class App(object):
                 df = p.get("defaults") or {}
                 res = "%s 核 / %s / %s" % (df.get("cpus"), df.get("mem"),
                                            df.get("time") or "?")
-                cells = [p.get("name"), "已启用" if p.get("enabled") else "已停用",
-                         p.get("version") or "?", res, p.get("title") or ""]
+                cells = [p.get("name"),
+                         "已启用" if p.get("enabled") else "已停用",
+                         p.get("version") or "?"]
+                if len(header) >= 4:
+                    cells.append(res)
+                if len(header) >= 5:
+                    cells.append(p.get("title") or "")
                 attr = self.sel_attr() if start + i == sel else 0
                 self._line(body + i, table_row(cells, widths, sep), attr)
         if self.problems:
@@ -958,7 +1077,7 @@ class App(object):
             kind, key, meta = rows[i]
             y = body + (i - start)
             if kind == "group":
-                self._line_at(y, 1, " " + key, lw,
+                self._line_at(y, self.ox, " " + key, lw,
                               self.attr(C_DIM, curses.A_BOLD))
                 continue
             tail = "*" if self.dirty("site", key) else (
@@ -969,7 +1088,7 @@ class App(object):
             attr = self.sel_attr() if i == sel else 0
             # 选中的那一行一直铺到右边，与说明块连成一块亮区。
             width = (w - 1) if (i == sel and w >= 96) else lw
-            self._line_at(y, 1, " " + line, width, attr)
+            self._line_at(y, self.ox, " " + line, width, attr)
         if rows[sel][0] == "item":
             note_y = by
             if w >= 96:
@@ -983,13 +1102,15 @@ class App(object):
         """一个插件那一份配置的覆盖层。只盖内容区，底栏留着说怎么操作。"""
         p = self.plugin_detail
         body_top, body_bottom = 3, h - 4
+        x0 = self.ox
         for y in range(body_top, body_bottom):
-            self.scr.addstr(y, 1, " " * w)
+            self.scr.addstr(y, x0, " " * w)
         title = "插件 %s 的站点设置" % (p.get("title") or p.get("name"))
         where = "配置文件  %s" % (p.get("file") or "（还没有它那一份）")
-        self.scr.addstr(body_top, 2, pad(title, w - 2),
+        self.scr.addstr(body_top, x0 + 1, pad(title, w - 1),
                         self.attr(C_TITLE, curses.A_BOLD))
-        self.scr.addstr(body_top + 1, 2, pad(where, w - 2), self.attr(C_DIM))
+        self.scr.addstr(body_top + 1, x0 + 1, pad(where, w - 1),
+                        self.attr(C_DIM))
         keys = p.get("keys") or []
         y0 = body_top + 2
         lw, room, bx, by, bw, bh = self.note_layout(
@@ -1010,7 +1131,7 @@ class App(object):
                                  pad(val, val_w), tail)
             attr = self.sel_attr() if j == sel else 0
             width = (w - 1) if (j == sel and w >= 96) else lw
-            self._line_at(y0 + (j - start), 1, " " + line, width, attr)
+            self._line_at(y0 + (j - start), self.ox, " " + line, width, attr)
         if keys:
             note_y = by
             if w >= 96:
@@ -1021,17 +1142,24 @@ class App(object):
                                self.plugin_note(p, keys[sel]))
 
     def draw_footer(self, y, w):
-        """最后一行永远是操作提示。状态与弹窗在它上面那一行，不占这一行。"""
+        """最后一行永远是操作提示。状态与弹窗在它上面那一行，不占这一行。
+
+        窄终端上换短一档：宁可少说一样，也不要在右边截掉半句 —— 截掉的那半
+        句看起来像"这个界面就写到这儿"，而它其实还有下一半。
+        """
+        narrow = w < 96
         if self.output is not None:
             hints = "↑/↓ 滚动  q 关闭"
         elif self.plugin_detail is not None:
-            hints = "↑/↓ 选择  Enter 修改  u 恢复缺省  R 应用  r 刷新  q 返回"
+            hints = ("↑/↓ 选择  Enter 修改  R 应用  q 返回" if narrow else
+                     "↑/↓ 选择  Enter 修改  u 恢复缺省  R 应用  r 刷新  q 返回")
         elif self.detail is not None:
-            hints = "↑/↓ 换一条  d 结束  u 结束该用户  r 刷新  q 关闭"
+            hints = ("↑/↓ 换一条  d 结束  q 关闭" if narrow else
+                     "↑/↓ 换一条  d 结束  u 结束该用户  r 刷新  q 关闭")
         elif self.prompt is not None:
             hints = "回车确认  Esc 取消"
         else:
-            hints = {
+            long_hints = {
                 PAGE_SESSIONS: "↑/↓ 选择  ←/→ 换页  Enter 详情  d 结束  "
                                "u 结束该用户  / 过滤  r 刷新  q 退出",
                 PAGE_CONNS: "↑/↓ 选择  ←/→ 换页  r 刷新  q 退出",
@@ -1041,10 +1169,18 @@ class App(object):
                               "i 安装  s 同步  / 过滤  r 刷新  q 退出",
                 PAGE_SETTINGS: "↑/↓ 选择  ←/→ 换页  Enter 修改  "
                                "u 恢复缺省  R 应用  r 刷新  q 退出",
-            }[self.page]
+            }
+            short_hints = {
+                PAGE_SESSIONS: "↑/↓ 选择  ←/→ 换页  Enter 详情  q 退出",
+                PAGE_CONNS: "↑/↓ 选择  ←/→ 换页  r 刷新  q 退出",
+                PAGE_SERVICE: "←/→ 换页  s/S 启停  R 重启  L 重载  c 自检  q 退出",
+                PAGE_PLUGINS: "↑/↓ 选择  ←/→ 换页  Enter 设置  i 安装  q 退出",
+                PAGE_SETTINGS: "↑/↓ 选择  ←/→ 换页  Enter 修改  R 应用  q 退出",
+            }
+            hints = (short_hints if narrow else long_hints)[self.page]
             if self.draft:
                 hints = "有 %d 项改动未应用  %s" % (len(self.draft), hints)
-        self._line(y, hints, self.attr(C_DIM))
+        self._full(y, hints, self.attr(C_DIM))
 
     def draw_status(self, y, w):
         if self.status_expired():
@@ -1052,7 +1188,7 @@ class App(object):
             return
         attr = {"ok": C_OK, "err": C_ERR, "warn": C_WARN}.get(
             self.status_kind, C_DIM)
-        self._line(y, self.status, self.attr(attr, curses.A_BOLD))
+        self._full(y, self.status, self.attr(attr, curses.A_BOLD))
 
     def draw_prompt(self, y, w):
         p = self.prompt
@@ -1060,7 +1196,7 @@ class App(object):
             text = "%s  [y/N]" % p.message
         else:
             text = "%s%s_" % (p.message, p.buffer)
-        self._line(y, text, self.attr(C_WARN, curses.A_BOLD))
+        self._full(y, text, self.attr(C_WARN, curses.A_BOLD))
 
     def draw_detail(self, h, w):
         s = self.detail
@@ -1089,7 +1225,7 @@ class App(object):
             "隧道       %s" % (s.get("tunnel_target") or "-"),
             "插件       %s" % (s.get("service_plugin")
                                 or s.get("service_kind") or "-"),
-            "看护者     %s" % (s.get("keeper") or "-"),
+            "看护者     %s" % keeper_text(s),
             "最后心跳   %s" % ago(s.get("last_hb_at"), self.span),
             "续期次数   %s" % (s.get("renew_count") or 0),
             "认证       %s" % (s.get("auth_mode") or "-"),
@@ -1101,6 +1237,7 @@ class App(object):
         body_top, body_bottom = 3, h - 4
         top = body_top + max(0, (body_bottom - body_top - len(lines)) // 2)
         box_w = min(w - 4, max(dwidth(x) for x in lines) + 4)
+        bx = 1 + max(0, (w - 2 - box_w) // 2)
         # 先擦掉整个内容区（不碰外框）：详情是覆盖层，不清底色的话下面那一页
         #   的表格会从弹窗左边与右边露出来，读起来像两页叠在一起。
         for y in range(body_top, body_bottom):
@@ -1109,7 +1246,7 @@ class App(object):
             y = top + i
             if y >= body_bottom:
                 break
-            self.scr.addstr(y, 2, pad(line, box_w - 2),
+            self.scr.addstr(y, bx, pad(line, box_w - 2),
                             self.attr(C_SEL if i == 0 else 0,
                                       curses.A_BOLD if i == 0 else 0))
 
@@ -1119,10 +1256,10 @@ class App(object):
         room = max(1, h - 7)
         for y in range(top, h - 4):
             self.scr.addstr(y, 1, " " * (w - 2))
-        self._line(top, self.output_title, self.attr(C_TITLE, curses.A_BOLD))
+        self._full(top, self.output_title, self.attr(C_TITLE, curses.A_BOLD))
         start = min(self.output_top, max(0, len(lines) - (room - 1)))
         for i, line in enumerate(lines[start:start + room - 1]):
-            self._line(top + 1 + i, line)
+            self._full(top + 1 + i, line)
 
     # ── 事件 ──
     def maybe_refresh(self):
@@ -1140,6 +1277,11 @@ class App(object):
         self.scr.timeout(200)
         self.init_colors()
         self.refresh()
+        # 左栏那几行数与标题右边的服务状态要先有数据。它们各自一次子进程，
+        #   只在启动时做一遍：之后每次切到那一页会自己刷新，不为了一个计数
+        #   每几秒把四页全查一遍。
+        for _p in (PAGE_CONNS, PAGE_SERVICE, PAGE_PLUGINS):
+            self.refresh(page=_p, quiet=True)
         while True:
             self.draw()
             ch = self.scr.getch()
@@ -1189,7 +1331,12 @@ class App(object):
         """一个插件那份配置的覆盖层。q 或 Esc 回到插件列表。"""
         keys = (self.plugin_detail or {}).get("keys") or []
         if ch in (ord("q"), 27, ord("x")):
+            # 与设置页同一条规则：离开这一层就丢掉没应用的改动。
+            n = self.drop_draft("plugin")
             self.plugin_detail = None
+            if n:
+                self.set_status("已离开插件设置，放弃 %d 项未应用的改动" % n,
+                                "warn")
             return
         if ch in (curses.KEY_DOWN, ord("j")):
             if keys:
@@ -1242,14 +1389,20 @@ class App(object):
             if not val:
                 self.set_status("没有输入，改动取消", "warn")
                 return False
-            self.draft[action[1]] = val
-            self.set_status("已记下改动，按 R 应用", "info")
+            self.store_draft(action[2], action[1], val, action[3])
             return False
         if action:
             self.do_action(action)
         return False
 
     def switch_page(self, page):
+        # 离开设置页就放弃这一页没应用的改动。留着它们，用户切回来时看到的
+        #   是一份"不知道从哪带过来"的改动，而唯一的补救是逐个改回去。
+        if page != self.page and self.page == PAGE_SETTINGS:
+            n = self.drop_draft("site")
+            if n:
+                self.set_status("已离开设置页，放弃 %d 项未应用的改动" % n,
+                                "warn")
         if not self.loaded[page]:
             self.refresh(page=page)
         if page == PAGE_SETTINGS:

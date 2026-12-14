@@ -67,7 +67,7 @@ VERSION = "0.40"
 #   因为 rc 与正式版之间的协议完全一样，说成不同反而会让两端判得不对。
 #   后缀与 `cluster/slurmate-sessiond` 的那一行必须相同，由
 #   .github/workflows/checks.yml 断言。
-RELEASE = "0.40-rc3"
+RELEASE = "0.40-rc4"
 DEFAULT_SOCKET = "/run/slurmate-session/ctl.sock"
 DEFAULT_SESSIOND = "/usr/local/sbin/slurmate-sessiond"
 # systemd 单元的名字。与 `cluster/slurmate-sessiond.service` 的 `[Unit]` 与
@@ -1994,7 +1994,8 @@ def cmd_admin_sessions(args):
                  human_state(s.get("state")), s.get("node") or "-",
                  s.get("service_port") or "-",
                  s.get("service_kind") or s.get("service_plugin") or "-",
-                 (s.get("keeper") or "-")[:16],
+                 (s.get("keeper_name") or (
+                     "（不在线）" if s.get("keeper") else "-"))[:16],
                  _ago(s.get("last_hb_at"))))
     return 0
 

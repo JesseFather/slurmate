@@ -737,6 +737,9 @@ class SshBackend extends Backend {
      *   在两条连接之间没有任何保证。
      */
     this._daemonVersion = null;
+    // 握手问到的"是不是预览版"（`ping` 应答里的 `preview`）。与版本号一样
+    //   是这一条连接的事实，同生共死。null = 对面没报（0.40 之前的守护进程）。
+    this._daemonPreview = null;
     // 握手问到的能力列表（`ping` 应答里的 `caps`）。与 `_daemonVersion` 一样
     //   是这一条连接的事实，同生共死。缺席（老守护进程不报）保持 `null`，
     //   调用方按基线处理 —— 不是"全都支持"。
@@ -920,6 +923,7 @@ class SshBackend extends Backend {
     if (this._conn) {
       return Promise.resolve({
         ok: true, whoami: this._whoami, daemonVersion: this._daemonVersion,
+        daemonPreview: this._daemonPreview,
         daemonCaps: this._daemonCaps,
       });
     }
@@ -1023,12 +1027,19 @@ class SshBackend extends Backend {
         //   undefined —— 答了一个对象，但里面没有 `version`。
         // 后两者都不是"旧"，`versionCheck` 会给它们各自一个名字。
         let daemonVersion = null;
+        // 与版本号一起问："服务端是不是预览版"。预览版容忍更低的客户端，
+        //   正式版不容忍（见 plugins/index.js 的 versionCheck）。
+        //   null = 对面没报（0.40 之前的守护进程），按正式版处理就是拦 ——
+        //   而那种服务端不可能比 0.40 新，所以这条分支走不到拦人那一格。
+        let daemonPreview = null;
         // 能力列表与版本一样是三态：数组 = 问到了；null = 没问到（对面没有
         //   `ping`）；undefined 那一格不存在 —— 老守护进程的 `ping` 里没有
         //   `caps`，这里把它折成 `null`，调用方按基线处理。
         let daemonCaps = null;
         if (ping && ping.ok) {
           daemonVersion = (ping.data || {}).version;
+          const pv = (ping.data || {}).preview;
+          daemonPreview = typeof pv === 'boolean' ? pv : null;
           const caps = (ping.data || {}).caps;
           daemonCaps = Array.isArray(caps) ? caps.filter((c) => typeof c === 'string') : null;
         } else if (!noPing) {
@@ -1074,11 +1085,13 @@ class SshBackend extends Backend {
         if (resp && resp.ok) {
           this._whoami = resp.data;
           this._daemonVersion = daemonVersion;
+          this._daemonPreview = daemonPreview;
           this._daemonCaps = daemonCaps;
           // 走到这里才说明整条链路真的能用（SSH 认证 + 两条握手 RPC）。
           //   重连的退避从这一刻重新起算。
           this._attempt = 0;
-          return done({ ok: true, whoami: resp.data, daemonVersion, daemonCaps });
+          return done({ ok: true, whoami: resp.data, daemonVersion,
+            daemonPreview, daemonCaps });
         }
         if (resp && resp.error && resp.error.kind === 'cli_missing') {
           const missing = '站点上没有 Slurmate 的命令（可能刚被卸载或没有装好）。';
@@ -1131,6 +1144,7 @@ class SshBackend extends Backend {
           this._conn = null;
           this._whoami = null;
           this._daemonVersion = null;   // 与 _conn 同生共死，理由见构造器
+          this._daemonPreview = null;   // 同上
           this._daemonCaps = null;      // 同上
           // 常驻通道也同生共死，而且要先摘掉重开定时器 —— 不摘的话，SSH
           //   断开之后那个定时器会去重开一条属于上一条 SSH 连接的通道，
@@ -1809,6 +1823,7 @@ class SshBackend extends Backend {
     this._conn = null;
     this._whoami = null;
     this._daemonVersion = null;   // 与 _conn 同生共死，理由见构造器
+    this._daemonPreview = null;   // 同上
     this._daemonCaps = null;      // 同上
     if (c) { try { c.end(); } catch { /* 尽力而为 */ } }
     // 主动关闭也要广播。`client.on('close')` 那道守卫要求 `_conn === client`，

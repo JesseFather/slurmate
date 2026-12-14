@@ -2626,19 +2626,28 @@ test('版本号：两套方案 —— 形状 / 大小 / 范围，逐条对上共
     // 键不写 = JS 的 undefined："答了，但里面没有一个能用的版本号"。
     //   它与 null（"没问到"）是两件事，而夹具里两条都有。
     const server = 'server' in c ? c.server : undefined;
-    const g = M.versionCheck(client, server);
+    const preview = c.preview === true;
+    const g = M.versionCheck(client, server, preview);
     const where = `握手夹具 ${JSON.stringify(c)}`;
     assert.equal(g.verdict, c.verdict, `${where} 夹具说 ${c.verdict}，得到 ${g.verdict}`);
     assert.equal(g.blocked, c.blocked, `${where} 夹具说 blocked=${c.blocked}，得到 ${g.blocked}`);
   }
-  // 内测期那条例外必须明确地红一次：`0.y` 里 client_behind 不拦人。
+  // 0.y 内测期那条例外必须明确地红一次：整条闸不强制，只说明、不拦。
   //   1.0 发布时那条例外要删掉，而"删掉一行 if"与"手滑删掉一行 if"在代码里
-  //   长得一模一样 —— 这条断言就是那个区别。
-  assert.equal(M.versionCheck('0.6', '0.7').blocked, false,
-    '0.y 是内测期，不受版本约束：那时客户端落后只说明、不拦');
-  assert.equal(M.versionCheck('2.4', '2.5').blocked, true,
-    '同 x 内客户端落后要拦 —— 这条与上面那条是同一个判定的两半，'
-    + '删掉内测例外时这一条必须仍然红');
+  //   长得一模一样 —— 这两条断言就是那个区别。
+  assert.equal(M.versionCheck('0.6', '0.7', true).blocked, false,
+    '0.y 内测期：预览版服务端只说明、不拦');
+  assert.equal(M.versionCheck('0.6', '0.7', false).blocked, false,
+    '0.y 内测期：正式版服务端也不拦 —— 分界从 1.y 起生效');
+  // 1.y 起：预览版放行，正式版拦。这一对是同一个判定的两半。
+  assert.equal(M.versionCheck('1.4', '1.5', true).blocked, false,
+    '1.y 预览版服务端放行更低的客户端');
+  assert.equal(M.versionCheck('1.4', '1.5', false).blocked, true,
+    '1.y 正式版服务端要求客户端不低于自己');
+  assert.equal(M.versionCheck('2.4', '2.5', false).blocked, true,
+    '正式版那一半对所有 1.y 及之后的大版本一致');
+  assert.equal(M.versionCheck('2.4', '2.5', true).blocked, false,
+    '预览版那一半同样一致');
 
   // 4) 两条"不许静静通过"的路径。
   //    段数不同，抛，而不是把 `0.6` 与 `0.6.0` 比出一个"相等"来；
@@ -2830,24 +2839,49 @@ test('版本闸：同 x 内客户端落后，拦住；其余各态放行但出�
   const r4 = await invoke('app:connect', { connectionId: target.id });
   assert.equal(r4.ok, true, JSON.stringify(r4));
 
-  // ⑤ 0.x 内测期：客户端落后不拦，但必须说出来。
-  //    文档（docs/PROTOCOL.md〈三方〉与 `versionCheck` 的注释）写的是
-  //    "只说明、不拦"；只有 `blocked` 那一半有人测，`说明` 那一半曾经没人管，
-  //    于是它整支不存在 —— 用户拿 0.22 的客户端连 0.23 的站点，一句提示都没有。
+  // ⑤ 预览版服务端：客户端落后不拦，但必须说出来。
+  //    预览版是可选的，用户不必为了试预览版去升客户端；正式版则拦
+  //    （下一格）。只有 `blocked` 那一半有人测，`说明` 那一半曾经没人管，
+  //    于是它整支不存在 —— 用户拿旧客户端连预览版站点，一句提示都没有。
   fakeVersion = '0.22';
   await invoke('app:debug', 'daemon-version', '0.23');
+  await invoke('app:debug', 'daemon-preview', true);
   const before5 = noticesOf().length;
   const r5 = await invoke('app:connect', { connectionId: target.id });
   const said5 = noticesOf().slice(before5).map((n) => n.text || '').join('\n');
   assert.equal(r5.ok, true,
-    `0.x 内测期客户端落后不拦（例外写在 versionCheck 里）：${JSON.stringify(r5)}`);
+    `预览版服务端容忍更低的客户端（0.40-rc 可以忍 0.39）：${JSON.stringify(r5)}`);
   assert.match(said5, /0\.23/, `提示里要有站点版本：${said5}`);
   assert.match(said5, /0\.22/, `提示里要有本客户端版本：${said5}`);
-  assert.match(said5, /只提示、不拦/, `要说清这是内测期的待遇：${said5}`);
+  assert.match(said5, /内测期/, `要说清这是内测期的待遇：${said5}`);
+  assert.match(said5, /只提示、不拦/, `要说清这一次放行：${said5}`);
+
+  // ⑤b 0.y 的正式版服务端：仍然不拦（内测期整条闸不强制）。
+  await invoke('app:debug', 'daemon-preview', false);
+  const r5b = await invoke('app:connect', { connectionId: target.id });
+  assert.equal(r5b.ok, true,
+    `0.y 内测期：正式版服务端也不拦更低的客户端：${JSON.stringify(r5b)}`);
+
+  // ⑤c 1.y 起才分预览版与正式版：1.4 对 1.5 的正式版拦住，预览版放行。
+  fakeVersion = '1.4';
+  await invoke('app:debug', 'daemon-version', '1.5');
+  await invoke('app:debug', 'daemon-preview', false);
+  const r5c = await invoke('app:connect', { connectionId: target.id });
+  assert.equal(r5c.ok, false,
+    `1.y 正式版服务端要求客户端不低于自己：${JSON.stringify(r5c)}`);
+  assert.equal(r5c.code, 'client_behind', JSON.stringify(r5c));
+  await invoke('app:debug', 'daemon-preview', true);
+  const before5d = noticesOf().length;
+  const r5d = await invoke('app:connect', { connectionId: target.id });
+  const said5d = noticesOf().slice(before5d).map((n) => n.text || '').join('\n');
+  assert.equal(r5d.ok, true,
+    `1.y 预览版服务端放行更低的客户端：${JSON.stringify(r5d)}`);
+  assert.match(said5d, /预览版/, `1.y 的放行要说清是预览版：${said5d}`);
   fakeVersion = '2.4';
 
   // 还原现场：这个文件里所有用例共用同一个 Electron 实例。
   await invoke('app:debug', 'daemon-version', null);
+  await invoke('app:debug', 'daemon-preview', null);
   const back = await invoke('app:connect', { connectionId: target.id });
   assert.equal(back.ok, true, `还原现场失败（后面的用例都假定连着）：${JSON.stringify(back)}`);
   assert.equal(idx._test.getBackend().connected, true,

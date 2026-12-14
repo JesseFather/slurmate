@@ -470,6 +470,9 @@ async function bootstrap() {
       // 主机名是给人看的（界面上"正在被 X 看"那一句）。获取失败不是错误 ——
       // 那么多半是容器/异常环境，回一句"另一台电脑"仍然说得清。
       name: os.hostname() || '另一台电脑',
+      // 协议版本。0.40 起随身份一起自报：正式版服务端据此拒绝太旧的客户端
+      //   新建会话（预览版不看）。取的是 hostVersion 那两段，与版本闸同一份。
+      version: plugins.hostVersion(),
     };
 
     backend = createBackend({
@@ -785,16 +788,17 @@ async function announceBackend() {
  *   重新判定（守护进程被就地升级会断开连接，走重连，那时再判，那才是对的
  *   时机；在心跳那条路上判会把用户的作业判没）。
  *
- * 只有 `client_behind` 拦人，而 0.x 内测期那一格连它也不拦（见
- *   `versionCheck` 里那条例外）—— 那时它必须出一次声：文档写的是"只说明、
- *   不拦"，少了"说明"就变成两头都不做，用户拿旧客户端连新站点什么都看不到。
+ * 只有 `client_behind` 在这种情形下才可能拦人，而预览版服务端那一格连它也不拦
+ *   （见 `versionCheck` 里那条预览例外）—— 那时它必须出一次声：文档写的是
+ *   "只说明、不拦"，少了"说明"就变成两头都不做，用户拿旧客户端连预览版站点
+ *   什么都看不到。
  * 另外四种态各自大声说明，但都放行 —— 它们要么是"缺席"（没问到 / 读不到
  *   自己），要么是两个大版本之间不保证、也不断言不兼容。把它们也拦掉，就等于
  *   把"我们不知道"说成"不行"。
  */
 async function applyVersionGate(res) {
   const mine = plugins.hostVersion();
-  const g = plugins.versionCheck(mine, res.daemonVersion);
+  const g = plugins.versionCheck(mine, res.daemonVersion, res.daemonPreview);
   const theirs = JSON.stringify(res.daemonVersion);
   // 记下来给界面用（`site_too_new` 那一句要拿它说准，见 panel.js）。
   versionVerdict = g.verdict;
@@ -839,12 +843,15 @@ async function applyVersionGate(res) {
       + '插件仍然可以同步，但一个都无法安装：装之前要拿本客户端的版本去比'
       + '插件声明的引擎范围，而那个版本现在读取失败。');
   } else if (g.verdict === 'client_behind') {
-    // 走得到这里只有一个原因：大版本是 0（内测期），那条要求降级成了说明。
-    //   1.0 之后这一支永远到不了 —— 那时 `blocked` 为真，上面就返回了。
+    // 走得到这里有两个原因：0.y 是内测期，或者服务端是预览版。
+    //   1.y 及之后的正式版走不到 —— 那时 `blocked` 为真，上面就返回了。
+    const zero = String(res.daemonVersion || '').split('.')[0] === '0';
     win.pushNotice('warn',
       `这个集群的服务端是 ${res.daemonVersion}，本客户端是 ${mine}。`
-      + '0.x 是内测期：客户端落后只提示、不拦。客户端落后时不保证读得懂'
-      + '较新的一版，请升级客户端。');
+      + (zero
+        ? '0.x 是内测期：客户端落后只提示、不拦。'
+        : '它是预览版，预览版容忍更低的客户端：这一次只提示、不拦。')
+      + '客户端落后时不保证读得懂较新的一版，请升级客户端。');
   }
   return res;
 }
@@ -6736,6 +6743,9 @@ function registerIpc() {
     // 让假站点报一个指定的基座版本 —— 造版本握手那几态里真机上造不出来的两态
     // （站点比客户端新、以及两个大版本之间）。不传参数 = 恢复成"跟着本客户端走"。
     else if (what === 'daemon-version') backend.debugDaemonVersion(arg);
+    // 让假站点报"是不是预览版"。版本闸只在"客户端更低"那一格看它：
+    //   预览版放行、正式版拦。与 `daemon-version` 成对使用。
+    else if (what === 'daemon-preview') backend.debugDaemonPreview(arg);
     // 造出「守护进程太旧，连 plugins 这个 op 都没有」—— 那条路上每一个字段
     // 都是缺的，而客户端的纪律是"缺席 ≠ 否"。
     else if (what === 'old-daemon') backend.debugOldDaemon(true);
