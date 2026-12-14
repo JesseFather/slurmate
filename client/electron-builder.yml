@@ -27,11 +27,13 @@ files:
 
 asar: true
 
-# 文件名里的版本段用 `${buildVersion}`，不是 `${version}`。
+# 文件名里的版本段用 `${env.SLURMATE_RELEASE}`，不是 `${version}`。
 #
 # `${version}` 是 package.json 那个三段的 npm 载体（`0.40.0`），带出去会让
-#   文件名与 tag 对不上；`${buildVersion}` 由 CI 从 cluster/slurmate-sessiond 的
-#   RELEASE 传进来，是两段的发布标识（`0.40`）。不传时它回落到 `${version}`。
+#   文件名与 tag 对不上；`${env.SLURMATE_RELEASE}` 由 client/build.sh 从
+#   cluster/slurmate-sessiond 的 RELEASE 读进来，是两段的发布标识（`0.40`）。
+#   不用 electron-builder 的 buildVersion：它把版本号当语义化版本归一化，
+#   0.40 会变成 0.4。
 #
 # 这三条 artifactName 必须留在这个文件里，不能挪进 package.json 的 `build` 字段：
 #   electron-builder 只要在 package.json 里看到 `build`，就改用那一份配置，整个
@@ -62,7 +64,7 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Slurmate
-  artifactName: ${productName}-${buildVersion}-win-${arch}.${ext}
+  artifactName: ${productName}-${env.SLURMATE_RELEASE}-win-${arch}.${ext}
 
 # ── macOS ──────────────────────────────────────────────────────────────────
 mac:
@@ -75,7 +77,7 @@ mac:
   # 或执行 xattr -dr com.apple.quarantine /Applications/Slurmate.app
   # （README 里写了）。要消除这一步需要 Apple 开发者账号。
   identity: null
-  artifactName: ${productName}-${buildVersion}-mac-${arch}.${ext}
+  artifactName: ${productName}-${env.SLURMATE_RELEASE}-mac-${arch}.${ext}
 
 # ── Linux ──────────────────────────────────────────────────────────────────
 linux:
@@ -90,7 +92,7 @@ linux:
   # 必须有 homepage —— 两者缺一都会让 deb 目标失败（Windows/macOS 不受影响，
   # 所以只有 Linux 这个矩阵会红）。这里显式写全，不依赖从 author 推导。
   maintainer: "JesseFather <JesseFather@users.noreply.github.com>"
-  artifactName: ${productName}-${buildVersion}-linux-${arch}.${ext}
+  artifactName: ${productName}-${env.SLURMATE_RELEASE}-linux-${arch}.${ext}
 
 # 自动更新本期不做：安装包未签名，而它是一条把代码送进所有人机器的通道
 #   （见 SECURITY.md 与 src/main/updates.js 顶上那一段）。客户端会自己查最新

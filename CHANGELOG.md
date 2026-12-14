@@ -73,6 +73,12 @@
 `submit` 那一关。1.0 发布时删掉 `versionCheck` 里那条 `devPeriod` 与守护进程
 那一行守卫，分界才生效。
 
+### Fixed — 安装包文件名与发布标识一致（0.40）
+
+正式版 `0.40` 的安装包文件名里，版本段被 electron-builder 归一化成了 `0.4`。
+现在由 `client/build.sh` 把 `RELEASE` 放进环境变量 `SLURMATE_RELEASE`，
+`artifactName` 直接取它，文件名与 tag 一致。
+
 ### Added — 站点管理员能看全站，也能结束别人的会话
 
 三个 root 专属 op：
