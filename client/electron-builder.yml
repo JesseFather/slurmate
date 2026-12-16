@@ -29,9 +29,9 @@ asar: true
 
 # 文件名里的版本段用 `${env.SLURMATE_RELEASE}`，不是 `${version}`。
 #
-# `${version}` 是 package.json 那个三段的 npm 载体（`0.41.0-rc2`），带出去会让
+# `${version}` 是 package.json 那个三段的 npm 载体（`0.41.0`），带出去会让
 #   文件名与 tag 对不上；`${env.SLURMATE_RELEASE}` 由 client/build.sh 从
-#   cluster/slurmate-sessiond 的 RELEASE 读进来，是两段的发布标识（`0.41-rc2`）。
+#   cluster/slurmate-sessiond 的 RELEASE 读进来，是两段的发布标识（`0.41`）。
 #   不用 electron-builder 的 buildVersion：它把版本号当语义化版本归一化，
 #   0.41 会变成 0.4。
 #
