@@ -8,7 +8,7 @@
 #
 #  手工改装上那一份没有意义 —— 下次部署会被覆盖。要改就改这里。
 #
-#  加固指令的可行性由 tools/check-cluster.sh 第 8 节在目标机器上实测：它带着
+#  加固指令的可行性由 tools/check-cluster.sh 第 7 节在目标机器上实测：它带着
 #  与这里同一套指令起一个瞬时单元，跑 scontrol ping、把 munge 走一遍、nft list，
 #  并验一次「该只读的地方真的只读、该可写的地方真的可写」。
 # ==============================================================================
@@ -69,7 +69,7 @@ ProtectSystem=strict
 #   实测（RHEL 9.7 / systemd 252）：只写 ProtectSystem=strict 时 /root 仍然写得
 #   进去 —— 一个 root 进程的家目录因此敞开。这一条把它们挂成只读。
 # 注意它盖的是这三个固定路径，本站的共享存储如果挂在别处（例如 /shared/home），
-#   靠的是上面那条；那条盖不盖得住一个独立挂载点，由探针第 8 节实测。
+#   靠的是上面那条；那条盖不盖得住一个独立挂载点，由探针第 7 节实测。
 ProtectHome=read-only
 # strict 唯一的例外。munge 的 socket 在 /run/munge 下，而连接一个 unix socket
 #   需要对该文件有写权限 —— /run 整棵被挂只读之后，scontrol / scancel / sbatch

@@ -25,41 +25,19 @@ nft-compare.py — 规则集「非干扰」比对
 判定档位
 --------
     SAME        剥掉本系统表后完全一致
-    DYNAMIC     差异仅涉及【已知会随用户作业流动】的规则（见下）
-    ALIEN       出现本系统不应造成的差异 —— 必须人工检查
-    NOSNAPSHOT  快照文件缺失或为空 —— 【无法】证明非干扰，必须当作失败
-    TEXTMODE    快照不是合法 JSON —— 【无法】证明非干扰，必须当作失败
-
-关于 DYNAMIC
-------------
-只有极少数规则会随用户作业流动，且它们的 comment 有严格可识别的格式：
-
-    cs-<uid>-<hex>       codeserver-guard 的每会话 token（用户启停 code-server）
-    job-<jobid>-<idx>    port-daemon 的每作业 DNAT 标记（用户提交带转发的作业）
-    dnat-automasq        port-daemon 的 masquerade 基础规则（守护进程重启时可能补建）
-
-必须按 comment 精确匹配。早期版本曾按"表名是 codeserver/port-daemon"来判定，
-那等于放行对这两张表的任何规则级改动 —— 往生产表里塞一条规则、改一条规则、
-删一条规则全都会被判成 DYNAMIC 并静默通过。这是最危险的假绿，已修正。
+    ALIEN       出现本系统不应造成的差异，必须人工检查
+    REORDER     多重集相同但顺序不同，必须人工检查
+    NOSNAPSHOT  快照文件缺失或为空，无法证明非干扰，必须当作失败
+    TEXTMODE    快照不是合法 JSON，无法证明非干扰，必须当作失败
 """
 
 import json
-import re
 import sys
 from collections import Counter
 
 KINDS = ("table", "chain", "rule", "set", "map", "element", "flowtable")
 OUR_FAMILY = "inet"
 OUR_TABLE = "slurmate"
-
-# 只有这些 comment 形态才允许"随作业流动"，且必须出现在【对应的表】里。
-# 限定表是必要的：否则往任意表塞一条 comment 为 cs-xxxx 的规则也会被当成"正常流动"。
-DYNAMIC_RULES = (
-    # (comment 正则, 允许出现的 (family, table))
-    (re.compile(r"^cs-\d+-[0-9a-fA-F]+$"), ("inet", "codeserver")),
-    (re.compile(r"^job-\d+-\d+$"), ("ip", "port-daemon")),
-    (re.compile(r"^dnat-automasq$"), ("ip", "port-daemon")),
-)
 
 
 def load(path):
@@ -116,33 +94,9 @@ def norm(items):
     return out
 
 
-def is_dynamic(item):
-    """该条差异是否属于【已知会随用户作业流动】的规则。
-
-    两个条件都必须满足：comment 形态匹配，且规则出现在它该在的表里。
-    只按 comment 判断是不够的 —— 往任意表塞一条 `cs-xxxx` 也会被放行。
-    绝不按表名判断 —— 那会放行对该表的任意改动。
-    """
-    kind, txt = item
-    if kind != "rule":
-        return False                        # 表/链/集合的结构变化一律算异常
-    try:
-        body = json.loads(txt)
-    except ValueError:
-        return False
-    comment = body.get("comment")
-    if not isinstance(comment, str):
-        return False
-    where = (body.get("family"), body.get("table"))
-    for rx, expect in DYNAMIC_RULES:
-        if rx.match(comment):
-            return where == expect
-    return False
-
-
 def compare(before_path, after_path):
     a, b = load(before_path), load(after_path)
-    # 任一份读不到/不是合法 JSON → 无法证明非干扰。绝不能返回 SAME。
+    # 任一份读不到/不是合法 JSON 时无法证明非干扰。绝不能返回 SAME。
     if a is None or b is None:
         return "NOSNAPSHOT", []
     na, nb = norm(a), norm(b)
@@ -150,19 +104,14 @@ def compare(before_path, after_path):
         return "SAME", []
 
     # 用 Counter 做多重集比较（含重复次数），而不是 set。
-    # 集合比较有个致命盲区：规则【重排】和【重复次数变化】都看不见 ——
+    # 集合比较有个致命盲区：规则【重排】和【重复次数变化】都看不见，
     # 而 nftables 链内的顺序是有语义的（drop 放在 accept 前后是真实的行为变更）。
     ca, cb = Counter(na), Counter(nb)
     diff = sorted((ca - cb).elements()) + sorted((cb - ca).elements())
     if not diff:
-        # 多重集相同但顺序不同 → 纯重排。没有任何合法原因会造成这个
-        # （guard/port-daemon 的规则增删一定会改变多重集），所以判为异常。
+        # 多重集相同但顺序不同，判为异常。
         return "REORDER", []
-
-    alien = [x for x in diff if not is_dynamic(x)]
-    if alien:
-        return "ALIEN", alien
-    return "DYNAMIC", diff
+    return "ALIEN", diff
 
 
 def selftest():
@@ -173,13 +122,13 @@ def selftest():
     def ruleset(extra=(), include_ours=True, mutate=None):
         items = [
             {"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
-            {"table": {"family": "inet", "name": "codeserver", "handle": 1}},
-            {"chain": {"family": "inet", "table": "codeserver", "name": "output",
+            {"table": {"family": "inet", "name": "filter", "handle": 1}},
+            {"chain": {"family": "inet", "table": "filter", "name": "output",
                        "handle": 1, "type": "filter", "hook": "output",
                        "prio": 0, "policy": "accept"}},
         ]
         for i, r in enumerate(extra):
-            items.append({"rule": {"family": "inet", "table": "codeserver",
+            items.append({"rule": {"family": "inet", "table": "filter",
                                    "chain": "output", "handle": 100 + i,
                                    "expr": r, "comment": r[0]}})
         if include_ours:
@@ -218,69 +167,34 @@ def selftest():
         CASES.append(desc)
         print("  [%s] %-34s 期望 %-10s 实得 %s" % (mark, desc, want, got))
 
-    # ── 正常情形 ──
+    # 正常情形
     case("只新增本系统的表", ruleset(include_ours=False),
          ruleset(include_ours=True), "SAME")
     case("handle 变化不算差异",
          ruleset(include_ours=False),
          ruleset(include_ours=True, mutate=lambda it: it[1]["table"].update(handle=777)),
          "SAME")
-    case("并发 cs-* 规则增删",
-         ruleset(extra=[["cs-1001-aaaa1111"]]),
-         ruleset(extra=[["cs-1001-aaaa1111"], ["cs-1001-bbbb2222"]],
-                 include_ours=True), "DYNAMIC")
 
-    def pd_ruleset(job_comments=(), include_ours=True):
-        """port-daemon 表里的 job-* 规则（它们必须出现在这张表里才算动态）。"""
-        items = [
-            {"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
-            {"table": {"family": "ip", "name": "port-daemon", "handle": 5}},
-            {"chain": {"family": "ip", "table": "port-daemon", "name": "prerouting",
-                       "handle": 5, "type": "nat", "hook": "prerouting", "prio": -100}},
-        ]
-        for i, c in enumerate(job_comments):
-            items.append({"rule": {"family": "ip", "table": "port-daemon",
-                                   "chain": "prerouting", "handle": 200 + i,
-                                   "expr": [i], "comment": c}})
-        if include_ours:
-            items.append({"table": {"family": "inet", "name": "slurmate",
-                                    "handle": 9}})
-        return {"nftables": items}
-
-    case("并发 job-* 规则增删（在 port-daemon 表内）",
-         pd_ruleset(["job-5712-0"]),
-         pd_ruleset(["job-5712-0", "job-5713-0"]), "DYNAMIC")
-    # job-* 跑到别的表里就不是"正常流动"了
-    case("job-* 出现在错误的表里",
+    # 必须抓住的：对别的表的规则级改动
+    case("往别人的表塞规则",
          ruleset(),
          ruleset(include_ours=True,
                  mutate=lambda it: it.append({"rule": {
-                     "family": "ip", "table": "somewhere-else", "chain": "x",
-                     "handle": 90, "expr": [6], "comment": "job-5712-0"}})),
+                     "family": "inet", "table": "filter", "chain": "output",
+                     "handle": 50, "expr": [2], "comment": "new-rule"}})),
          "ALIEN")
-
-    # ── 必须抓住的：对生产表的规则级改动（它们最容易被误判为 DYNAMIC）──
-    case("往 codeserver 表塞规则",
-         ruleset(),
-         ruleset(include_ours=True,
-                 mutate=lambda it: it.append({"rule": {
-                     "family": "inet", "table": "codeserver", "chain": "output",
-                     "handle": 50, "expr": [2], "comment": "cs-base-ssh"}})),
-         "ALIEN")
-    case("改 codeserver 表已有规则",
-         ruleset(extra=[["cs-base-lo"]]),
-         ruleset(extra=[["cs-base-lo"]], include_ours=True,
+    case("改别人的表已有规则",
+         ruleset(extra=[["base-lo"]]),
+         ruleset(extra=[["base-lo"]], include_ours=True,
                  mutate=lambda it: it[3]["rule"].update(expr=[777])),
          "ALIEN")
-    case("删 codeserver 表已有规则",
-         ruleset(extra=[["cs-base-lo"], ["cs-base-established"]]),
-         ruleset(extra=[["cs-base-lo"]], include_ours=True), "ALIEN")
-    case("往 port-daemon 表塞规则",
-         ruleset(),
-         ruleset(include_ours=True,
-                 mutate=lambda it: it.append({"rule": {
-                     "family": "ip", "table": "port-daemon", "chain": "prerouting",
-                     "handle": 60, "expr": [3], "comment": "something-new"}})),
+    case("删别人的表已有规则",
+         ruleset(extra=[["base-lo"], ["base-established"]]),
+         ruleset(extra=[["base-lo"]], include_ours=True), "ALIEN")
+    case("改规则的 comment 也算差异",
+         ruleset(extra=[["base-lo"]]),
+         ruleset(extra=[["base-lo"]], include_ours=True,
+                 mutate=lambda it: it[3]["rule"].update(comment="changed")),
          "ALIEN")
     case("篡改他人链策略",
          ruleset(),
@@ -302,49 +216,42 @@ def selftest():
                      "comment": "slurmate-sess-1001-5712-55017"}})),
          "ALIEN")
 
-    # ── 无法证明的情形：绝不能判 SAME ──
+    # 无法证明的情形：绝不能判 SAME
     case("两份空快照（快照失败）", "", "", "NOSNAPSHOT")
     case("一份为空", ruleset(), "", "NOSNAPSHOT")
-    case("非 JSON 输入", "table inet codeserver { }", ruleset(), "NOSNAPSHOT")
+    case("非 JSON 输入", "table inet filter { }", ruleset(), "NOSNAPSHOT")
     case("缺 nftables 键", '{"foo":1}', ruleset(), "NOSNAPSHOT")
 
-    # ── 边界 ──
+    # 边界
     case("本系统表消失（ACL 失效，但没干扰别人）",
          ruleset(include_ours=True), ruleset(include_ours=False), "SAME")
     case("两份完全相同的空规则集",
          {"nftables": [{"metainfo": {"version": "1.0.9"}}]},
          {"nftables": [{"metainfo": {"version": "1.0.9"}}]}, "SAME")
 
-    # ── 顺序与重复次数（用 set 比较的话，这两类完全看不见）──
+    # 顺序与重复次数（用 set 比较的话，这两类完全看不见）
     def reorder(items):
         # 把前两条规则对调（内容不变，只改顺序）
         items[2], items[3] = items[3], items[2]
 
     case("纯重排规则（多重集相同、顺序不同）",
-         ruleset(extra=[["cs-1001-aaaa1111"], ["cs-1001-bbbb2222"]]),
-         ruleset(extra=[["cs-1001-aaaa1111"], ["cs-1001-bbbb2222"]],
+         ruleset(extra=[["rule-a"], ["rule-b"]]),
+         ruleset(extra=[["rule-a"], ["rule-b"]],
                  include_ours=True, mutate=reorder),
          "REORDER")
     case("重排基础规则",
-         ruleset(extra=[["cs-base-lo"], ["cs-base-established"]]),
-         ruleset(extra=[["cs-base-established"], ["cs-base-lo"]],
+         ruleset(extra=[["base-lo"], ["base-established"]]),
+         ruleset(extra=[["base-established"], ["base-lo"]],
                  include_ours=True),
          "REORDER")
     case("删除一条重复规则（多重集变化）",
-         ruleset(extra=[["cs-1001-aaaa1111"], ["cs-1001-aaaa1111"]]),
-         ruleset(extra=[["cs-1001-aaaa1111"]], include_ours=True),
-         "DYNAMIC")
+         ruleset(extra=[["rule-a"], ["rule-a"]]),
+         ruleset(extra=[["rule-a"]], include_ours=True),
+         "ALIEN")
     case("新增一条重复规则",
-         ruleset(extra=[["cs-1001-aaaa1111"]]),
-         ruleset(extra=[["cs-1001-aaaa1111"], ["cs-1001-aaaa1111"]],
+         ruleset(extra=[["rule-a"]]),
+         ruleset(extra=[["rule-a"], ["rule-a"]],
                  include_ours=True),
-         "DYNAMIC")
-    case("把非本系统的规则伪装成动态 comment",
-         ruleset(),
-         ruleset(include_ours=True,
-                 mutate=lambda it: it.append({"rule": {
-                     "family": "inet", "table": "inet_filter", "chain": "input",
-                     "handle": 80, "expr": [5], "comment": "cs-1001-deadbeef"}})),
          "ALIEN")
 
     shutil.rmtree(d, ignore_errors=True)

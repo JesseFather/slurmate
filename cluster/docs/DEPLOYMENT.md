@@ -115,7 +115,7 @@ IPv4，权威来源是 `scontrol show node` 的 `NodeAddr=`。
 只读，用户家目录自然盖在里面，只有 `/run/munge` 与守护进程自己那几个目录除外
 （`cluster/slurmate-sessiond.service`）。
 
-它在目标机器上行不行，由 `tools/check-cluster.sh` 第 8 节实测：那一节带着与单元
+它在目标机器上行不行，由 `tools/check-cluster.sh` 第 7 节实测：那一节带着与单元
 同一套指令起一个瞬时单元，跑 `scontrol ping`、把 munge 走一遍、`nft list`，并验
 一次「该只读的写不进去、托管目录写得进去」。
 
@@ -468,18 +468,17 @@ sudo bash slurmate-site-<版本>.run
 
 看起来最啰嗦的第五阶段其实是最重要的一步（`cluster/install-base.sh`）：
 部署前后各取一次 `nft -j list ruleset` 结构化快照，剥掉本系统新增的
-`inet slurmate` 表之后必须逐条一致。判据有五个档位：
+`inet slurmate` 表之后必须逐条一致。判据有四个档位：
 
 | 判定 | 含义 |
 |---|---|
 | `SAME` | 完全一致 |
-| `DYNAMIC` | 差异只涉及已知会随用户作业流动的规则（`cs-*`、`job-*`、`dnat-automasq`），放行 |
 | `ALIEN` | 出现本系统**不应造成**的差异 —— 必须人工检查 |
 | `REORDER` | 多重集相同但顺序不同 —— 没有任何合法原因会造成纯重排，必须检查 |
 | `NOSNAPSHOT` / `TEXTMODE` | 快照缺失或不是合法 JSON —— **无法**证明非干扰，本身就是失败 |
 
 比对器 `cluster/nft-compare.py` 自带自测，部署脚本会在用它之前先跑一遍自测，
-并要求项数不低于一个下限（`COMPARATOR_MIN_TESTS = 23`）—— 少了就拒绝部署，
+并要求项数不低于一个下限（`COMPARATOR_MIN_TESTS = 19`）—— 少了就拒绝部署，
 防的是「测试被删减但报告更绿」（`cluster/install-base.sh`）。
 
 任何一项 FAIL 都会让这次部署回滚，然后以非零码退出（`cluster/install-base.sh`）。
@@ -603,7 +602,7 @@ sudo slurmate-uninstall --purge-state
 sudo bash slurmate-site-<版本>.run --uninstall
 ```
 
-卸载路径不做预检：基线不完整、源文件缺失、配置损坏都不该拦住它。
+卸载路径不做预检：源文件缺失、配置损坏都不该拦住它。
 
 唯一的例外是上面那一格 —— 还有会话停不下来（`cluster/install-base.sh`）。
 

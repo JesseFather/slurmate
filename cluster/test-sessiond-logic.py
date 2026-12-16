@@ -1247,9 +1247,6 @@ def main():
     c = mod.Nft.comment_for(UID, 5712, 55017)
     check("comment 格式", c == "slurmate-sess-%d-5712-55017" % UID, c)
     check("comment 不含空格", " " not in c)
-    # 必须与现有系统的前缀不冲突（guard 用 cs-*，port-daemon 用 job-*）
-    check("不与 guard 的 cs- 前缀冲突", not c.startswith("cs-"))
-    check("不与 port-daemon 的 job- 前缀冲突", not c.startswith("job-"))
     # 正则能从 nft 输出里抠回来
     line = ('\t\tip daddr 192.0.2.11 tcp dport 55017 ct state new '
             'meta skuid != %d meta skuid != 0 drop comment "%s" # handle 7' % (UID, c))
@@ -4345,8 +4342,8 @@ exit 0
         def del_by_comment(self, _c):
             pass
 
-        def comment_for(self, uid, job_id, port, service_plugin=None):
-            return mod.Nft.comment_for(uid, job_id, port, service_plugin)
+        def comment_for(self, uid, job_id, port, service_plugin=None, slot=0):
+            return mod.Nft.comment_for(uid, job_id, port, service_plugin, slot=slot)
 
     d.store = mod.Store(os.path.join(tmpdir, "svc-recover2.db"))
     _real_nft, _real_slurm = d.nft, d.slurm
@@ -8458,8 +8455,8 @@ exit 0
             return False
 
         def add_session_rule(self, node_ip, port, uid, job_id,
-                             service_plugin=None):
-            c = mod.Nft.comment_for(uid, job_id, port, service_plugin)
+                             service_plugin=None, slot=0):
+            c = mod.Nft.comment_for(uid, job_id, port, service_plugin, slot=slot)
             self.rules[c] = (node_ip, port)
             return True, c
 
@@ -9485,14 +9482,16 @@ exit 0
             self.deleted.append(c)
             self.rules.pop(c, None)
 
-        def comment_for(self, uid, job_id, port, service_plugin=None):
+        def comment_for(self, uid, job_id, port, service_plugin=None, slot=0):
             base = "slurmate-sess-%d-%s-%s" % (uid, job_id, port)
+            if int(slot or 0) > 0:
+                base += "-s%d" % int(slot)
             return base + ("-" + service_plugin if service_plugin else "")
 
         def add_session_rule(self, node_ip, port, uid, job_id,
-                             service_plugin=None):
+                             service_plugin=None, slot=0):
             self.rules[self.comment_for(uid, job_id, port,
-                                        service_plugin)] = (node_ip, port)
+                                        service_plugin, slot=slot)] = (node_ip, port)
             return True, ""
 
     # ── 26.1 老客户端一字不改地继续工作（§八 第 2 步的判据）──────────────
@@ -11892,90 +11891,74 @@ exit 0
         def add_session_rule(self, *_a, **_k):
             return True, ""
 
-        def comment_for(self, uid, job_id, port, service_plugin=None):
-            return mod.Nft.comment_for(uid, job_id, port, service_plugin)
+        def comment_for(self, uid, job_id, port, service_plugin=None, slot=0):
+            return mod.Nft.comment_for(uid, job_id, port, service_plugin, slot=slot)
 
-    _doc_real_run_cmd = mod.run_cmd
-    mod.run_cmd = lambda argv, *a, **k: (0, "", "")
-    try:
-        _doc_sock = os.path.join(tmpdir, "doctor.sock")
-        with open(_doc_sock, "w"):
-            pass
-        dd = _mkd()
-        dd.nft = _DoctorNft()
-        dd.cfg.socket_path = _doc_sock
-        dd.last_tick_at = mod.now_ts()
-        _add(dd, "s-doc1", job_id="701", state=mod.ST_ENROLLED)
-        dd.store.update("s-doc1", node_ip="192.0.2.11", service_port=55001)
-        _doc_c = dd.nft.comment_for(UID, 701, 55001)
-        dd.nft.rules = {_doc_c: 1}
+    _doc_sock = os.path.join(tmpdir, "doctor.sock")
+    with open(_doc_sock, "w"):
+        pass
+    dd = _mkd()
+    dd.nft = _DoctorNft()
+    dd.cfg.socket_path = _doc_sock
+    dd.last_tick_at = mod.now_ts()
+    _add(dd, "s-doc1", job_id="701", state=mod.ST_ENROLLED)
+    dd.store.update("s-doc1", node_ip="192.0.2.11", service_port=55001)
+    _doc_c = dd.nft.comment_for(UID, 701, 55001)
+    dd.nft.rules = {_doc_c: 1}
 
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("一致时 problems 为空、checked 是一个正数"
-              "（没有 checked，「没有告警」就与「检查根本没跑」分不开）",
-              _dr.get("problems") == [] and isinstance(_dr.get("checked"), int)
-              and _dr.get("checked") > 0,
-              "doctor=%r" % (_dr,))
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    check("一致时 problems 为空、checked 是一个正数"
+          "（没有 checked，「没有告警」就与「检查根本没跑」分不开）",
+          _dr.get("problems") == [] and isinstance(_dr.get("checked"), int)
+          and _dr.get("checked") > 0,
+          "doctor=%r" % (_dr,))
 
-        # 数量仍是 1 对 1，而集合整个错开 —— 这是"数数量"判据的盲区。
-        dd.nft.rules = {dd.nft.comment_for(UID, 799, 55001): 1}
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        _keys = [p.get("key") for p in (_dr.get("problems") or [])]
-        check("规则数与会话数相等、而集合错开时，两个方向各报一条"
-              "（数量相等不是不变量）",
-              _dr.get("rules_count") == _dr.get("active_sessions") == 1
-              and "rule_missing" in _keys and "rule_orphan" in _keys,
-              "doctor=%r" % (_dr,))
+    # 数量仍是 1 对 1，而集合整个错开 —— 这是"数数量"判据的盲区。
+    dd.nft.rules = {dd.nft.comment_for(UID, 799, 55001): 1}
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    _keys = [p.get("key") for p in (_dr.get("problems") or [])]
+    check("规则数与会话数相等、而集合错开时，两个方向各报一条"
+          "（数量相等不是不变量）",
+          _dr.get("rules_count") == _dr.get("active_sessions") == 1
+          and "rule_missing" in _keys and "rule_orphan" in _keys,
+          "doctor=%r" % (_dr,))
 
-        # 一条 `slurmate-sess-` 开头却拆不开的规则：`session_rules()` 收不到它，
-        #   所以只有全量列举这一路看得见。
-        dd.nft.rules = {_doc_c: 1, "slurmate-sess-这不是数字": 2}
-        check("前提：拆不开的那条规则真的不在 `session_rules()` 里"
-              "（否则下一条测的是一条看得见的规则）",
-              "slurmate-sess-这不是数字" not in dd.nft.session_rules(),
-              str(sorted(dd.nft.session_rules())))
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        _keys = [p.get("key") for p in (_dr.get("problems") or [])]
-        check("而从全量列举里能认出它、并报成 rule_unparsable",
-              "rule_unparsable" in _keys, "doctor=%r" % (_dr,))
+    # 一条 `slurmate-sess-` 开头却拆不开的规则：`session_rules()` 收不到它，
+    #   所以只有全量列举这一路看得见。
+    dd.nft.rules = {_doc_c: 1, "slurmate-sess-这不是数字": 2}
+    check("前提：拆不开的那条规则真的不在 `session_rules()` 里"
+          "（否则下一条测的是一条看得见的规则）",
+          "slurmate-sess-这不是数字" not in dd.nft.session_rules(),
+          str(sorted(dd.nft.session_rules())))
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    _keys = [p.get("key") for p in (_dr.get("problems") or [])]
+    check("而从全量列举里能认出它、并报成 rule_unparsable",
+          "rule_unparsable" in _keys, "doctor=%r" % (_dr,))
 
-        # 口令那一格：none 是显式宽松，不是问题；认不得的值才是。
-        dd.nft.rules = {_doc_c: 1}
-        dd.store.update("s-doc1", auth_mode="none")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("`auth_mode = none` 不算问题，但要说出来（报条数）",
-              (_dr.get("problems") or []) == []
-              and _dr.get("auth_mode_none") == 1, "doctor=%r" % (_dr,))
-        dd.store.update("s-doc1", auth_mode="nonsense")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        _keys = [p.get("key") for p in (_dr.get("problems") or [])]
-        check("认不得的 auth_mode 报一条（它既不是 password 也不是 none）",
-              "auth_mode_unknown" in _keys, "doctor=%r" % (_dr,))
-        dd.store.update("s-doc1", auth_mode="password")
+    # 口令那一格：none 是显式宽松，不是问题；认不得的值才是。
+    dd.nft.rules = {_doc_c: 1}
+    dd.store.update("s-doc1", auth_mode="none")
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    check("`auth_mode = none` 不算问题，但要说出来（报条数）",
+          (_dr.get("problems") or []) == []
+          and _dr.get("auth_mode_none") == 1, "doctor=%r" % (_dr,))
+    dd.store.update("s-doc1", auth_mode="nonsense")
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    _keys = [p.get("key") for p in (_dr.get("problems") or [])]
+    check("认不得的 auth_mode 报一条（它既不是 password 也不是 none）",
+          "auth_mode_unknown" in _keys, "doctor=%r" % (_dr,))
+    dd.store.update("s-doc1", auth_mode="password")
 
-        # 公钥认证是框架自己写的第三种值（`session_auth_mode`：需要公钥的插件
-        #   → `publickey`）。少了它，code-server 这一类插件的每一条活跃会话都会
-        #   被体检报成「认不得」—— 而那个值本来就是本系统写进去的
-        #   （2026-11-02 真机报的正是这个）。
-        dd.store.update("s-doc1", auth_mode="publickey")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("`auth_mode = publickey` 不算问题（框架自己写的值，不是认不得）",
-              (_dr.get("problems") or []) == [], "doctor=%r" % (_dr,))
-        dd.store.update("s-doc1", auth_mode="password")
+    # 公钥认证是框架自己写的第三种值（`session_auth_mode`：需要公钥的插件
+    #   → `publickey`）。少了它，code-server 这一类插件的每一条活跃会话都会
+    #   被体检报成「认不得」—— 而那个值本来就是本系统写进去的
+    #   （2026-11-02 真机报的正是这个）。
+    dd.store.update("s-doc1", auth_mode="publickey")
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    check("`auth_mode = publickey` 不算问题（框架自己写的值，不是认不得）",
+          (_dr.get("problems") or []) == [], "doctor=%r" % (_dr,))
+    dd.store.update("s-doc1", auth_mode="password")
 
-        # 既有系统那两张表是可选基线：`install-base.sh` 明确写着「别人的集群上
-        #   没有这些是正常的」。体检把它们的不在报成问题，等于把站点的部署选择
-        #   当成故障（2026-11-02 真机：只装了 Slurmate 的站点被报
-        #   「现有的 inet codeserver 表不见了」）。
-        mod.run_cmd = lambda argv, *a, **k: (1, "", "")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("既有基线那两张表都不在时，体检不报问题（它们是事实，不是不变量）",
-              (_dr.get("problems") or []) == []
-              and (_dr.get("existing") or {}).get("codeserver_table") is False,
-              "doctor=%r" % (_dr,))
-        mod.run_cmd = lambda argv, *a, **k: (0, "", "")
-    finally:
-        mod.run_cmd = _doc_real_run_cmd
 
     # ══ 30. 释放那条路要能说实话（v0.9 阶段 4：账本 F12 / F13）══════════════
     #
@@ -14494,8 +14477,10 @@ exit 0
         def table_exists(self):
             return True
 
-        def comment_for(self, uid, job_id, port, service_plugin=None):
+        def comment_for(self, uid, job_id, port, service_plugin=None, slot=0):
             base = "slurmate-sess-%d-%s-%s" % (uid, job_id, port)
+            if int(slot or 0) > 0:
+                base += "-s%d" % int(slot)
             return base + ("-" + service_plugin if service_plugin else "")
 
         def all_comments(self):
@@ -15184,7 +15169,7 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                     "JobState": "RUNNING", "NodeList": "node01",
                     "Partition": "p", "TimeLimit": "1:00:00",
                     "EndTime": "2026-12-17T00:00:00",
-                    "UserId": "%d(u)" % UID, "Account": "acct"})
+                    "UserId": "u(%d)" % UID, "Account": "acct"})
 
             def expand_node(self, _n):
                 return "node01"
@@ -15195,6 +15180,9 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
             def job_states(self, ids):
                 return {i: self.job_state(i) for i in ids}
 
+            def show_job(self, _jid):
+                return None
+
             def cancel(self, *a, **k):
                 return True
 
@@ -15202,9 +15190,11 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
             def __init__(self):
                 self.rules = {}
 
+            comment_for = staticmethod(mod.Nft.comment_for)
+
             def add_session_rule(self, node_ip, port, uid, job_id,
-                                 plugin=None):
-                c = mod.Nft.comment_for(uid, job_id, port, plugin)
+                                 plugin=None, slot=0):
+                c = mod.Nft.comment_for(uid, job_id, port, plugin, slot=slot)
                 self.rules[c] = 1
                 return True, c
 
@@ -15308,6 +15298,139 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
               and _od.store.lease_for_slot("s39", 0)["state"] == "in_use",
               repr(_res39))
 
+        # 多服务端口：申报 2 个，按槽位申请、换号、确认、登记，并检查账本与 ACL。
+        _tokm = "f" * 64
+        _od.store.insert(
+            session_id="s39m", uid=UID, user="u", partition="p",
+            account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+            job_id=3943, state=mod.ST_SUBMITTED, created_at=_now39,
+            submitted_at=_now39,
+            token_hash=hashlib.sha256(_tokm.encode()).hexdigest(),
+            job_restart=0, legacy_candidates=None, auth_mode="password",
+            service_kind="web-demo",
+            service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+        _resm = []
+
+        def _clientm():
+            try:
+                _c = _ssl39.SSLContext(_ssl39.PROTOCOL_TLS_CLIENT)
+                _c.load_verify_locations(cafile=_ca)
+                _s0 = socket.create_connection(
+                    ("127.0.0.1", _ocfg.job_listener_port), timeout=5)
+                _ss = _c.wrap_socket(_s0, server_hostname="127.0.0.1")
+                _ff = _ss.makefile("rwb", buffering=0)
+
+                def _rq(obj):
+                    _ff.write((json.dumps(obj) + "\n").encode())
+                    return json.loads(_ff.readline().decode())
+
+                _resm.append(("hello", _rq({
+                    "type": "hello", "id": 0, "v": 1, "token": _tokm,
+                    "session_id": "s39m", "job_id": 3943, "restart": 0,
+                    "node": "node01", "node_ip": "192.0.2.11",
+                    "caps": ["service_ports/1"]})))
+                _resm.append(("need", _rq({
+                    "type": "port_need", "id": 1, "count": 2})))
+                _g0 = _rq({"type": "port_acquire", "id": 2, "slot": 0})
+                _g1 = _rq({"type": "port_acquire", "id": 3, "slot": 1})
+                _resm.append(("g0", _g0))
+                _resm.append(("g1", _g1))
+                _resm.append(("ok0", _rq({
+                    "type": "port_result", "id": 4, "slot": 0,
+                    "port": _g0["port"], "ok": True})))
+                _b1 = _rq({
+                    "type": "port_result", "id": 5, "slot": 1,
+                    "port": _g1["port"], "ok": False, "reason": "busy"})
+                _resm.append(("busy1", _b1))
+                _resm.append(("ok1", _rq({
+                    "type": "port_result", "id": 6, "slot": 1,
+                    "port": _b1["port"], "ok": True})))
+                _resm.append(("reg", _rq({
+                    "type": "session_register", "id": 7,
+                    "node": "node01", "node_ip": "192.0.2.11",
+                    "partition": "p",
+                    "service_ports": [{"slot": 0, "port": _g0["port"]},
+                                      {"slot": 1, "port": _b1["port"]}],
+                    "auth_mode": "password", "auth_password": "pw",
+                    "service_pid": 1004, "job_started_at": _now39})))
+                _ss.close()
+            except Exception as _e:                          # noqa: BLE001
+                _resm.append(("ERR", repr(_e)))
+
+        _thm = threading.Thread(target=_clientm)
+        _thm.start()
+        _endm = time.time() + 10
+        while time.time() < _endm and _thm.is_alive():
+            _evm = _od.selector.select(0.05)
+            if _evm:
+                _od.handle_events(_evm)
+        _thm.join(2)
+        for _jc in list(_od.job_conns()):
+            if _jc.closing or _jc.session_id == "s39m":
+                _od.drop_job_conn(_jc, "test")
+        _mapm = dict(x for x in _resm if x[0] != "ERR")
+        _m0 = _mapm.get("g0", {}).get("port", 0)
+        _m1 = _mapm.get("busy1", {}).get("port", 0)
+        _mview = _od.session_view(_od.store.get("s39m"), with_secret=False)
+        _mrules = set(_od.nft.session_rules())
+        _m_c0 = mod.Nft.comment_for(UID, 3943, _m0,
+                                    "01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1", slot=0)
+        _m_c1 = mod.Nft.comment_for(UID, 3943, _m1,
+                                    "01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1", slot=1)
+        check("多服务端口：按槽位申请、换号、确认与登记都走通",
+              _mapm.get("need", {}).get("type") == "port_need_ok"
+              and _mapm.get("g0", {}).get("type") == "port_grant"
+              and _mapm.get("g1", {}).get("type") == "port_grant"
+              and _mapm.get("g0", {}).get("slot") == 0
+              and _mapm.get("g1", {}).get("slot") == 1
+              and _m0 != _m1
+              and _mapm.get("ok0", {}).get("type") == "port_result_ok"
+              and _mapm.get("busy1", {}).get("type") == "port_grant"
+              and _mapm.get("busy1", {}).get("attempt") == 2
+              and _mapm.get("ok1", {}).get("type") == "port_result_ok"
+              and _mapm.get("reg", {}).get("type") == "session_registered"
+              and _od.store.get("s39m")["state"] == mod.ST_ENROLLED
+              and _od.store.get("s39m")["service_port_count"] == 2
+              and _od.store.get("s39m")["service_port"] == _m0
+              and _od.store.lease_for_slot("s39m", 0)["state"] == "in_use"
+              and _od.store.lease_for_slot("s39m", 1)["state"] == "in_use",
+              repr(_resm))
+        check("多服务端口：会话视图带全部槽位，nft 规则按槽位编码",
+              [x.get("slot") for x in (_mview.get("service_ports") or [])] == [0, 1]
+              and [x.get("port") for x in (_mview.get("service_ports") or [])]
+                  == [_m0, _m1]
+              and _m_c0 in _mrules and _m_c1 in _mrules
+              and _m_c1.endswith("-s1-01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+              and _mview.get("tunnel_target") == "192.0.2.11:%d" % _m0,
+              "%r / %r" % (_mview.get("service_ports"), sorted(_mrules)))
+        _od.nft.del_by_comment(_m_c1)
+        _od.reconcile()
+        _mrules2 = set(_od.nft.session_rules())
+        check("多端口对账：缺的槽位规则按租约补齐，不误删另一槽位",
+              _m_c0 in _mrules2 and _m_c1 in _mrules2,
+              "%r / %r" % (_m_c0, _m_c1))
+
+        _mc_lim = mod.JobConn(_ocfg, None)
+        _mc_lim.session_id = "s39m"
+        _mc_lim.node_ip = "192.0.2.11"
+        _mc_lim.job_id = 3943
+        _mc_lim.restart = 0
+        _mc_lim.node = "node01"
+        _mc_lim.handshake_done = True
+        _od.job_handle_port_need(_mc_lim,
+                                 {"type": "port_need", "count": 999}, 1)
+        _lim_out = _mc_lim.out
+        _mc_lim.out = b""
+        _od.job_handle_port_acquire(_mc_lim,
+                                    {"type": "port_acquire", "slot": 2}, 2)
+        _slot_out = _mc_lim.out
+        check("多服务端口：超出上限的数量与越界槽位都被拒",
+              b"bad_count" in _lim_out and b"bad_slot" in _slot_out
+              and _od.store.get("s39m")["service_port_count"] == 2,
+              "count=%r out=%r/%r" % (
+                  _od.store.get("s39m")["service_port_count"],
+                  _lim_out, _slot_out))
+
         # 作业侧辅助进程：从模板里抽出那段 Python，真的跑一遍申请与登记。
         _rs = io.open(os.path.join(HERE, "run.sbatch"),
                       encoding="utf-8").read()
@@ -15393,6 +15516,210 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
               and _od.store.get("s39h")["state"] == mod.ST_ENROLLED,
               repr(_hres))
 
+        # 辅助进程多端口：一次申请 2 个、整体换号、按槽位登记。
+        _tokmh = "a" * 64
+        _od.store.insert(
+            session_id="s39mh", uid=UID, user="u", partition="p",
+            account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+            job_id=3944, state=mod.ST_SUBMITTED, created_at=_now39,
+            submitted_at=_now39,
+            token_hash=hashlib.sha256(_tokmh.encode()).hexdigest(),
+            job_restart=0, legacy_candidates=None, auth_mode="password",
+            service_kind="web-demo",
+            service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+        _hmres = []
+
+        def _hmclient():
+            _booth = base64.b64encode(json.dumps({
+                "v": 1, "endpoints": [["127.0.0.1", _ocfg.job_listener_port]],
+                "ca": io.open(_ca, encoding="utf-8").read(), "token": _tokmh,
+                "connect_timeout": 5, "handshake_timeout": 5,
+                "start_timeout": 30, "ping_interval": 5,
+                "idle_timeout": 30}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            _envm = dict(os.environ)
+            _envm.update({
+                "SLURMATE_JOB_BOOTSTRAP": _booth,
+                "SLURMATE_JOB_NODE": "node01",
+                "SLURMATE_JOB_NODE_IP": "192.0.2.11",
+                "SLURMATE_SESSION_ID": "s39mh",
+                "SLURM_JOB_ID": "3944",
+                "SLURM_RESTART_NUMBER": "0",
+            })
+            _hpm = subprocess.Popen([sys.executable, "-u", _hpath],
+                                    stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True,
+                                    env=_envm)
+            try:
+                _hpm.stdin.write('{"op":"acquire","count":2}\n')
+                _hpm.stdin.flush()
+                _ha = json.loads(_hpm.stdout.readline())
+                _hmres.append(("acq", _ha))
+                _p0 = _ha.get("ports", [{}])[0].get("port", 0)
+                _p1 = _ha.get("ports", [{}, {}])[1].get("port", 0)
+                _hpm.stdin.write(json.dumps({
+                    "op": "start_failed", "ports": [_p0, _p1]}) + "\n")
+                _hpm.stdin.flush()
+                _hs = json.loads(_hpm.stdout.readline())
+                _hmres.append(("start_failed", _hs))
+                _sl = _hs.get("ports", [])
+                _hpm.stdin.write(json.dumps({
+                    "op": "register", "node": "node01",
+                    "node_ip": "192.0.2.11", "partition": "p",
+                    "service_ports": [{"slot": 0, "port": _sl[0]["port"]},
+                                      {"slot": 1, "port": _sl[1]["port"]}],
+                    "auth_mode": "password", "auth_password": "pw",
+                    "service_pid": 1005, "job_started_at": _now39}) + "\n")
+                _hpm.stdin.flush()
+                _hr = json.loads(_hpm.stdout.readline())
+                _hmres.append(("reg", _hr))
+            except Exception as _e:                          # noqa: BLE001
+                _hmres.append(("ERR", repr(_e)))
+            finally:
+                _hpm.terminate()
+                try:
+                    _hpm.wait(timeout=5)
+                except Exception:                            # noqa: BLE001
+                    _hpm.kill()
+
+        _thmh = threading.Thread(target=_hmclient)
+        _thmh.start()
+        _endmh = time.time() + 20
+        while time.time() < _endmh and _thmh.is_alive():
+            _evmh = _od.selector.select(0.05)
+            if _evmh:
+                _od.handle_events(_evmh)
+        for _jc in list(_od.job_conns()):
+            if _jc.closing or _jc.session_id == "s39mh":
+                _od.drop_job_conn(_jc, "test")
+        _thmh.join(2)
+        _hmmap = dict(x for x in _hmres if x[0] != "ERR")
+        _h_acq = _hmmap.get("acq", {})
+        _h_sf = _hmmap.get("start_failed", {})
+        _h_orig = [_x.get("port") for _x in (_h_acq.get("ports") or [])]
+        _h_new = [_x.get("port") for _x in (_h_sf.get("ports") or [])]
+        _h_mv = _od.session_view(_od.store.get("s39mh"), with_secret=False)
+        check("辅助进程多端口：申请 2 个、整体换号、按 2 个槽位登记",
+              _h_acq.get("ok") is True and len(_h_acq.get("ports") or []) == 2
+              and _h_sf.get("ok") is True and len(_h_new) == 2
+              and _h_orig != _h_new
+              and _hmmap.get("reg", {}).get("ok") is True
+              and _od.store.get("s39mh")["state"] == mod.ST_ENROLLED
+              and _od.store.lease_for_slot("s39mh", 0)["state"] == "in_use"
+              and _od.store.lease_for_slot("s39mh", 1)["state"] == "in_use"
+              and len(_h_mv.get("service_ports") or []) == 2,
+              repr(_hmres))
+
+        # 保活循环：空闲读超时不是断线。把它当断线会让辅助进程每次空闲都
+        #   重连并重发登记，登记刷新 last_hb_socket，看护者离线也一直被续命。
+        _tokp = "d" * 64
+        _od.store.insert(
+            session_id="s39p", uid=UID, user="u", partition="p",
+            account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+            job_id=3942, state=mod.ST_SUBMITTED, created_at=_now39,
+            submitted_at=_now39,
+            token_hash=hashlib.sha256(_tokp.encode()).hexdigest(),
+            job_restart=0, legacy_candidates=None, auth_mode="password",
+            service_kind="web-demo",
+            service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+        _pcount = {"session_register": 0, "ping": 0}
+        _odisp = _od.dispatch_job_message
+
+        def _pdisp(conn, msg):
+            _pt = msg.get("type")
+            if _pt in _pcount:
+                _pcount[_pt] += 1
+            return _odisp(conn, msg)
+
+        _od.dispatch_job_message = _pdisp
+        _hpres = []
+
+        def _hpclient():
+            _bootp = base64.b64encode(json.dumps({
+                "v": 1, "endpoints": [["127.0.0.1", _ocfg.job_listener_port]],
+                "ca": io.open(_ca, encoding="utf-8").read(), "token": _tokp,
+                "connect_timeout": 5, "handshake_timeout": 5,
+                "start_timeout": 30, "ping_interval": 0.5,
+                "idle_timeout": 30}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            _envp = dict(os.environ)
+            _envp.update({
+                "SLURMATE_JOB_BOOTSTRAP": _bootp,
+                "SLURMATE_JOB_NODE": "node01",
+                "SLURMATE_JOB_NODE_IP": "192.0.2.11",
+                "SLURMATE_SESSION_ID": "s39p",
+                "SLURM_JOB_ID": "3942",
+                "SLURM_RESTART_NUMBER": "0",
+            })
+            _hpp = subprocess.Popen([sys.executable, "-u", _hpath],
+                                    stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True,
+                                    env=_envp)
+            try:
+                _hpp.stdin.write('{"op":"acquire"}\n')
+                _hpp.stdin.flush()
+                _pla = json.loads(_hpp.stdout.readline())
+                _hpp.stdin.write(json.dumps({
+                    "op": "register", "node": "node01",
+                    "node_ip": "192.0.2.11", "partition": "p",
+                    "service_port": _pla.get("port", 0),
+                    "auth_mode": "password", "auth_password": "pw",
+                    "service_pid": 1002, "job_started_at": _now39}) + "\n")
+                _hpp.stdin.flush()
+                _plr = json.loads(_hpp.stdout.readline())
+                _hpres.append({"acq": _pla, "reg": _plr})
+                time.sleep(2.0)
+                _hpres.append({"alive": _hpp.poll() is None})
+            except Exception as _e:                          # noqa: BLE001
+                _hpres.append({"err": repr(_e)})
+            finally:
+                _hpp.terminate()
+                try:
+                    _hpp.wait(timeout=5)
+                except Exception:                            # noqa: BLE001
+                    _hpp.kill()
+
+        _thp = threading.Thread(target=_hpclient)
+        _thp.start()
+        _endp = time.time() + 20
+        while time.time() < _endp and _thp.is_alive():
+            _evp = _od.selector.select(0.05)
+            if _evp:
+                _od.handle_events(_evp)
+        for _jc in list(_od.job_conns()):
+            if _jc.closing or _jc.session_id == "s39p":
+                _od.drop_job_conn(_jc, "test")
+        _thp.join(2)
+        _od.dispatch_job_message = _odisp
+        _hpok = any(x.get("alive") is True for x in _hpres)
+        check("保活空闲等待超时后继续发 ping，不重连也不重发 session_register",
+              _hpok and _pcount["session_register"] == 1
+              and _pcount["ping"] >= 1
+              and _od.store.get("s39p")["state"] == mod.ST_ENROLLED,
+              "结果=%r 记账=%r" % (_hpres, _pcount))
+
+        _pport = int(_od.store.get("s39p")["service_port"] or 0)
+        _oldhb = int(time.time()) - 123
+        _od.store.update("s39p", last_hb_socket=_oldhb)
+        _fconn = mod.JobConn(_ocfg, None)
+        _fconn.session_id = "s39p"
+        _fconn.job_id = 3942
+        _fconn.restart = 0
+        _fconn.node = "node01"
+        _fconn.node_ip = "192.0.2.11"
+        _fconn.handshake_done = True
+        _od.job_handle_session_register(_fconn, {
+            "type": "session_register", "node": "node01",
+            "node_ip": "192.0.2.11", "partition": "p",
+            "service_ports": [{"slot": 0, "port": _pport}],
+            "auth_mode": "password", "auth_password": "pw",
+            "service_pid": 1003, "job_started_at": _now39}, 88)
+        check("重复登记幂等，不刷新看护者心跳：last_hb_socket 不被登记改写",
+              _od.store.get("s39p")["last_hb_socket"] == _oldhb
+              and b"session_registered" in _fconn.out,
+              "hb=%r out=%r" % (_od.store.get("s39p")["last_hb_socket"],
+                                _fconn.out[:120]))
+
         # 整份 run.sbatch 的新流程：注入引导信息、起辅助进程、起服务、登记。
         _tokb = "e" * 64
         _od.store.insert(
@@ -15414,8 +15741,9 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
         for _ln in _rs.splitlines(True):
             if _ln.strip() == "# @@SLURMATE_PLUGIN_BLOCKS@@":
                 _lines.append(
-                    "\nstart_thing() { ( sleep 30 ) & SVC_PID=$!; "
-                    "log \"fake service on $1\"; return 0; }\n")
+                    "\nservice_ports_thing() { printf '2'; }\n"
+                    "start_thing() { ( sleep 30 ) & SVC_PID=$!; "
+                    "log \"fake service on $1,$2\"; return 0; }\n")
             elif _ln.strip() == "# @@SLURMATE_JOB_BOOTSTRAP@@":
                 _lines.append("SLURMATE_JOB_BOOTSTRAP='%s'\n" % _bootb)
             else:
@@ -15493,14 +15821,36 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
         if os.path.isdir(_bld):
             for _fn in sorted(os.listdir(_bld)):
                 _blog += open(os.path.join(_bld, _fn), encoding="utf-8").read()
-        check("整份 run.sbatch 走通新流程并登记为 enrolled",
+        _bview = _od.session_view(_od.store.get("s39b"), with_secret=False)
+        check("整份 run.sbatch 走通多端口新流程并登记为 enrolled",
               _bres == [True]
               and "已获得服务端口" in _blog
+              and "fake service on" in _blog
               and "会话登记完成" in _blog
               and _od.store.get("s39b")["state"] == mod.ST_ENROLLED
-              and _od.store.lease_for_slot("s39b", 0)["state"] == "in_use",
+              and _od.store.lease_for_slot("s39b", 0)["state"] == "in_use"
+              and _od.store.lease_for_slot("s39b", 1)["state"] == "in_use"
+              and len(_bview.get("service_ports") or []) == 2,
               "ready=%r state=%r log=%s"
               % (_bres, _od.store.get("s39b")["state"], _blog[-400:]))
+
+        # 数据库丢失后的恢复：同一作业的两条槽位规则合并成一条会话。
+        _od.nft.add_session_rule(
+            "192.0.2.11", 55811, UID, 3946,
+            "01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1", slot=0)
+        _od.nft.add_session_rule(
+            "192.0.2.11", 55812, UID, 3946,
+            "01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1", slot=1)
+        _rn = _od.recover_from_rules()
+        _rrow = _od.store.by_job(3946)
+        _rview = _od.session_view(_rrow, with_secret=False) if _rrow else {}
+        check("按槽位编码的 nft 规则能合并恢复成一条多端口会话",
+              _rn == 1 and _rrow is not None
+              and _rrow["service_port_count"] == 2
+              and _od.store.lease_for_slot(_rrow["session_id"], 0)["port"] == 55811
+              and _od.store.lease_for_slot(_rrow["session_id"], 1)["port"] == 55812
+              and len(_rview.get("service_ports") or []) == 2,
+              "recovered=%r row=%r view=%r" % (_rn, _rrow, _rview.get("service_ports")))
         _od.shutdown()
 
     # ── 汇总前的核账：源码里有几节，就真的跑了几节 ──────────────────────

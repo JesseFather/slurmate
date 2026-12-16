@@ -2300,7 +2300,6 @@ class FakeBackend extends Backend {
       tick_age_seconds: 0,
       last_tick_error: null,
       port_range: [55001, 55999],
-      existing: { codeserver_table: true, portdaemon_table: true },
       // 假站点上没有一条会失败的不变量；`checked` 仍然要给，否则界面上
       //   "检查了 N 项"那一句会显示成 undefined。
       checked: 10,
@@ -2316,11 +2315,20 @@ class FakeBackend extends Backend {
    * 只在 show_job 成功时才存在」这条 —— 所以界面必须能处理它们缺失，
    * 假站点里也照样可能缺。
    */
+  _portsView(s) {
+    if (Array.isArray(s.service_ports)) return s.service_ports;
+    if (Number.isInteger(s.service_port) && s.service_port > 0) {
+      return [{ slot: 0, port: s.service_port }];
+    }
+    return [];
+  }
+
   _view(s) {
     const d = {
       session_id: s.session_id, job_id: s.job_id, state: s.state,
       partition: s.partition, resources: s.resources, node: s.node,
       node_ip: s.node_ip, service_port: s.service_port,
+      service_ports: this._portsView(s),
       created_at: s.created_at, enrolled_at: s.enrolled_at,
       last_hb_at: s.last_hb_at, renew_count: s.renew_count,
       requested_time: s.requested_time, note: s.note,

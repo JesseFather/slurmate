@@ -345,6 +345,8 @@ class SessionController extends EventEmitter {
     this.sessionId = null;
     this.session = null;          // 最近一次 status 的会话视图
     this.tunnel = new Tunnel({ backend });
+    /** 槽位大于 0 的服务端口各一条本地转发，按槽位号索引。 */
+    this._extraTunnels = new Map();
     this.error = null;
     this.warning = null;
 
@@ -539,6 +541,9 @@ class SessionController extends EventEmitter {
       resources: s.resources || null,
       node: s.node || null,
       tunnelTarget: s.tunnel_target || null,
+      // 全部服务端口的本地转发信息。第一格是主端口（与 origin / localPort 相同），
+      //   其余槽位由辅助隧道转发，插件从这份快照里读本地端口。
+      servicePorts: this._servicePortsSnapshot(),
       // 本机会话没有隧道：origin 与端口由插件在 `startLocal()` 里给。
       localPort: this._localOrigin ? this._localPort : this._tunnelPort,
       origin: this._localOrigin || this.tunnel.origin,
@@ -666,7 +671,12 @@ class SessionController extends EventEmitter {
     // 这两个字段变了就必须去要一份权威视图：
     //   `state` —— 越过 ACL 边界意味着口令可能刚出现（排队 → 已登记）；
     //   `tunnel_target` —— 作业换了节点/端口，隧道要重建，而重建要用带口令的那一份。
-    const escalate = s.state !== prev.state || s.tunnel_target !== prev.tunnel_target;
+    const prevPorts = JSON.stringify(Array.isArray(prev.service_ports)
+      ? prev.service_ports : null);
+    const nextPorts = JSON.stringify(Array.isArray(s.service_ports)
+      ? s.service_ports : null);
+    const escalate = s.state !== prev.state || s.tunnel_target !== prev.tunnel_target
+      || prevPorts !== nextPorts;
     this.session = mergeView(prev, s, { fromPush: true });
     this._checkHeartbeatLanded();
     if (escalate) { this._statusOnce(); return; }
@@ -1107,6 +1117,118 @@ class SessionController extends EventEmitter {
     if (!this.spaceId) this.onRelayPort(port);
   }
 
+  _servicePortList() {
+    const s = this.session || {};
+    if (Array.isArray(s.service_ports) && s.service_ports.length) {
+      return s.service_ports
+        .filter((x) => x && Number.isInteger(x.slot) && Number.isInteger(x.port))
+        .map((x) => ({ slot: x.slot, port: x.port }))
+        .sort((a, b) => a.slot - b.slot);
+    }
+    if (typeof s.tunnel_target === 'string' && s.tunnel_target) {
+      const i = s.tunnel_target.lastIndexOf(':');
+      const port = Number(s.tunnel_target.slice(i + 1));
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        return [{ slot: 0, port }];
+      }
+    }
+    if (Number.isInteger(s.service_port) && s.service_port > 0) {
+      return [{ slot: 0, port: s.service_port }];
+    }
+    return [];
+  }
+
+  _servicePortTargets() {
+    const s = this.session || {};
+    const nodeIp = s.node_ip;
+    const out = new Map();
+    if (!nodeIp) return out;
+    for (const x of this._servicePortList()) {
+      if (x.slot <= 0) continue;
+      out.set(x.slot, `${nodeIp}:${x.port}`);
+    }
+    return out;
+  }
+
+  async _syncExtraTunnels() {
+    if (this._localOrigin) return;
+    const want = this._servicePortTargets();
+    if (want.size === 0 && this._extraTunnels.size === 0) return;
+    let changed = false;
+    for (const [slot, tun] of [...this._extraTunnels]) {
+      const next = want.get(slot);
+      if (!next) {
+        this._extraTunnels.delete(slot);
+        changed = true;
+        try { await tun.stop(); } catch { /* 尽力 */ }
+        continue;
+      }
+      if (tun.target && tun.target.raw === next) continue;
+      changed = true;
+      try {
+        await tun.start({ target: next, ephemeral: true,
+                          excludePorts: this.getExcludedPorts() });
+      } catch (e) {
+        this.warning = `辅助服务端口 ${slot} 的隧道建立失败：${e.message}`;
+      }
+    }
+    for (const [slot, target] of want) {
+      if (this._extraTunnels.has(slot)) continue;
+      changed = true;
+      const tun = new Tunnel({ backend: this.backend });
+      tun.on('state', () => { this._emit(); });
+      tun.on('error', (e) => {
+        this.warning = `辅助服务端口 ${slot} 的隧道出错：${e.code || e.message}`;
+        this._emit();
+      });
+      try {
+        await tun.start({ target, ephemeral: true,
+                          excludePorts: this.getExcludedPorts() });
+        this._extraTunnels.set(slot, tun);
+      } catch (e) {
+        this.warning = `辅助服务端口 ${slot} 的隧道建立失败：${e.message}`;
+        try { await tun.stop(); } catch { /* 尽力 */ }
+      }
+    }
+    if (changed) this._emit();
+  }
+
+  async _stopExtraTunnels() {
+    const list = [...this._extraTunnels.values()];
+    this._extraTunnels.clear();
+    for (const tun of list) {
+      try { await tun.stop(); } catch { /* 尽力 */ }
+    }
+  }
+
+  async _stopAllTunnels() {
+    await this._stopExtraTunnels();
+    await this.tunnel.stop();
+  }
+
+  _servicePortsSnapshot() {
+    const out = [];
+    for (const x of this._servicePortList()) {
+      let localPort = null;
+      let origin = null;
+      let tunnelState = 'stopped';
+      if (x.slot === 0) {
+        localPort = this._localOrigin ? this._localPort : this._tunnelPort;
+        origin = this._localOrigin ? this._localOrigin : this.tunnel.origin;
+        tunnelState = this._localOrigin ? 'local' : this.tunnel.state;
+      } else {
+        const tun = this._extraTunnels.get(x.slot);
+        if (tun) {
+          localPort = tun.port;
+          origin = tun.origin;
+          tunnelState = tun.state;
+        }
+      }
+      out.push({ slot: x.slot, port: x.port, localPort, origin, tunnelState });
+    }
+    return out;
+  }
+
   /** 建立隧道并开始心跳。 */
   async _bringUpTunnel(preferredPort) {
     const target = this.session.tunnel_target;
@@ -1119,6 +1241,7 @@ class SessionController extends EventEmitter {
       });
       this._tunnelPort = port;
       this._lastTarget = target;
+      await this._syncExtraTunnels();
       this._announcePort(port);
       if (shifted && this.spaceId) {
         // 换端口意味着 origin 变了，浏览器存在 localStorage 里的编辑器布局会重置。
@@ -1414,7 +1537,7 @@ class SessionController extends EventEmitter {
             //   浏览器仍然连得上本地端口，却会被 dial 接到一个已经不存在的目标上 ——
             //   表现是「页面打不开，但也不报错」。端口只在 stop() 里释放是不够的，
             //   会话被守护进程回收（超时、孤儿、被拒）时根本不会走到 stop()。
-            await this.tunnel.stop();
+            await this._stopAllTunnels();
             this._setState(State.ENDED);
             return;
           }
@@ -1458,7 +1581,10 @@ class SessionController extends EventEmitter {
             } catch (e) {
               this.warning = '隧道重建失败：' + e.message;
             }
+            await this._syncExtraTunnels();
             this.emit('retarget', this.snapshot());
+          } else if (this.state === State.RUNNING) {
+            await this._syncExtraTunnels();
           }
 
           if (s.state === 'releasing') {
@@ -1475,7 +1601,7 @@ class SessionController extends EventEmitter {
         this._stopHeartbeat();
         this._stopStatusPoll();
         this._stopReleaseWatch();
-        await this.tunnel.stop();     // 同上：会话都没了，监听没有理由留着
+        await this._stopAllTunnels();     // 同上：会话都没了，监听没有理由留着
         // 释放期里"会话没了"就是释放做完了：守护进程删掉了那一行。运行期间
         //   它才是出错（会话在用户背后消失了）。
         // 被接管的那条也不算出错：它在别人手上结束之后，那一行会被删掉
@@ -1593,7 +1719,7 @@ class SessionController extends EventEmitter {
       this._localOrigin = null;
       this._localPort = null;
     }
-    await this.tunnel.stop();
+    await this._stopAllTunnels();
   }
 
   /**
@@ -1746,7 +1872,7 @@ class SessionController extends EventEmitter {
       };
     }
 
-    await this.tunnel.stop();
+    await this._stopAllTunnels();
 
     if (!this.sessionId) {
       this._setState(State.ENDED);

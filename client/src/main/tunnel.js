@@ -165,7 +165,7 @@ class Tunnel extends EventEmitter {
    *                            会被当成「别人的」而永远绑不上。
    * @returns {Promise<{port:number, shifted:boolean}>} shifted=true 表示首选端口被占，换过了
    */
-  async start({ preferredPort, target, excludePorts }) {
+  async start({ preferredPort, target, excludePorts, ephemeral = false }) {
     const parsed = Tunnel.parseTarget(target);   // 先校验，再动手
     this.target = parsed;
 
@@ -176,11 +176,40 @@ class Tunnel extends EventEmitter {
       return { port: this.port, shifted: false };
     }
 
-    const { port, shifted } = await this._listen(preferredPort, excludePorts);
+    const { port, shifted } = ephemeral
+      ? await this._listenEphemeral(excludePorts)
+      : await this._listen(preferredPort, excludePorts);
     this.port = port;
     this.state = 'listening';
     this.emit('state', { state: this.state, port, shifted });
     return { port, shifted };
+  }
+
+  /**
+   * 辅助服务端口用：由系统挑一个空闲本地端口，避开已占用的数据端口。
+   * 与 _listen 的区别只有起点：这里不要求端口稳定，插件从快照里读当前值。
+   */
+  async _listenEphemeral(excludePorts) {
+    const reserved = excludePorts instanceof Set
+      ? excludePorts : new Set(excludePorts || []);
+    let lastErr = null;
+    for (let i = 0; i < PORT_SCAN_LIMIT; i++) {
+      try {
+        const port = await this._listenOn(0);
+        if (reserved.has(port)) {
+          await this.stop();
+          lastErr = new Error(`端口 ${port} 属于另一个工作区`);
+          continue;
+        }
+        return { port, shifted: false };
+      } catch (e) {
+        lastErr = e;
+        if (e.code !== 'EADDRINUSE' && e.code !== 'EACCES') throw e;
+      }
+    }
+    throw new Error(
+      '无法为辅助服务端口分配本地监听端口' +
+      (lastErr ? `（最后一个错误：${lastErr.code || lastErr.message}）` : ''));
   }
 
   async _listen(preferredPort, excludePorts) {
@@ -227,7 +256,8 @@ class Tunnel extends EventEmitter {
           this.emit('error', e);
         });
         this.server = server;
-        resolve();
+        const addr = server.address();
+        resolve(port || (addr && addr.port));
       });
     });
   }

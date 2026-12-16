@@ -66,12 +66,10 @@ Slurmate 让用户在 Slurm 集群上用远程开发环境。它的核心动作�
 5. 提供 RPC：unix socket，身份取自内核的 `SO_PEERCRED`（`Conn` 状态机 ——
    一条连接可以问很多次，服务端还会主动说。见〈六之二、常驻通道〉）。
 
-它与既有系统的关系是零耦合（见那个文件头）：不碰
-`inet codeserver` 表、`ip port-daemon` 表、`/tmp/codeserver-ports`、
-`/usr/local/bin/codeserver-*`、sshd 配置、sudoers、`user@.service`。
-独立表、独立端口区间、独立状态目录、独立 systemd 单元。部署脚本把这条原则
-升级成可验证的判据：部署前后各取一次 nft 规则集快照，剥掉 `inet slurmate`
-之后必须逐条一致，否则判失败并提示回滚（`cluster/install-base.sh`）。
+它与别的系统的关系是零耦合（见那个文件头）：不碰任何不属于本系统的 nft 表、服务、
+文件与 systemd 单元。独立表、独立端口区间、独立状态目录、独立 systemd 单元。
+部署脚本把这条原则升级成可验证的判据：部署前后各取一次 nft 规则集快照，剥掉
+`inet slurmate` 之后必须逐条一致，否则判失败并提示回滚（`cluster/install-base.sh`）。
 
 为什么是 Python：bash 拿不到 `getsockopt(SO_PEERCRED)`（身份认证的唯一可信来源），
 而用 `sed` 解析文本正是最脆弱的地方。

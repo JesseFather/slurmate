@@ -922,7 +922,6 @@ test('「检查集群」把守护进程的版本、对账时间与"还没有登�
 
   answer({ socket: true, table: true, rules_readable: true, rules_count: 0,
     active_sessions: 0, pending_sessions: 1, consistent: true,
-    existing: { codeserver_table: true, portdaemon_table: true },
     version: '0.32', tick_age_seconds: 2, last_tick_error: null,
     checked: 12, problems: [], auth_mode_none: 0 });
   await btn.onclick();
@@ -937,7 +936,6 @@ test('「检查集群」把守护进程的版本、对账时间与"还没有登�
 
   answer({ socket: true, table: true, rules_readable: true, rules_count: 0,
     active_sessions: 0, pending_sessions: 1, consistent: true,
-    existing: { codeserver_table: true, portdaemon_table: true },
     version: '0.32', tick_age_seconds: 2, last_tick_error: null,
     checked: 12, problems: [], auth_mode_none: 2 });
   await btn.onclick();
@@ -947,7 +945,6 @@ test('「检查集群」把守护进程的版本、对账时间与"还没有登�
   //   一遍（同一条规矩两份实现，漂开的那天界面说"通过"而服务端说"有问题"）。
   answer({ socket: true, table: true, rules_readable: true, rules_count: 0,
     active_sessions: 0, pending_sessions: 1, consistent: true,
-    existing: { codeserver_table: true, portdaemon_table: true },
     version: '0.32', tick_age_seconds: 2,
     checked: 12, auth_mode_none: 0,
     problems: [{ key: 'tick_error',
@@ -960,7 +957,6 @@ test('「检查集群」把守护进程的版本、对账时间与"还没有登�
   //   那正好是这一版要消灭的那种假绿。
   answer({ socket: true, table: true, rules_readable: true, rules_count: 0,
     active_sessions: 0, pending_sessions: 0, consistent: true,
-    existing: { codeserver_table: true, portdaemon_table: true },
     version: '0.32', tick_age_seconds: 2, last_tick_error: null });
   await btn.onclick();
   assert.match(said(), /版本过低/, said());

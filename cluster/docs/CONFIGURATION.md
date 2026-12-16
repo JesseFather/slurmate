@@ -91,7 +91,7 @@ default_plugin = <短名>          # 提交时不带 service_kind 用哪个（�
 | `range_start` / `range_end` | 整数 | `61000` / `65530` | 每节点服务端口号段 |
 | `reserved_ranges` | `起-止,起-止` | 空（无） | 要避让的其他区间。见下方专节 |
 | `candidates_per_session` | 整数 | `6` | 过渡期弃用，解析时警告，不再决定分配 |
-| `max_service_ports_per_session` | 正整数 | `10` | 单会话服务端口上限，多端口阶段生效 |
+| `max_service_ports_per_session` | 正整数 | `10` | 单会话服务端口上限（1 到该值） |
 | `port_attempts` | 正整数 | `6` | 单槽位换号尝试上限 |
 | `port_conflict_cooldown` | 正整数 | `300` | 冲突号冷却秒数 |
 | `port_assign_timeout` | 正整数 | `60` | `assigned` 租约超时秒数 |
@@ -451,7 +451,7 @@ IP 进来，就能让守护进程去丢别人的包。它被限制在那个用�
 
 有一条要实测、不能照文档推断的事：`systemd.exec(5)` 里写着这些按路径设的只读
 不延伸到「后来才出现的子挂载」，而共享存储通常正是一个独立挂载点。所以
-`tools/check-cluster.sh` 第 8 节会在一个真实用户的家目录里试写一次（写完立刻
+`tools/check-cluster.sh` 第 7 节会在一个真实用户的家目录里试写一次（写完立刻
 删），而不只是验 `/root`。
 
 为什么要有它：守护进程是 root 跑的，能力集里又带着 `CAP_DAC_OVERRIDE` 与

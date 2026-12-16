@@ -20,7 +20,7 @@
 
 `cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.41`，而
 `client/package.json` 与 `client/package-lock.json` 的 `version` 是三段
-（`0.41.0-rc1`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
+（`0.41.0-rc2`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
 它，两段会被当场拒掉（`Invalid version`）。协议版本 = 包版本的前两段，断言比的
 就是这四处的前两段。
 
@@ -1403,8 +1403,9 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 |---|---|
 | `session_id`、`job_id`、`state`、`partition`、`resources` | 基本身份。`resources` 是 `{cpus, mem, gres}` —— 见〈`gres`：一个结构化描述符〉 |
 | `partitions` | 交给 Slurm 的那一列候选分区（字符串数组），或 `null`。只在「还没定、而确实交给了一列」时出现 —— 见〈`submit`〉 |
-| `node`、`node_ip`、`service_port` | 作业落点 |
-| `tunnel_target` | **`"<字面 IPv4>:<端口>"`**，或 `null`（还没登记） |
+| `node`、`node_ip`、`service_port` | 作业落点。`service_port` 是槽位 0 的端口 |
+| `service_ports` | 全部服务端口：`[{"slot": 0, "port": 61234}, ...]`，按槽位升序。没有端口时是 `[]`；老守护进程没有这一格，客户端按 `service_port` 与 `tunnel_target` 合成槽位 0 |
+| `tunnel_target` | **`"<字面 IPv4>:<端口>"`**，或 `null`（还没登记）；槽位 0 的目标 |
 | `created_at`、`enrolled_at`、`last_hb_at`、`renew_count` | 时间线 |
 | `keeper` | **谁在看这条会话**：一个 `client_id`，或者 `null`。取值**只有这两种** —— `null` 是「确实没人在看」（不是「不知道」，也不是空串），它与 `last_hb_at` 合起来才说得清状况。它同时是「接管」那个按钮的判据。见〈`heartbeat`〉与〈`takeover`〉 |
 | `requested_time`、`account`、`auth_mode`、`note` | 状态 |
@@ -1682,8 +1683,7 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
  "version": "0.37", "last_tick_at": 1790301794,
  "tick_age_seconds": 2, "last_tick_error": null,
  "auth_mode_none": 0,
- "checked": 14, "problems": [],
- "existing": {"codeserver_table": true, "portdaemon_table": true}}
+ "checked": 14, "problems": []}
 ```
 
 `problems` 是体检的结论。空数组 = 检查过、没有发现；每一项是
@@ -1712,10 +1712,6 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 
 `consistent` = 规则集合 == 活跃 claim 集合，两个方向都比。数量相等而集合不等
 同样是问题（见 `rule_missing` / `rule_orphan`）。
-
-`existing` 是非侵入式体检：只读地看一眼既有系统还在不在，本系统绝不碰它们。
-它只报事实，不参与 `problems`：站点的既有设施本来就没有是正常的，「没有」不等于
-「本系统坏了」（`install-base.sh` 把同一批设施叫作「可选基线」）。
 
 `auth_mode_none` 是活跃会话里关闭了口令的条数。`none` 是站点显式配的宽松模式，
 不算问题，但体检要说出来。
