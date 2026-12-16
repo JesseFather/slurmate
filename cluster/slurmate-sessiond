@@ -11530,6 +11530,8 @@ class Sessiond(object):
             if cur["state"] == "assigned":
                 self.store.update_lease(node_ip, port, state="in_use",
                                         expires_at=None)
+            # 重连登记幂等：last_hb_socket 只在空着时写，不跟着作业侧重连
+            # 往后走。它答的是看护者心跳，作业侧重连不能替看护者续命。
             self.store.update(
                 s["session_id"], state=ST_ENROLLED, node=node, node_ip=node_ip,
                 service_port=port, service_port_count=1, enrolled_at=now,
@@ -11537,8 +11539,8 @@ class Sessiond(object):
                 auth_password=(password if auth_mode == "password" else None),
                 ssh_host_key=(host_key.strip() if isinstance(host_key, str)
                               and host_key.strip() else None),
-                service_pid=pid, last_hb_socket=now, note=None,
-                job_restart=conn.restart)
+                service_pid=pid, last_hb_socket=(s["last_hb_socket"] or now),
+                note=None, job_restart=conn.restart)
         self.enroll_problem.pop(s["session_id"], None)
         self.audit("enrolled", session=s["session_id"], uid=s["uid"],
                    job=s["job_id"], node=node, node_ip=node_ip, port=port,

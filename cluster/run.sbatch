@@ -1008,7 +1008,14 @@ class Client(object):
                     next_ping = time.monotonic() + PING_INTERVAL
                 else:
                     wait = min(next_ping - now, 10.0)
-                    msg = self.read_msg(time.monotonic() + max(0.1, wait))
+                    # 空闲等待到点只是该发下一拍了，不是连接断了。把它当成
+                    # 断线会让辅助进程每次空闲都重连并重发登记，登记又刷新
+                    # 心跳列，于是看护者离线也会一直被续命。
+                    try:
+                        msg = self.read_msg(
+                            time.monotonic() + max(0.1, wait))
+                    except socket.timeout:
+                        continue
                     if msg.get("type") == "event" and \
                             msg.get("event") == "superseded":
                         return

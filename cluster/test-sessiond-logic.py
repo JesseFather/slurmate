@@ -15393,6 +15393,116 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
               and _od.store.get("s39h")["state"] == mod.ST_ENROLLED,
               repr(_hres))
 
+        # 保活循环：空闲读超时不是断线。把它当断线会让辅助进程每次空闲都
+        #   重连并重发登记，登记刷新 last_hb_socket，看护者离线也一直被续命。
+        _tokp = "d" * 64
+        _od.store.insert(
+            session_id="s39p", uid=UID, user="u", partition="p",
+            account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+            job_id=3942, state=mod.ST_SUBMITTED, created_at=_now39,
+            submitted_at=_now39,
+            token_hash=hashlib.sha256(_tokp.encode()).hexdigest(),
+            job_restart=0, legacy_candidates=None, auth_mode="password",
+            service_kind="web-demo",
+            service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+        _pcount = {"session_register": 0, "ping": 0}
+        _odisp = _od.dispatch_job_message
+
+        def _pdisp(conn, msg):
+            _pt = msg.get("type")
+            if _pt in _pcount:
+                _pcount[_pt] += 1
+            return _odisp(conn, msg)
+
+        _od.dispatch_job_message = _pdisp
+        _hpres = []
+
+        def _hpclient():
+            _bootp = base64.b64encode(json.dumps({
+                "v": 1, "endpoints": [["127.0.0.1", _ocfg.job_listener_port]],
+                "ca": io.open(_ca, encoding="utf-8").read(), "token": _tokp,
+                "connect_timeout": 5, "handshake_timeout": 5,
+                "start_timeout": 30, "ping_interval": 0.5,
+                "idle_timeout": 30}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            _envp = dict(os.environ)
+            _envp.update({
+                "SLURMATE_JOB_BOOTSTRAP": _bootp,
+                "SLURMATE_JOB_NODE": "node01",
+                "SLURMATE_JOB_NODE_IP": "192.0.2.11",
+                "SLURMATE_SESSION_ID": "s39p",
+                "SLURM_JOB_ID": "3942",
+                "SLURM_RESTART_NUMBER": "0",
+            })
+            _hpp = subprocess.Popen([sys.executable, "-u", _hpath],
+                                    stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True,
+                                    env=_envp)
+            try:
+                _hpp.stdin.write('{"op":"acquire"}\n')
+                _hpp.stdin.flush()
+                _pla = json.loads(_hpp.stdout.readline())
+                _hpp.stdin.write(json.dumps({
+                    "op": "register", "node": "node01",
+                    "node_ip": "192.0.2.11", "partition": "p",
+                    "service_port": _pla.get("port", 0),
+                    "auth_mode": "password", "auth_password": "pw",
+                    "service_pid": 1002, "job_started_at": _now39}) + "\n")
+                _hpp.stdin.flush()
+                _plr = json.loads(_hpp.stdout.readline())
+                _hpres.append({"acq": _pla, "reg": _plr})
+                time.sleep(2.0)
+                _hpres.append({"alive": _hpp.poll() is None})
+            except Exception as _e:                          # noqa: BLE001
+                _hpres.append({"err": repr(_e)})
+            finally:
+                _hpp.terminate()
+                try:
+                    _hpp.wait(timeout=5)
+                except Exception:                            # noqa: BLE001
+                    _hpp.kill()
+
+        _thp = threading.Thread(target=_hpclient)
+        _thp.start()
+        _endp = time.time() + 20
+        while time.time() < _endp and _thp.is_alive():
+            _evp = _od.selector.select(0.05)
+            if _evp:
+                _od.handle_events(_evp)
+        for _jc in list(_od.job_conns()):
+            if _jc.closing or _jc.session_id == "s39p":
+                _od.drop_job_conn(_jc, "test")
+        _thp.join(2)
+        _od.dispatch_job_message = _odisp
+        _hpok = any(x.get("alive") is True for x in _hpres)
+        check("保活空闲等待超时后继续发 ping，不重连也不重发 session_register",
+              _hpok and _pcount["session_register"] == 1
+              and _pcount["ping"] >= 1
+              and _od.store.get("s39p")["state"] == mod.ST_ENROLLED,
+              "结果=%r 记账=%r" % (_hpres, _pcount))
+
+        _pport = int(_od.store.get("s39p")["service_port"] or 0)
+        _oldhb = int(time.time()) - 123
+        _od.store.update("s39p", last_hb_socket=_oldhb)
+        _fconn = mod.JobConn(_ocfg, None)
+        _fconn.session_id = "s39p"
+        _fconn.job_id = 3942
+        _fconn.restart = 0
+        _fconn.node = "node01"
+        _fconn.node_ip = "192.0.2.11"
+        _fconn.handshake_done = True
+        _od.job_handle_session_register(_fconn, {
+            "type": "session_register", "node": "node01",
+            "node_ip": "192.0.2.11", "partition": "p",
+            "service_ports": [{"slot": 0, "port": _pport}],
+            "auth_mode": "password", "auth_password": "pw",
+            "service_pid": 1003, "job_started_at": _now39}, 88)
+        check("重复登记幂等，不刷新看护者心跳：last_hb_socket 不被登记改写",
+              _od.store.get("s39p")["last_hb_socket"] == _oldhb
+              and b"session_registered" in _fconn.out,
+              "hb=%r out=%r" % (_od.store.get("s39p")["last_hb_socket"],
+                                _fconn.out[:120]))
+
         # 整份 run.sbatch 的新流程：注入引导信息、起辅助进程、起服务、登记。
         _tokb = "e" * 64
         _od.store.insert(
