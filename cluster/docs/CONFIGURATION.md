@@ -91,7 +91,7 @@ default_plugin = <短名>          # 提交时不带 service_kind 用哪个（�
 | `range_start` / `range_end` | 整数 | `61000` / `65530` | 每节点服务端口号段 |
 | `reserved_ranges` | `起-止,起-止` | 空（无） | 要避让的其他区间。见下方专节 |
 | `candidates_per_session` | 整数 | `6` | 过渡期弃用，解析时警告，不再决定分配 |
-| `max_service_ports_per_session` | 正整数 | `10` | 单会话服务端口上限，多端口阶段生效 |
+| `max_service_ports_per_session` | 正整数 | `10` | 单会话服务端口上限（1 到该值） |
 | `port_attempts` | 正整数 | `6` | 单槽位换号尝试上限 |
 | `port_conflict_cooldown` | 正整数 | `300` | 冲突号冷却秒数 |
 | `port_assign_timeout` | 正整数 | `60` | `assigned` 租约超时秒数 |

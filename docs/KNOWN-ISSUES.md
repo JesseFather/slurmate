@@ -244,31 +244,8 @@ Windows 上 `findBash()` 那一段（Git Bash、WSL、路径翻译）只有纯�
 **实施节奏**：用户 2026-12-16 定，整体预期在 3 个大版本内完成；第一期只做单服务
 端口，其余留到后续阶段（见 S50、S51 与本条的设计稿第 9 节）。
 
-**后续**：多服务端口见 S50，多登录节点与控制器高可用见 S51；发布前按当前版本
+**后续**：多服务端口已在 0.41-rc2 实现（见第四节），多登录节点与控制器高可用见 S51；发布前按当前版本
 号与发布流程走，站点升级后要重启服务以启用新的控制连接监听与证书。
-
----
-
-### S50 — 多个服务端口与多端口客户端暴露（后续阶段）
-
-**位置**：设计稿 [docs/SERVICE-PORT-PROTOCOL.md](SERVICE-PORT-PROTOCOL.md) 第 0、3、6、9 节。
-
-**是什么**：第一版只支持一条会话一个服务端口。协议保留 `count` 与 `slot` 字段，
-但第一版只接受 `count = 1` 与 `slot = 0`。后续阶段要放开多个服务端口，包括：
-
-- 插件作业侧声明数量的钩子 `service_ports_<短名>()` 与多位置参数的
-  `start_<短名>`；
-- 多端口下 nft 规则 comment 的槽位编码与 `recover_from_rules()` 按作业合并；
-- 客户端与插件侧的多端口暴露接口（客户端隧道目前一个会话只有一条转发与一个
-  origin；插件侧如何拿辅助端口的本地端口或 origin 尚未定）；
-- `max_service_ports_per_session` 的默认 10 在单端口第一版不生效；
-- 槽位级冲突、换号与尝试次数在单端口阶段只覆盖槽位 0。
-
-**为什么现在不做**：用户 2026-12-16 拍板第一版先做单端口，降低架构改版的
-调试面。`contributes.ports` 是客户端本地数据端口，不属于这里，不得混名。
-
-**回到桌面的条件**：单端口一期稳定，且出现确实需要多个服务端口的新插件；届时先
-定多端口在插件客户端侧的接口，再放开 `count > 1`。
 
 ---
 
@@ -298,6 +275,7 @@ nft 规则预先铺全；控制器离线后由其他控制器发现并接管孤�
 
 | 曾经的问题 | 现状 |
 |---|---|
+| **S50 — 多个服务端口与多端口客户端暴露**：第一版只支持 `count = 1` 与 `slot = 0`；插件侧多端口钩子、槽位注释、恢复合并与客户端暴露接口都未实现。 | **0.41-rc2 实现。** 控制器接受 1 到 `max_service_ports_per_session` 个槽位并独立分配、换号与确认；nft comment 用 `-s<slot>` 编码槽位，`recover_from_rules()` 按 `(uid, job_id)` 合并多槽规则；作业侧新增 `service_ports_<短名>()`，`start_<短名>` 按槽位顺序接收位置参数，辅助进程一次申请并整体换号；会话视图增加 `service_ports`，客户端为槽位大于 0 的端口建立辅助隧道并以 `snap.servicePorts` 暴露给插件。**判据**：`cluster/test-sessiond-logic.py` 第 39 节多服务端口用例（协议、账本、视图、nft 槽位、辅助进程、整份 `run.sbatch` 与恢复合并）与 `client/test/multi-port.test.mjs`。 |
 | **F30 — `phase_running` 每会话每 tick 一次 `scontrol show job`**：每次是一到三次同步 fork（本机实测 7.3 ms），跑在事件循环线程里，N 个活跃会话就是每个 tick N 倍的阻塞。 | **0.36 修掉，改成一批一次。** `Slurm.job_states()` 一次 `squeue -h -j a,b,c` 拿到这一批（23.11.4 上按 `-j` 正确过滤；`squeue --json -j` 不行），没出现在批次里的一律回落 `job_state()` —— "作业结束了"与"问不到控制器"仍然只由那一条路分。查询的代价因此与并发会话数无关。**判据**：`cluster/test-sessiond-logic.py` 第 10b 节十一条（一批一次、按 `%i` 对齐不串行、回落带 `Requeue`、控制器不可达整批 UNKNOWN、空批次不当作"确认不存在"、单个作业不发批量）与 26.14 的批量计数。 |
 | **F40 — `sbatch` 返回之后、写进库之前进程死掉，那个作业没有任何记录**：那一行停在 `reserved`、`job_id` 为 NULL，`reserved_ttl` 之后判 `expired`，而它取消不了任何作业；作业跑到 `TimeLimit`，没有一行日志说得清为什么。 | **0.36 修掉，靠作业注释认回来。** 提交时带 `--comment=slurmate:<会话 id>`；`phase_pending()` 对 `job_id` 为 NULL 的 `reserved` 行每个 tick 反查一次 `squeue -u <用户> -o "%k"`：命中就写回 `job_id`、转 `submitted`（`created_at` 不动，会话总寿命不该被一次崩溃恢复重置），确认没有就照旧等 `reserved_ttl`，问不到就下个 tick 再试 —— 过期是不可逆的，`JOB_UNKNOWN` 不许被当成"不存在"。**判据**：第 10c 节七条（三种答案、数组 id、多命中去重）与第 33 节六条（认领、别人的不认领、问不到不动、TTL 照旧、`created_at` 不动、审计名不是 `submitted`），以及第 17 节那条 argv 断言。 |
 | **S32 — 站点端的文档没有进包的路**：`cluster/` 从仓库跑安装器，管理员拿到的是仓库里的一份 clone；那些文档没有任何一份构建步骤把它放到他手边。 | **结清，分发方式定为单文件包。** 0.35 起 `slurmate-site-<版本>.run` 带着 `cluster/README.md` 与 `cluster/docs/` 四份（`make-run.sh` 的 `PAYLOAD`），`--extract` 就能读；0.36 起包内文档不再指向包外。**deb 不是计划中的路**，`cluster/README.md` 里那句「将来进 deb」已删。**判据**：`cluster/test-run-package.py` 断言解出来的恰好是清单上那些并逐份比对字节，第 6 节再断言包内文档的相对链接都落在包里。 |

@@ -276,7 +276,8 @@ function jobScriptProblems(pname, text) {
   const bad = [];
   for (const m of text.matchAll(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(\)/gm)) {
     const fn = m[1];
-    if (fn === `start_${suffix}` || fn === `precheck_${suffix}` || fn === `cleanup_${suffix}`) continue;
+    if (fn === `start_${suffix}` || fn === `precheck_${suffix}`
+        || fn === `cleanup_${suffix}` || fn === `service_ports_${suffix}`) continue;
     if (fn.startsWith(`_${suffix}_`)) continue;
     bad.push(fn);
   }

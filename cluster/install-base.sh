@@ -1445,7 +1445,7 @@ if [[ ${#BASE_MISSING[@]} -gt 0 ]]; then
     if [[ "$REQUIRE_BASELINE" -eq 1 ]]; then
         die "基线不完整，且指定了 --require-baseline。去掉该开关可继续部署。"
     fi
-    info "以上均与 Slurmate 零耦合，继续部署。"
+    info "以上是旧端口管理设施（code-server 端口管理、port-daemon 等），不是 Slurmate 插件；均与 Slurmate 零耦合，继续部署。"
 else
     ok "可选基线完整"
 fi

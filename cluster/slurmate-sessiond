@@ -79,7 +79,7 @@ VERSION = "0.41"
 #   它不是协议版本：`ping` 报的仍是 `VERSION`。rc 与正式版之间的协议
 #   完全一样，把它报成两个号会让客户端判成"对面不是我们的守护进程"。
 #   与 `cluster/slurmate` 的那一行必须相同，由 .github/workflows/checks.yml 断言。
-RELEASE = "0.41-rc1"
+RELEASE = "0.41-rc2"
 # 这一版在基线之上多支持的几样东西。客户端据此决定用不用新行为，而不是
 #   拿版本号猜 —— 后者在 0.y 期间连拦都不拦（见 docs/PROTOCOL.md〈三方〉）。
 # 缺省即基线：不在这一个列表里的，客户端必须按最老的行为处理。
@@ -4765,6 +4765,7 @@ def plugin_jobsh_problems(pname, text):
          之间不会再撞；但插件盖掉宿主的函数（log / cleanup /
          write_session / pick_port_and_start …）仍然是静默的，症状是
          "清理没跑""日志少了几行"这类指不回任何一个文件的现象。
+    契约钩子有 start_ / precheck_ / cleanup_ / service_ports_ 四个。
     """
     suffix = pname.replace("-", "_")
     out = []
@@ -4790,7 +4791,8 @@ def plugin_jobsh_problems(pname, text):
     bad_fns = []
     for m in re.finditer(r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(\)", text):
         fn = m.group(1)
-        if fn in ("start_" + suffix, "precheck_" + suffix, "cleanup_" + suffix):
+        if fn in ("start_" + suffix, "precheck_" + suffix,
+                  "cleanup_" + suffix, "service_ports_" + suffix):
             continue
         if fn.startswith("_" + suffix + "_"):
             continue
@@ -7151,22 +7153,25 @@ class Store(object):
 #  nftables
 # ==============================================================================
 
-# 会话规则 comment 的形状：`slurmate-sess-<uid>-<job>-<port>[-<id>@<版本>]`。
+# 会话规则 comment 的形状：`slurmate-sess-<uid>-<job>-<port>[-s<slot>][-<id>@<版本>]`。
+#   槽位 0 不写 `-s0`，与单端口时期逐字相同；槽位大于 0 才带上 `-s<slot>`。
 # 它的唯一实现是 `parse_session_comment()`：`session_rules()` 用它判"这条
 #   comment 是不是会话规则、它属于谁"，`doctor` 也用它判"拆不开的规则"。
 #   从前这里还有第二份正则（`Nft.RE_SESS`），两份模式串各写一遍 —— 而
 #   "规则读到了、拆不开"正是那样长出来的，它又是 `doctor` 要报的一种。
 SESSION_COMMENT_PATTERN = (
     r"slurmate-sess-(?P<uid>\d+)-(?P<job_id>\d+)-(?P<port>\d+)"
+    r"(?:-s(?P<slot>\d+))?"
     r"(?:-(?P<plugin_id>[0-9A-Za-z]+)@(?P<plugin_version>[0-9]+\.[0-9]+\.[0-9]+))?")
 RE_SESSION_COMMENT = re.compile(SESSION_COMMENT_PATTERN)
 
 
 def parse_session_comment(comment):
-    """`Nft.comment_for()` 的逆。认不出返回 `None`，认出返回那四个字段。
+    """`Nft.comment_for()` 的逆。认不出返回 `None`，认出返回五个字段。
 
-    认不出是一种必须报出来的状态：一条 `slurmate-sess-` 开头却拼不上
-    (uid, job, port) 的规则，`doctor` 既认不出它属于谁，也没法说它是错的。
+    没有 `-s<slot>` 的旧规则按槽位 0 认出。认不出是一种必须报出来的状态：
+    一条 `slurmate-sess-` 开头却拼不上 (uid, job, port) 的规则，`doctor`
+    既认不出它属于谁，也没法说它是错的。
     """
     m = RE_SESSION_COMMENT.fullmatch(comment or "")
     if not m:
@@ -7174,6 +7179,7 @@ def parse_session_comment(comment):
     return {"uid": int(m.group("uid")),
             "job_id": int(m.group("job_id")),
             "port": int(m.group("port")),
+            "slot": (int(m.group("slot")) if m.group("slot") is not None else 0),
             "service_plugin": ("%s@%s" % (m.group("plugin_id"),
                                           m.group("plugin_version"))
                                if m.group("plugin_id") else None)}
@@ -7333,7 +7339,7 @@ class Nft(object):
         return '"%s"' % str(comment).replace("\\", "\\\\").replace('"', '\\"')
 
     @staticmethod
-    def comment_for(uid, job_id, port, service_plugin=None):
+    def comment_for(uid, job_id, port, service_plugin=None, slot=0):
         """这条会话的 ACL 规则名。
 
         `service_plugin` 是 `<id>@<版本>`；给了就缀在尾巴上（0.29）。它是
@@ -7341,13 +7347,17 @@ class Nft(object):
         comment 只有 (uid, job, port)，重建出来的行 `service_plugin` 只能是
         NULL，于是按插件数 `max_sessions` 时它数不到任何一边（账本 S43）。
 
-        不传时给老形状 —— `trust='recovered'` 的行本来就没有插件可写，而
-        老规则也要能照旧认出来。
+        多端口时槽位大于 0 才写 `-s<slot>`；槽位 0 与单端口老形状相同。
+        不传插件时给老形状 —— `trust='recovered'` 的行本来就没有插件可写，
+        而老规则也要能照旧认出来。
         """
         base = "slurmate-sess-%d-%d-%d" % (uid, job_id, port)
+        if int(slot or 0) > 0:
+            base += "-s%d" % int(slot)
         return base + ("-" + service_plugin if service_plugin else "")
 
-    def add_session_rule(self, node_ip, port, uid, job_id, service_plugin=None):
+    def add_session_rule(self, node_ip, port, uid, job_id,
+                         service_plugin=None, slot=0):
         if not is_ipv4(node_ip):
             return False, "节点地址不是 IPv4: %r" % node_ip
         # 这一条 drop 的目标必须是【本集群的一台真节点】。
@@ -7371,7 +7381,7 @@ class Nft(object):
                       "（本集群 %d 台）。这条规则的目标只能是本集群的节点。",
                       node_ip, len(known))
             return False, "节点地址不在集群的节点列表里: %s" % node_ip
-        comment = self.comment_for(uid, job_id, port, service_plugin)
+        comment = self.comment_for(uid, job_id, port, service_plugin, slot=slot)
         # 幂等：先删同名（防重复）
         self.del_by_comment(comment)
         rc, _, err = self._nft([
@@ -9848,10 +9858,10 @@ class Sessiond(object):
 
         expected = {}
         for s in self.store.by_state(ACL_STATES):
-            if s.get("node_ip") and s.get("service_port"):
-                expected[self.nft.comment_for(s["uid"], s["job_id"],
-                                              s["service_port"],
-                                              s.get("service_plugin"))] = s
+            for slot, port in self.acl_ports_for(s):
+                expected[self.nft.comment_for(
+                    s["uid"], s["job_id"], port,
+                    s.get("service_plugin"), slot=slot)] = (s, slot, port)
 
         # 多余的规则 → 删（fail-secure：宁可少放行）
         for comment in set(rules) - set(expected):
@@ -9860,12 +9870,12 @@ class Sessiond(object):
             self.audit("acl_orphan_removed", comment=comment)
 
         # 缺失的规则 → 补
-        for comment, s in expected.items():
+        for comment, (s, slot, port) in expected.items():
             if comment not in rules:
                 log.warning("补齐缺失规则 %s", comment)
                 ok, detail = self.nft.add_session_rule(
-                    s["node_ip"], s["service_port"], s["uid"], s["job_id"],
-                    s.get("service_plugin"))
+                    s["node_ip"], port, s["uid"], s["job_id"],
+                    s.get("service_plugin"), slot=slot)
                 self.audit("acl_reinstalled" if ok else "acl_reinstall_failed",
                            comment=comment, detail=detail)
         return True
@@ -9873,7 +9883,8 @@ class Sessiond(object):
     def recover_from_rules(self):
         """从 nft 规则的 comment 反向重建 claim，DB 丢失时的兜底。
 
-        comment 编码了 (uid, job_id, port)，配合 Slurm 就能确认作业是否还在跑。
+        comment 编码了 (uid, job_id, port, slot)，配合 Slurm 就能确认作业是否
+        还在跑。同一作业的多条规则合并成一条会话，每条规则一个租约槽位。
         重建的行标 trust='recovered'，【永不参与自动 scancel】，因为我们对
         "用户是否还连着"没有可靠信息，误杀在跑的作业比多留一会儿更糟。
 
@@ -9884,25 +9895,15 @@ class Sessiond(object):
         rules = self.nft.session_rules()
         if not rules:
             return 0
-        known = set()
-        for s in self.store.by_state((ST_RESERVED, ST_SUBMITTED) + ACL_STATES):
-            if s.get("job_id") and s.get("service_port"):
-                known.add(self.nft.comment_for(s["uid"], s["job_id"],
-                                               s["service_port"],
-                                               s.get("service_plugin")))
-        recovered = 0
+        groups = {}
         for comment in rules:
-            if comment in known:
-                continue
-            # 两种形状都认：老规则没有尾巴（重建出来的行只能是 NULL，与从前
-            #   相同）；0.29 起写入的带 `-<id>@<版本>`，于是这条会话认得出自己
-            #   是哪个插件的 —— 按插件数 `max_sessions` 时才数得到它（账本 S43）。
-            #   拆法与 `session_rules()` 共用 `parse_session_comment()`。
             parsed = parse_session_comment(comment)
             if not parsed:
                 continue
-            uid, job_id, port = parsed["uid"], parsed["job_id"], parsed["port"]
-            service_plugin = parsed["service_plugin"]
+            key = (parsed["uid"], parsed["job_id"])
+            groups.setdefault(key, []).append((comment, parsed))
+        recovered = 0
+        for (uid, job_id), items in groups.items():
             if self.store.by_job(job_id):
                 continue                      # 已有记录，交给正常对账
             status, job = self.slurm.job_state(job_id)
@@ -9916,10 +9917,10 @@ class Sessiond(object):
                 # 静默跳过正是这条路上出过的毛病：带括号的 UserId 让这里一条都恢复
                 # 不出来，而日志里什么都没有。
                 log.warning("规则 %s 的 UserId 认不出来（%r），不予恢复",
-                            comment, job.get("UserId"))
+                            items[0][0], job.get("UserId"))
                 continue
             if owner != uid:
-                log.warning("规则 %s 的 uid 与作业属主不符，不予恢复", comment)
+                log.warning("规则 %s 的 uid 与作业属主不符，不予恢复", items[0][0])
                 continue
             try:
                 user = pwd.getpwuid(uid).pw_name
@@ -9929,6 +9930,33 @@ class Sessiond(object):
             node_ip = self.slurm.node_ip(node) if node else None
             if not node_ip:
                 continue
+            by_slot = {}
+            service_plugin = None
+            conflict_in_group = False
+            for comment, parsed in items:
+                slot = int(parsed["slot"])
+                port = int(parsed["port"])
+                if slot in by_slot and by_slot[slot] != port:
+                    log.warning("规则 %s 与同作业另一条规则槽位冲突，不予恢复", comment)
+                    conflict_in_group = True
+                    break
+                by_slot[slot] = port
+                if parsed.get("service_plugin") and service_plugin is None:
+                    service_plugin = parsed["service_plugin"]
+            if conflict_in_group or not by_slot:
+                continue
+            lease_conflict = None
+            for slot in sorted(by_slot):
+                existing = self.store.get_lease(node_ip, by_slot[slot])
+                if existing is not None:
+                    lease_conflict = (slot, by_slot[slot])
+                    break
+            if lease_conflict is not None:
+                log.warning("规则恢复冲突：%s:%d 槽位 %d 已被租约占用",
+                            node_ip, lease_conflict[1], lease_conflict[0])
+                continue
+            slots = sorted(by_slot)
+            primary = by_slot.get(0, by_slot[slots[0]])
             now = now_ts()
             # cpus/mem 留空：这是别人提交的作业（我们没写过它的命令行），
             # 它当时要了多少资源无从得知。填 0 会看起来像"它只要了 0 核"，
@@ -9946,21 +9974,24 @@ class Sessiond(object):
                 account=job.get("Account", "?"), cpus=0, mem="",
                 requested_time=job.get("TimeLimit", "?"), job_id=job_id,
                 state=ST_ENROLLED, node=node, node_ip=node_ip,
-                service_port=port, legacy_candidates=str(port),
-                service_port_count=1, job_restart=0,
+                service_port=primary, legacy_candidates=str(primary),
+                service_port_count=len(slots), job_restart=0,
                 # 规则里写了哪个插件就填哪个；老规则没有这一段，仍然是 NULL
                 #   （不猜）。种类（service_kind）依旧不填 —— 规则里没有它。
                 service_plugin=service_plugin,
                 auth_mode="password", created_at=now, enrolled_at=now,
                 submitted_at=now, trust="recovered", note="recovered_from_rule")
-            if self.store.get_lease(node_ip, port) is None:
-                self.store.insert_lease(node_ip, port, sid, job_id, 0,
-                                        "in_use", 1, now, None)
+            for slot in slots:
+                self.store.insert_lease(node_ip, by_slot[slot], sid, job_id,
+                                        slot, "in_use", 1, now, None)
             recovered += 1
-            log.warning("从 nft 规则恢复会话：uid=%d job=%s -> %s:%d（trust=recovered，"
-                        "不会自动 scancel）", uid, job_id, node_ip, port)
+            ports_desc = [by_slot[s] for s in slots]
+            log.warning("从 nft 规则恢复会话：uid=%d job=%s -> %s slots=%s"
+                        "（trust=recovered，不会自动 scancel）",
+                        uid, job_id, node_ip, slots)
             self.audit("recovered", uid=uid, job=job_id, node=node,
-                       node_ip=node_ip, port=port, comment=comment)
+                       node_ip=node_ip, port=primary, ports=ports_desc,
+                       comment=items[0][0])
         return recovered
 
     def phase_pending(self):
@@ -10925,6 +10956,67 @@ class Sessiond(object):
 
     # ── 文件清理（安全关键）─────────────────────────────────────────────────
     # ── 服务端口账本 ────────────────────────────────────────────────────────
+    def session_service_ports(self, s):
+        """会话当前的分槽位服务端口列表，按槽位排序。
+
+        以租约表为准；没有租约行时退回 `service_port` 那一格（旧路径与
+        夹具里的会话）。每项是 `{"slot": N, "port": M}`。
+        """
+        sid = s.get("session_id")
+        try:
+            leases = self.store.leases_for_session(sid) if sid else []
+        except Exception:                                    # noqa: BLE001
+            leases = []
+        out = []
+        for l in leases:
+            try:
+                slot = int(l["slot"])
+                port = int(l["port"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if slot >= 0 and 1 <= port <= 65535:
+                out.append({"slot": slot, "port": port})
+        if not out and s.get("service_port"):
+            try:
+                port = int(s["service_port"])
+            except (TypeError, ValueError):
+                port = 0
+            if 1 <= port <= 65535:
+                out.append({"slot": 0, "port": port})
+        out.sort(key=lambda x: x["slot"])
+        return out
+
+    def acl_ports_for(self, s):
+        """会话此刻该有 ACL 规则的 (槽位, 端口) 列表。"""
+        if not s.get("node_ip"):
+            return []
+        try:
+            leases = self.store.leases_for_session(s["session_id"])
+        except Exception:                                    # noqa: BLE001
+            leases = []
+        if leases:
+            out = []
+            for l in leases:
+                if l["state"] != "in_use":
+                    continue
+                try:
+                    slot = int(l["slot"])
+                    port = int(l["port"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if slot >= 0 and 1 <= port <= 65535:
+                    out.append((slot, port))
+            out.sort()
+            return out
+        if s.get("service_port"):
+            try:
+                port = int(s["service_port"])
+            except (TypeError, ValueError):
+                return []
+            if 1 <= port <= 65535:
+                return [(0, port)]
+        return []
+
     def job_endpoint_list(self):
         if self.cfg.job_endpoints:
             return list(self.cfg.job_endpoints)
@@ -10987,7 +11079,8 @@ class Sessiond(object):
             self.store.insert_lease(
                 node_ip, port, s["session_id"], s["job_id"], slot,
                 "assigned", 1, now, now + self.cfg.port_assign_timeout)
-            self.store.update(s["session_id"], service_port=port)
+            if int(slot) == 0:
+                self.store.update(s["session_id"], service_port=port)
             lease = self.store.lease_for_slot(s["session_id"], slot)
             return lease, None, None
 
@@ -11357,11 +11450,9 @@ class Sessiond(object):
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             self.job_error(conn, rid, "bad_count", "端口数量不合法")
             return
-        if count != 1:
-            self.job_error(conn, rid, "bad_count", "第一版只支持一个服务端口")
-            return
         if count > self.cfg.max_service_ports_per_session:
-            self.job_error(conn, rid, "bad_count", "端口数量超过上限")
+            self.job_error(conn, rid, "bad_count",
+                           "端口数量超过上限 %d" % self.cfg.max_service_ports_per_session)
             return
         if s.get("service_port_count") is not None and \
                 int(s["service_port_count"]) != count:
@@ -11375,12 +11466,14 @@ class Sessiond(object):
         s = self._job_bound_session(conn, rid)
         if s is None:
             return
-        slot = msg.get("slot")
-        if not isinstance(slot, int) or isinstance(slot, bool) or slot != 0:
-            self.job_error(conn, rid, "bad_slot", "槽位不合法")
-            return
-        if s.get("service_port_count") is None:
+        count = s.get("service_port_count")
+        if count is None:
             self.job_error(conn, rid, "bad_request", "先申报服务端口数量")
+            return
+        slot = msg.get("slot")
+        if (not isinstance(slot, int) or isinstance(slot, bool)
+                or slot < 0 or slot >= int(count)):
+            self.job_error(conn, rid, "bad_slot", "槽位不合法")
             return
         if s.get("node_ip") and s.get("node_ip") != conn.node_ip:
             self.job_error(conn, rid, "node_mismatch", "节点已变化")
@@ -11399,10 +11492,15 @@ class Sessiond(object):
         s = self._job_bound_session(conn, rid)
         if s is None:
             return
+        count = s.get("service_port_count")
+        if count is None:
+            self.job_error(conn, rid, "bad_request", "先申报服务端口数量")
+            return
         slot = msg.get("slot")
         port = msg.get("port")
         ok = msg.get("ok")
-        if not isinstance(slot, int) or isinstance(slot, bool) or slot != 0:
+        if (not isinstance(slot, int) or isinstance(slot, bool)
+                or slot < 0 or slot >= int(count)):
             self.job_error(conn, rid, "bad_slot", "槽位不合法")
             return
         if (not isinstance(port, int) or isinstance(port, bool)
@@ -11451,21 +11549,43 @@ class Sessiond(object):
         host_key = msg.get("ssh_host_key")
         pid = msg.get("service_pid")
         started = msg.get("job_started_at")
+        count = s.get("service_port_count")
         if (not isinstance(node, str) or not node
                 or not isinstance(node_ip, str) or not node_ip
                 or not isinstance(partition, str)
-                or not isinstance(ports, list) or len(ports) != 1
-                or not isinstance(ports[0], dict)
-                or not isinstance(ports[0].get("slot"), int)
-                or isinstance(ports[0].get("slot"), bool)
-                or ports[0].get("slot") != 0
-                or not isinstance(ports[0].get("port"), int)
-                or isinstance(ports[0].get("port"), bool)
+                or count is None
                 or not isinstance(auth_mode, str) or not auth_mode
                 or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
                 or not isinstance(started, int) or isinstance(started, bool)
                 or started < 0):
             self.job_error(conn, rid, "bad_request", "登记字段不合法")
+            return
+        if not isinstance(ports, list) or len(ports) != int(count):
+            self.job_error(conn, rid, "bad_request", "登记端口与申报数量不一致")
+            return
+        by_slot = {}
+        for item in ports:
+            if (not isinstance(item, dict)
+                    or not isinstance(item.get("slot"), int)
+                    or isinstance(item.get("slot"), bool)
+                    or not isinstance(item.get("port"), int)
+                    or isinstance(item.get("port"), bool)):
+                self.job_error(conn, rid, "bad_request", "登记字段不合法")
+                return
+            slot = item["slot"]
+            port = item["port"]
+            if slot < 0 or slot >= int(count) or slot in by_slot:
+                self.job_error(conn, rid, "bad_request", "登记槽位不合法")
+                return
+            if not (1 <= port <= 65535):
+                self.job_error(conn, rid, "bad_request", "端口不合法")
+                return
+            by_slot[slot] = port
+        if set(by_slot) != set(range(int(count))):
+            self.job_error(conn, rid, "bad_request", "登记槽位不完整")
+            return
+        if len(set(by_slot.values())) != len(by_slot):
+            self.job_error(conn, rid, "bad_request", "登记端口重复")
             return
         if host_key is not None and not isinstance(host_key, str):
             self.job_error(conn, rid, "bad_request", "ssh_host_key 不合法")
@@ -11482,10 +11602,6 @@ class Sessiond(object):
         elif password is not None and not isinstance(password, str):
             self.job_error(conn, rid, "bad_request", "auth_password 不合法")
             return
-        port = int(ports[0]["port"])
-        if not (1 <= port <= 65535):
-            self.job_error(conn, rid, "bad_request", "端口不合法")
-            return
 
         def reject_register(detail):
             self.job_error(conn, rid, "register_rejected", detail)
@@ -11497,10 +11613,12 @@ class Sessiond(object):
         if node != s.get("node") or node_ip != s.get("node_ip"):
             reject_register("节点与会话不一致")
             return
-        lease = self.store.lease_for_slot(s["session_id"], 0)
-        if not lease or int(lease["port"]) != port or lease["node_ip"] != node_ip:
-            reject_register("端口与账本不一致")
-            return
+        for slot in range(int(count)):
+            lease = self.store.lease_for_slot(s["session_id"], slot)
+            if (not lease or int(lease["port"]) != by_slot[slot]
+                    or lease["node_ip"] != node_ip):
+                reject_register("端口与账本不一致")
+                return
         status, job = self.slurm.job_state(int(s["job_id"]))
         if status == self.slurm.JOB_UNKNOWN:
             self.job_error(conn, rid, "unavailable", "暂时无法查询作业状态")
@@ -11514,39 +11632,49 @@ class Sessiond(object):
         if actual != node or not real_ip or real_ip != node_ip:
             reject_register("节点与 Slurm 不一致")
             return
-        ok, detail = self.nft.add_session_rule(
-            node_ip, port, s["uid"], s["job_id"], s.get("service_plugin"))
-        if not ok:
-            log.warning("会话 %s 装 ACL 失败（作业可重试登记）: %s",
-                        s["session_id"], detail)
-            self.job_error(conn, rid, "internal", "安装 ACL 失败，请重试")
-            return
+        rules = []
+        for slot in range(int(count)):
+            port = by_slot[slot]
+            ok, detail = self.nft.add_session_rule(
+                node_ip, port, s["uid"], s["job_id"],
+                s.get("service_plugin"), slot=slot)
+            if not ok:
+                log.warning("会话 %s 装 ACL 失败（槽位 %d，作业可重试登记）: %s",
+                            s["session_id"], slot, detail)
+                self.job_error(conn, rid, "internal", "安装 ACL 失败，请重试")
+                return
+            rules.append(detail)
         now = now_ts()
         with self.store.immediate():
-            cur = self.store.lease_for_slot(s["session_id"], 0)
-            if (not cur or int(cur["port"]) != port
-                    or cur["node_ip"] != node_ip):
-                raise RuntimeError("登记时租约已变化")
-            if cur["state"] == "assigned":
-                self.store.update_lease(node_ip, port, state="in_use",
-                                        expires_at=None)
+            for slot in range(int(count)):
+                port = by_slot[slot]
+                cur = self.store.lease_for_slot(s["session_id"], slot)
+                if (not cur or int(cur["port"]) != port
+                        or cur["node_ip"] != node_ip):
+                    raise RuntimeError("登记时租约已变化")
+                if cur["state"] == "assigned":
+                    self.store.update_lease(node_ip, port, state="in_use",
+                                            expires_at=None)
             # 重连登记幂等：last_hb_socket 只在空着时写，不跟着作业侧重连
             # 往后走。它答的是看护者心跳，作业侧重连不能替看护者续命。
             self.store.update(
                 s["session_id"], state=ST_ENROLLED, node=node, node_ip=node_ip,
-                service_port=port, service_port_count=1, enrolled_at=now,
-                job_started_at=started, auth_mode=auth_mode,
+                service_port=by_slot[0], service_port_count=int(count),
+                enrolled_at=now, job_started_at=started, auth_mode=auth_mode,
                 auth_password=(password if auth_mode == "password" else None),
                 ssh_host_key=(host_key.strip() if isinstance(host_key, str)
                               and host_key.strip() else None),
                 service_pid=pid, last_hb_socket=(s["last_hb_socket"] or now),
                 note=None, job_restart=conn.restart)
         self.enroll_problem.pop(s["session_id"], None)
+        ports_desc = [by_slot[i] for i in range(int(count))]
         self.audit("enrolled", session=s["session_id"], uid=s["uid"],
-                   job=s["job_id"], node=node, node_ip=node_ip, port=port,
-                   rule=detail)
-        log.info("会话登记: %s (uid=%d job=%s) → %s:%d",
-                 s["session_id"], s["uid"], s["job_id"], node_ip, port)
+                   job=s["job_id"], node=node, node_ip=node_ip,
+                   port=ports_desc[0], ports=ports_desc,
+                   rule=rules[0] if rules else None)
+        log.info("会话登记: %s (uid=%d job=%s) → %s:%s",
+                 s["session_id"], s["uid"], s["job_id"], node_ip,
+                 ",".join(str(p) for p in ports_desc))
         self.job_send(conn, "session_registered", rid)
 
     # ── RPC：接受连接与一条连接的读写 ───────────────────────────────────────
@@ -12695,6 +12823,7 @@ class Sessiond(object):
             "service_plugin": s["service_plugin"],
             "node": s["node"],
             "node_ip": s["node_ip"], "service_port": s["service_port"],
+            "service_ports": self.session_service_ports(s),
             "created_at": s["created_at"], "enrolled_at": s["enrolled_at"],
             "last_hb_at": s["last_hb_socket"], "renew_count": s["renew_count"],
             # v0.9：谁在看，一个 `client_id`，或者 `null`。取值只有这两种
@@ -12928,15 +13057,16 @@ class Sessiond(object):
         expected = {}
         for s in active:
             checked += 1
-            if not (s.get("job_id") and s.get("node_ip")
-                    and s.get("service_port")):
+            ports = self.acl_ports_for(s) if s.get("job_id") else []
+            if not (s.get("job_id") and s.get("node_ip") and ports):
                 note("claim_incomplete",
                      "会话 %s 算作活跃，却没有作业号、节点地址或服务端口"
                      % (s.get("session_id") or "?"))
                 continue
-            expected[self.nft.comment_for(s["uid"], s["job_id"],
-                                          s["service_port"],
-                                          s.get("service_plugin"))] = s
+            for slot, port in ports:
+                expected[self.nft.comment_for(
+                    s["uid"], s["job_id"], port,
+                    s.get("service_plugin"), slot=slot)] = s
 
         # 规则名里带着别人的 uid、作业号与端口。普通用户跑 doctor 只报
         #   条数，不列名字：别人的会话不该从这个入口露出来，与 `op_status`

@@ -164,6 +164,7 @@ STARTED_AT="$(date +%s)"
 SVC_PID=""
 JOBHB_PID=""
 SVC_PORT=""
+SVC_PORTS=()
 NODE_IP=""
 AUTH_MODE="none"
 AUTH_PASSWORD=""
@@ -482,7 +483,7 @@ finally:
 #
 # 契约（packer/docs/README.md 是权威版本）：
 #   · 插件必须定义 start_<短名>（短名里的 `-` 写成 `_`）
-#   · 可选 precheck_<短名> / cleanup_<短名>，宿主探测到才调
+#   · 可选 precheck_<短名> / cleanup_<短名> / service_ports_<短名>，宿主探测到才调
 #   · 其余函数一律用 _<短名>_ 前缀 —— 不许遮蔽宿主自己的函数
 #     （log / cleanup / write_session / pick_port_and_start …）。一份作业脚本里
 #     只有一个插件，所以这已经不是"插件之间互相覆盖"的问题了；但插件盖掉宿主的
@@ -501,12 +502,31 @@ plugin_call() {
     "$fn" "$@"
 }
 
+# 插件要几个服务端口。可选钩子 service_ports_<短名> 往 stdout 打一个正整数；
+#   没有这个钩子时按 1 个（老插件）。
+plugin_service_port_count() {
+    local out rc
+    out="$(plugin_call service_ports 2>/dev/null)"
+    rc=$?
+    if (( rc == 3 )); then
+        printf '1'
+        return 0
+    fi
+    if (( rc != 0 )); then
+        return 1
+    fi
+    out="${out//[[:space:]]/}"
+    [[ "$out" =~ ^[0-9]+$ ]] || return 1
+    (( out >= 1 )) || return 1
+    printf '%s' "$out"
+}
+
 # 宿主自己的这个函数必须不以 `start_` 开头：`plugin_names` 是靠
 #   `compgen -A function start_` 反推这份脚本里有哪个服务的，而这个函数叫
 #   `start_service` 时会混进去，让错误信息里多出一个叫 "service" 的假服务；
 #   更糟的是它会让下面那道"脚本里有没有请求的服务"的检查在一个
 #   `service_kind=service` 时误判通过。
-host_start_service() { plugin_call start "$1"; }
+host_start_service() { plugin_call start "$@"; }
 
 # 这份作业脚本里有作业侧实现的服务。从编织进来的函数名反推 —— 它们只可能由
 # 安装器生成，所以这就是真相，不需要再传一份下来。
@@ -551,6 +571,7 @@ control_failure_exit() {
     local stage="$1" resp="$2" rc=28
     log_err "控制流程失败（stage=$stage）：$resp"
     case "$stage" in
+        count) rc=24 ;;
         port) rc=22 ;;
         register) rc=29 ;;
         *) rc=28 ;;
@@ -801,66 +822,88 @@ class Client(object):
             raise socket.timeout("start deadline")
         return max(1.0, min(10.0, rem))
 
-    def confirm_grant(self, port, attempt, stage):
+    def _confirm_grant(self, slot, port, attempt):
         while True:
             if self.remaining() <= 0:
-                return {"ok": False, "stage": stage, "code": "timeout",
+                return {"ok": False, "stage": "port", "code": "timeout",
                         "detail": "启动时限已到"}
             if self.port_free(port):
-                resp = self.request({"type": "port_result", "slot": 0,
+                resp = self.request({"type": "port_result", "slot": int(slot),
                                      "port": int(port), "ok": True},
                                     self._wait_timeout())
                 if resp.get("type") == "port_result_ok":
                     return {"ok": True, "port": int(port),
                             "attempt": int(attempt)}
                 if resp.get("type") == "error":
-                    return self.error_result(resp, stage)
-                return {"ok": False, "stage": stage, "code": "bad_response",
+                    return self.error_result(resp, "port")
+                return {"ok": False, "stage": "port", "code": "bad_response",
                         "detail": "端口确认应答不合法"}
-            resp = self.request({"type": "port_result", "slot": 0,
+            resp = self.request({"type": "port_result", "slot": int(slot),
                                  "port": int(port), "ok": False,
                                  "reason": "busy"}, self._wait_timeout())
             if resp.get("type") == "port_grant":
                 port = int(resp.get("port", 0))
                 attempt = int(resp.get("attempt", 1))
+                if not (1 <= port <= 65535):
+                    return {"ok": False, "stage": "port",
+                            "code": "bad_response", "detail": "端口号不合法"}
                 continue
             if resp.get("type") == "port_failed":
-                return {"ok": False, "stage": stage,
+                return {"ok": False, "stage": "port",
                         "code": resp.get("code", "no_port"),
                         "detail": resp.get("detail", "")}
             if resp.get("type") == "error":
-                return self.error_result(resp, stage)
-            return {"ok": False, "stage": stage, "code": "bad_response",
+                return self.error_result(resp, "port")
+            return {"ok": False, "stage": "port", "code": "bad_response",
                     "detail": "被占报告应答不合法"}
 
-    def acquire_loop(self):
+    def _acquire_slot(self, slot):
+        resp = self.request({"type": "port_acquire", "slot": int(slot)},
+                            self._wait_timeout())
+        if resp.get("type") == "port_grant":
+            port = int(resp.get("port", 0))
+            attempt = int(resp.get("attempt", 1))
+            if not (1 <= port <= 65535):
+                return {"ok": False, "stage": "port",
+                        "code": "bad_response", "detail": "端口号不合法"}
+            return self._confirm_grant(slot, port, attempt)
+        if resp.get("type") == "port_failed":
+            return {"ok": False, "stage": "port",
+                    "code": resp.get("code", "no_port"),
+                    "detail": resp.get("detail", "")}
+        if resp.get("type") == "error":
+            return self.error_result(resp, "port")
+        return {"ok": False, "stage": "port",
+                "code": "bad_response", "detail": "端口申请应答不合法"}
+
+    def acquire_loop(self, count=1):
         while True:
             if self.remaining() <= 0:
                 return {"ok": False, "stage": "port", "code": "timeout",
                         "detail": "启动时限已到"}
             try:
                 self.ensure()
-                resp = self.request({"type": "port_need", "count": 1},
+                resp = self.request({"type": "port_need", "count": int(count)},
                                     self._wait_timeout())
                 if resp.get("type") == "error":
+                    if resp.get("code") == "bad_count":
+                        return {"ok": False, "stage": "count",
+                                "code": "bad_count",
+                                "detail": resp.get("detail", "")}
                     return self.error_result(resp, "port")
                 if resp.get("type") != "port_need_ok":
                     return {"ok": False, "stage": "port",
                             "code": "bad_response", "detail": "端口申报应答不合法"}
-                resp = self.request({"type": "port_acquire", "slot": 0},
-                                    self._wait_timeout())
-                if resp.get("type") == "port_grant":
-                    return self.confirm_grant(int(resp.get("port", 0)),
-                                              int(resp.get("attempt", 1)),
-                                              "port")
-                if resp.get("type") == "port_failed":
-                    return {"ok": False, "stage": "port",
-                            "code": resp.get("code", "no_port"),
-                            "detail": resp.get("detail", "")}
-                if resp.get("type") == "error":
-                    return self.error_result(resp, "port")
-                return {"ok": False, "stage": "port",
-                        "code": "bad_response", "detail": "端口申请应答不合法"}
+                out = []
+                for slot in range(int(count)):
+                    got = self._acquire_slot(slot)
+                    if not got.get("ok"):
+                        return got
+                    out.append({"slot": slot, "port": got["port"],
+                                "attempt": got["attempt"]})
+                return {"ok": True, "stage": "port", "ports": out,
+                        "port": out[0]["port"], "attempt": out[0]["attempt"],
+                        "port_list": ",".join(str(x["port"]) for x in out)}
             except Retry:
                 self.close()
                 time.sleep(0.5)
@@ -879,33 +922,83 @@ class Client(object):
                             "detail": "启动时限已到: %s" % exc}
                 time.sleep(0.5)
 
-    def start_failed(self, port):
+    def start_failed(self, ports):
+        current = [int(p) for p in (ports or [])]
+        count = len(current)
+        if count < 1:
+            return {"ok": False, "stage": "port", "code": "bad_request",
+                    "detail": "缺少需要换号的端口"}
+        done = {}
+        resync = False
         while True:
             if self.remaining() <= 0:
                 return {"ok": False, "stage": "port", "code": "timeout",
                         "detail": "启动时限已到"}
             try:
                 self.ensure()
-                resp = self.request({"type": "port_result", "slot": 0,
-                                     "port": int(port), "ok": False,
-                                     "reason": "start_failed"},
+                need = self.request({"type": "port_need", "count": count},
                                     self._wait_timeout())
-                if resp.get("type") == "port_grant":
-                    return self.confirm_grant(int(resp.get("port", 0)),
-                                              int(resp.get("attempt", 1)),
-                                              "port")
-                if resp.get("type") == "port_failed":
+                if need.get("type") == "error":
+                    if need.get("code") == "bad_count":
+                        return {"ok": False, "stage": "count",
+                                "code": "bad_count",
+                                "detail": need.get("detail", "")}
+                    return self.error_result(need, "port")
+                if need.get("type") != "port_need_ok":
                     return {"ok": False, "stage": "port",
-                            "code": resp.get("code", "no_port"),
-                            "detail": resp.get("detail", "")}
-                if resp.get("type") == "error":
-                    return self.error_result(resp, "port")
-                return {"ok": False, "stage": "port",
-                        "code": "bad_response", "detail": "启动失败报告应答不合法"}
+                            "code": "bad_response", "detail": "端口申报应答不合法"}
+                for slot in range(count):
+                    if slot in done:
+                        continue
+                    if resync:
+                        ar = self.request({"type": "port_acquire",
+                                           "slot": slot},
+                                          self._wait_timeout())
+                        if ar.get("type") == "port_grant":
+                            current[slot] = int(ar.get("port", 0))
+                        elif ar.get("type") == "port_failed":
+                            return {"ok": False, "stage": "port",
+                                    "code": ar.get("code", "no_port"),
+                                    "detail": ar.get("detail", "")}
+                        elif ar.get("type") == "error":
+                            return self.error_result(ar, "port")
+                        else:
+                            return {"ok": False, "stage": "port",
+                                    "code": "bad_response",
+                                    "detail": "端口申请应答不合法"}
+                    resp = self.request({"type": "port_result", "slot": slot,
+                                         "port": int(current[slot]), "ok": False,
+                                         "reason": "start_failed"},
+                                        self._wait_timeout())
+                    if resp.get("type") == "port_grant":
+                        got = self._confirm_grant(
+                            slot, int(resp.get("port", 0)),
+                            int(resp.get("attempt", 1)))
+                        if not got.get("ok"):
+                            return got
+                        current[slot] = got["port"]
+                        done[slot] = {"slot": slot, "port": got["port"],
+                                      "attempt": got["attempt"]}
+                    elif resp.get("type") == "port_failed":
+                        return {"ok": False, "stage": "port",
+                                "code": resp.get("code", "no_port"),
+                                "detail": resp.get("detail", "")}
+                    elif resp.get("type") == "error":
+                        return self.error_result(resp, "port")
+                    else:
+                        return {"ok": False, "stage": "port",
+                                "code": "bad_response",
+                                "detail": "启动失败报告应答不合法"}
+                resync = False
+                out = [done[i] for i in range(count)]
+                return {"ok": True, "stage": "port", "ports": out,
+                        "port": out[0]["port"], "attempt": out[0]["attempt"],
+                        "port_list": ",".join(str(x["port"]) for x in out)}
             except Retry as exc:
                 self.close()
                 if exc.code == "lease_expired":
-                    return self.acquire_loop()
+                    return self.acquire_loop(count)
+                resync = True
                 time.sleep(0.5)
             except Fatal as exc:
                 return {"ok": False, "stage": exc.stage, "code": exc.code,
@@ -917,16 +1010,26 @@ class Client(object):
             except (OSError, ssl.SSLError, socket.timeout, ValueError,
                     ConnectionError):
                 self.close()
+                resync = True
                 time.sleep(0.5)
-                return self.acquire_loop()
 
     def register_req(self, data):
+        raw = data.get("service_ports")
+        ports = []
+        if isinstance(raw, list):
+            for i, item in enumerate(raw):
+                if not isinstance(item, dict):
+                    continue
+                ports.append({
+                    "slot": int(item.get("slot", i)),
+                    "port": int(item.get("port", 0))})
+        if not ports:
+            ports = [{"slot": 0, "port": int(data.get("service_port", 0))}]
         req = {"type": "session_register",
                "node": data.get("node", ""),
                "node_ip": data.get("node_ip", ""),
                "partition": data.get("partition", ""),
-               "service_ports": [{"slot": 0,
-                                  "port": int(data.get("service_port", 0))}],
+               "service_ports": ports,
                "auth_mode": data.get("auth_mode", "none"),
                "service_pid": int(data.get("service_pid", 0)),
                "job_started_at": int(data.get("job_started_at", 0))}
@@ -1046,9 +1149,19 @@ def main():
             continue
         op = cmd.get("op")
         if op == "acquire":
-            emit(client.acquire_loop())
+            count = cmd.get("count", 1)
+            if (not isinstance(count, int) or isinstance(count, bool)
+                    or count < 1):
+                emit({"ok": False, "stage": "count", "code": "bad_request",
+                      "detail": "服务端口数量不合法"})
+            else:
+                emit(client.acquire_loop(count))
         elif op == "start_failed":
-            emit(client.start_failed(int(cmd.get("port", 0))))
+            ports = cmd.get("ports")
+            if not isinstance(ports, list):
+                ports = ([cmd.get("port")]
+                         if cmd.get("port") is not None else [])
+            emit(client.start_failed(ports))
         elif op == "register":
             res = client.register(cmd)
             emit(res)
@@ -1110,9 +1223,14 @@ verify_started_service() {
 }
 
 run_control_flow() {
-    local resp stage port attempt reg hk
+    local resp stage port attempt reg hk n_ports port_list p joined pjson i
+    n_ports="$(plugin_service_port_count)" || {
+        log_err "无法取得服务端口数量：service_ports_<短名> 钩子必须输出一个正整数"
+        write_session "failed" 24 || true
+        exit 24
+    }
     ctl_start_helper
-    resp="$(ctl_call '{"op":"acquire"}')" || {
+    resp="$(ctl_call "{\"op\":\"acquire\",\"count\":$n_ports}")" || {
         log_err "控制连接辅助进程没有响应"
         write_session "failed" 28 || true
         exit 28
@@ -1121,22 +1239,31 @@ run_control_flow() {
     if ! json_is_ok "$resp"; then
         control_failure_exit "${stage:-connect}" "$resp"
     fi
-    port="$(json_field_int "$resp" port)"
-    attempt="$(json_field_int "$resp" attempt)"
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-        log_err "控制器返回的端口不合法：$resp"
+    port_list="$(json_field_str "$resp" port_list)"
+    IFS=',' read -r -a SVC_PORTS <<< "$port_list"
+    if (( ${#SVC_PORTS[@]} != n_ports )); then
+        log_err "控制器返回的端口列表不合法：$resp"
         write_session "failed" 22 || true
         exit 22
     fi
-    SVC_PORT="$port"
-    log "已获得服务端口 $SVC_PORT（第 ${attempt:-1} 次尝试）"
+    for p in "${SVC_PORTS[@]}"; do
+        if ! [[ "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+            log_err "控制器返回的端口不合法：$resp"
+            write_session "failed" 22 || true
+            exit 22
+        fi
+    done
+    SVC_PORT="${SVC_PORTS[0]}"
+    attempt="$(json_field_int "$resp" attempt)"
+    log "已获得服务端口 ${SVC_PORTS[*]}（第 ${attempt:-1} 次尝试）"
     while true; do
-        if host_start_service "$SVC_PORT"; then
+        if host_start_service "${SVC_PORTS[@]}"; then
             verify_started_service
             break
         fi
-        log "插件在端口 $SVC_PORT 上启动失败，向控制器换号"
-        resp="$(ctl_call "{\"op\":\"start_failed\",\"port\":$SVC_PORT}")" || {
+        log "插件在端口 ${SVC_PORTS[*]} 上启动失败，向控制器换号"
+        joined="$(IFS=,; printf '%s' "${SVC_PORTS[*]}")"
+        resp="$(ctl_call "{\"op\":\"start_failed\",\"ports\":[$joined]}")" || {
             log_err "控制连接辅助进程没有响应"
             write_session "failed" 28 || true
             exit 28
@@ -1145,20 +1272,37 @@ run_control_flow() {
         if ! json_is_ok "$resp"; then
             control_failure_exit "${stage:-port}" "$resp"
         fi
-        port="$(json_field_int "$resp" port)"
-        attempt="$(json_field_int "$resp" attempt)"
-        if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        port_list="$(json_field_str "$resp" port_list)"
+        IFS=',' read -r -a SVC_PORTS <<< "$port_list"
+        if (( ${#SVC_PORTS[@]} != n_ports )); then
             log_err "控制器换号结果不合法：$resp"
             write_session "failed" 22 || true
             exit 22
         fi
-        SVC_PORT="$port"
-        log "改用服务端口 $SVC_PORT（第 ${attempt:-1} 次尝试）"
+        for p in "${SVC_PORTS[@]}"; do
+            if ! [[ "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+                log_err "控制器换号结果不合法：$resp"
+                write_session "failed" 22 || true
+                exit 22
+            fi
+        done
+        SVC_PORT="${SVC_PORTS[0]}"
+        attempt="$(json_field_int "$resp" attempt)"
+        log "改用服务端口 ${SVC_PORTS[*]}（第 ${attempt:-1} 次尝试）"
+    done
+    pjson=""
+    i=0
+    for p in "${SVC_PORTS[@]}"; do
+        if [[ -n "$pjson" ]]; then
+            pjson+=","
+        fi
+        pjson+="{\"slot\":$i,\"port\":$p}"
+        i=$((i + 1))
     done
     hk="${PLUGIN_SESSION_FIELDS[ssh_host_key]:-}"
-    reg="$(printf '{"op":"register","node":"%s","node_ip":"%s","partition":"%s","service_port":%s,"auth_mode":"%s","auth_password":"%s","ssh_host_key":"%s","service_pid":%s,"job_started_at":%s}' \
+    reg="$(printf '{"op":"register","node":"%s","node_ip":"%s","partition":"%s","service_ports":[%s],"auth_mode":"%s","auth_password":"%s","ssh_host_key":"%s","service_pid":%s,"job_started_at":%s}' \
         "$(json_escape "$NODE")" "$(json_escape "$NODE_IP")" \
-        "$(json_escape "$SESSION_PARTITION")" "$SVC_PORT" \
+        "$(json_escape "$SESSION_PARTITION")" "$pjson" \
         "$(json_escape "$AUTH_MODE")" "$(json_escape "$AUTH_PASSWORD")" \
         "$(json_escape "$hk")" "$SVC_PID" "$STARTED_AT")"
     resp="$(ctl_call "$reg")" || {
@@ -1408,6 +1552,16 @@ write_session "starting" null || log_err "写会话文件失败（NFS 不可写�
 if (( USE_CONTROL )); then
     run_control_flow
 else
+    _legacy_n_ports="$(plugin_service_port_count)" || {
+        log_err "无法取得服务端口数量：service_ports_<短名> 钩子必须输出一个正整数"
+        write_session "failed" 24 || true
+        exit 24
+    }
+    if (( _legacy_n_ports != 1 )); then
+        log_err "作业没有控制连接引导信息，不支持多个服务端口（插件要求 $_legacy_n_ports 个）"
+        write_session "failed" 24 || true
+        exit 24
+    fi
     if ! pick_port_and_start; then
         log_err "所有候选端口都失败了，退出"
         write_session "failed" 22 || true
