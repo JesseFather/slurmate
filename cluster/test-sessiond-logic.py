@@ -15047,6 +15047,75 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
           == 0o600, repr(_mback))
     _mst.close()
 
+    # 登记超时从作业开始运行算起，不从提交时刻算起。
+    _rst = _mkd(startup_grace_seconds=0)
+
+    class _SlurmRunNow(object):
+        JOB_OK = mod.Slurm.JOB_OK
+        JOB_MISSING = mod.Slurm.JOB_MISSING
+        JOB_UNKNOWN = mod.Slurm.JOB_UNKNOWN
+
+        def __init__(self):
+            self.jstate = "RUNNING"
+
+        def job_state(self, jid):
+            return (self.JOB_OK, {"JobState": self.jstate,
+                                  "NodeList": "node01"})
+
+        def job_states(self, jids):
+            return {int(j): self.job_state(j) for j in jids}
+
+        def expand_node(self, _n):
+            return "node01"
+
+        def node_ip(self, _n):
+            return "192.0.2.11"
+
+        def cancel(self, *_a, **_k):
+            return True
+
+    _rst.slurm = _SlurmRunNow()
+    _rtev = []
+    _rst.audit = lambda e, **kw: _rtev.append(dict(kw, event=e))
+    _run_real_now39 = mod.now_ts
+    _run_clock39 = [1700600000]
+    mod.now_ts = lambda: _run_clock39[0]
+    _rst.store.insert(
+        session_id="s39t", uid=UID, user="u", partition="p",
+        account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+        job_id=3950, state=mod.ST_SUBMITTED,
+        created_at=_run_clock39[0] - 3600,
+        submitted_at=_run_clock39[0] - 3600,
+        token_hash=hashlib.sha256(b"x" * 64).hexdigest(),
+        job_restart=0, legacy_candidates=None, auth_mode="password",
+        service_kind="web-demo",
+        service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+    _rst.phase_running()
+    check("长排队超过 enroll_ttl 的作业刚开始运行不会被立即判登记超时",
+          _rst.store.get("s39t")["state"] == mod.ST_SUBMITTED
+          and not any(e["event"] == "expired" for e in _rtev),
+          "%s %s" % (_rst.store.get("s39t")["state"], _rtev))
+    _run_clock39[0] += mod.ENROLL_TTL + 1
+    _rst.slurm.jstate = "PENDING"
+    _rst.phase_running()
+    _rst.slurm.jstate = "RUNNING"
+    _rst.phase_running()
+    check("离开 RUNNING 后重新计时，恢复运行的第一轮不按旧起点判超时",
+          _rst.store.get("s39t")["state"] == mod.ST_SUBMITTED
+          and not any(e["event"] == "expired" for e in _rtev),
+          "%s %s" % (_rst.store.get("s39t")["state"], _rtev))
+    _run_clock39[0] += mod.ENROLL_TTL + 1
+    _rst.phase_running()
+    _rexp = [e for e in _rtev if e["event"] == "expired"]
+    check("恢复运行后超过 enroll_ttl 仍未登记，才进入 releasing",
+          _rst.store.get("s39t")["state"] == mod.ST_RELEASING
+          and len(_rexp) == 1
+          and _rexp[0].get("reason") == "enroll_timeout"
+          and _rexp[0].get("seconds") == mod.ENROLL_TTL + 1,
+          "%s %s" % (_rst.store.get("s39t")["state"], _rexp))
+    mod.now_ts = _run_real_now39
+    _rst.store.close()
+
     # 引导信息注入：放在 #SBATCH 之后，不导出，模板与成品脚本保持静态。
     _tpl_text = io.open(os.path.join(HERE, "run.sbatch"),
                         encoding="utf-8").read()
@@ -15213,10 +15282,19 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
             _ev = _od.selector.select(0.05)
             if _ev:
                 _od.handle_events(_ev)
-        for _jc in list(_od.job_conns()):
-            if _jc.closing:
-                _od.drop_job_conn(_jc, "test")
         _th39.join(2)
+        _end39c = time.time() + 2
+        while time.time() < _end39c and _od.job_conns():
+            _evc = _od.selector.select(0.05)
+            if _evc:
+                _od.handle_events(_evc)
+        _leaked39 = len(_od.job_conns())
+        _leakedmap39 = dict(_od.job_conn_by_session)
+        for _jc in list(_od.job_conns()):
+            _od.drop_job_conn(_jc, "test")
+        check("控制连接对端关闭后自动清理，不泄漏连接名额",
+              _leaked39 == 0 and not _leakedmap39,
+              "连接=%d 映射=%s" % (_leaked39, sorted(_leakedmap39)))
         _map39 = dict(x for x in _res39 if x[0] != "ERR")
         check("TLS 控制连接完成握手、申请、换号、确认与登记",
               _map39.get("hello", {}).get("type") == "hello_ok"

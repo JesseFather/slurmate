@@ -7781,10 +7781,9 @@ class Slurm(object):
         ️ 为什么必须区分 JOB_MISSING 与 JOB_UNKNOWN：
         早期实现把两者合并成 None，于是 scontrol 的一次抖动（slurmctld 重启、
         munge 重启、控制器繁忙）就会让所有活跃会话在同一个 tick 内被判成
-        "作业已结束"→ phase_release 删掉 nft 规则 + 删掉用户家目录里的会话文件，
-        而作业还在跑。
-        这是最危险的一类误判：静默、批量、且不可恢复（会话文件被删后无法重新登记，
-        防护消失而服务仍在监听端口，直到 TimeLimit 到期）。
+        "作业已结束"→ phase_release 删掉 nft 规则与租约，而作业还在跑。
+        这是最危险的一类误判：静默、批量、且不可恢复（防护消失而服务仍在监听端口，
+        直到 TimeLimit 到期）。
         运维重启 slurmctld 是例行动作，所以这条路径必须保守。
 
         `scontrol show job <不存在的 id>` 通常返回非零并打印 "Invalid job id
@@ -9273,6 +9272,9 @@ class Sessiond(object):
         # 存时刻而不是计数：tick 之间有别的活（查询、fork），按 tick 数算会把
         # 一个跑了 8 秒的 tick 当成 2 秒。
         self.job_stuck = {}
+        # session_id -> 这次 RUNNING 第一次被观察到的时刻。登记超时从这里算，
+        # 不从 submitted_at 算，否则排队超过 enroll_ttl 的作业一起跑就被误收。
+        self.job_running_since = {}
         # session_id -> (第一次读到"会话文件不见了"的时刻, 上一次说这句话的时刻)。
         # 两个都要：一个用来算"已经持续多久"，一个用来算"该不该再说一次"。
         # 见 note_enrollment_file_missing()。
@@ -10080,6 +10082,7 @@ class Sessiond(object):
             #   TERMINAL_JOB_STATES 上面那一段。
             if job_is_terminal(job):
                 self.job_stuck.pop(s["session_id"], None)
+                self.job_running_since.pop(s["session_id"], None)
                 self.begin_release(s, "job_%s" % jstate.lower())
                 continue
 
@@ -10090,7 +10093,9 @@ class Sessiond(object):
                     if not s.get("token_hash"):
                         self.try_enroll(s, job)
                     else:
-                        waited = now - (s["submitted_at"] or s["created_at"])
+                        since = self.job_running_since.setdefault(
+                            s["session_id"], now)
+                        waited = now - since
                         if waited > self.cfg.enroll_ttl:
                             log.warning("会话 %s（job=%s）在跑却迟迟没有控制"
                                         "连接登记，已等 %d 秒，回收并取消作业",
@@ -10107,6 +10112,9 @@ class Sessiond(object):
                         self.refresh_enrollment(s, job)
                     self.maybe_renew(s, job)
                 continue
+
+            # 离开 RUNNING 就清掉这一轮的起点，下一次再起来重新计时。
+            self.job_running_since.pop(s["session_id"], None)
 
             # 非终态、而这条会话从提交起就没跑起来过，这里问一句
             #    「它是不是已经等太久了」（账本 F27）。
@@ -10565,9 +10573,10 @@ class Sessiond(object):
         self.audit("releasing", session=s["session_id"], job=s["job_id"], reason=reason)
 
     def phase_release(self):
-        """拆除：先确认作业真的停了，再删 ACL → 删口令文件 → 兜底删会话文件 → 置终态。
+        """拆除：先确认作业真的停了，再删 ACL、租约与口令 → 置终态。
 
-        终态之前规则一定在，之后规则一定不在。
+        终态之前规则一定在，之后规则一定不在。控制器不删除用户家目录中的
+        会话文件，过期文件由作业侧清扫。
 
         落哪个终态由 `begin_release()` 的 `final_state` 决定（缺省 `released`，
         见那一处）；所有终态都从这里出，别让 `rejected` / `expired` 走别的路，
@@ -10575,7 +10584,7 @@ class Sessiond(object):
 
         这道闸是账本 F13 的落点。不确认作业是否
         还在，则「已释放」这句话可以是假的：作业占着节点跑到 `TimeLimit`
-        （GPU 分区上那是 12 小时实打实的算力），而会话文件已经删了、`released`
+        （GPU 分区上那是 12 小时实打实的算力），而规则与租约已经删了、`released`
         又不在 `phase_running` 的扫描集合里，再也找不回来。
 
         闸只放行两种答案：`JOB_MISSING`（确认不存在），以及 `JOB_OK` 且
@@ -10586,8 +10595,8 @@ class Sessiond(object):
         三态存在的原因，它的 docstring 里写着合并两者的后果：一次控制器抖动
         = 所有活跃会话在同一个 tick 内被判成"作业已结束"。
 
-        拆的三件事一起推迟，不是只推迟状态那一格：ACL、口令文件、会话
-        文件一件都不动，直到确认作业停了。好处有两个：① 上面那条不变量一个字
+        拆的三件事一起推迟，不是只推迟状态那一格：ACL、租约与口令
+        一件都不动，直到确认作业停了。好处有两个：① 上面那条不变量一个字
         都不用改；② 一个还在跑（或还杀不掉）的作业上，用户仍然连得进去，
         看得见它还在烧，那正是要让人看见的事。
 
@@ -10627,8 +10636,8 @@ class Sessiond(object):
             #    这张名册是唯一一处：往上面加一个表却忘了加进这里，症状
             #      与上面那句一模一样，而它指不回任何一行，所以这几行挨着放。
             for _t in (self.job_missing, self.job_unknown, self.job_stuck,
-                       self.enroll_file_missing, self.enroll_problem,
-                       self.release_retry):
+                       self.job_running_since, self.enroll_file_missing,
+                       self.enroll_problem, self.release_retry):
                 _t.pop(s["session_id"], None)
             # 落哪个终态是 `begin_release()` 当时定下的（缺省 `released`）。
             #   缺一格时回落到 `released`：这是三选一里唯一一个不含判断的
@@ -11139,10 +11148,10 @@ class Sessiond(object):
         except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return
         except (ssl.SSLError, OSError):
-            conn.closing = True
+            self.drop_job_conn(conn, "读失败")
             return
         if not data:
-            conn.closing = True
+            self.drop_job_conn(conn, "对端关闭")
             return
         conn.last_activity = time.time()
         conn.inbuf += data
@@ -11166,6 +11175,7 @@ class Sessiond(object):
     def sweep_job_conns(self, now):
         for conn in list(self.job_conns()):
             if conn.closing:
+                self.drop_job_conn(conn, "已标记关闭")
                 continue
             if not conn.handshake_done:
                 if now - conn.created_at > self.cfg.job_handshake_timeout:
@@ -11303,6 +11313,7 @@ class Sessiond(object):
                     node_ip=real_ip, service_port=None, job_restart=restart,
                     auth_password=None, ssh_host_key=None, service_pid=None,
                     enrolled_at=None)
+            self.job_running_since.pop(sid, None)
             self.audit("job_restarted", session=sid, job=job_id,
                        restart=restart, node=actual_node)
         else:
@@ -11315,8 +11326,7 @@ class Sessiond(object):
         old = self.job_conn_by_session.get(sid)
         if old is not None and old is not conn:
             old.queue_msg({"type": "event", "event": "superseded"})
-            old.pump()
-            if old.pending():
+            if old.pump() and old.pending():
                 old.close_after_flush = True
             else:
                 self.drop_job_conn(old, "被新连接顶替")
