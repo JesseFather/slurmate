@@ -5964,7 +5964,7 @@ GLOBAL_DUMP_KEYS = (
     ("port_assign_timeout", "port_assign_timeout", "int"),
     ("job_listener_bind", "job_listener_bind", "text"),
     ("job_listener_port", "job_listener_port", "int"),
-    ("job_endpoints", "job_endpoints", "text"),
+    ("job_endpoints", "job_endpoints", "endpoints"),
     ("job_tls_cert", "job_tls_cert", "text"),
     ("job_tls_key", "job_tls_key", "text"),
     ("job_tls_ca", "job_tls_ca", "text"),
@@ -5998,6 +5998,8 @@ def _dump_global_value(cfg, attr, kind):
     """一个站点键的生效值，转成界面直接显示的那个串。"""
     if kind == "ranges":
         return ",".join("%d-%d" % (a, b) for a, b in getattr(cfg, attr))
+    if kind == "endpoints":
+        return ",".join("%s:%d" % (h, p) for h, p in getattr(cfg, attr))
     v = getattr(cfg, attr)
     if v is None:
         return ""

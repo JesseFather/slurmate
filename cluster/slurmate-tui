@@ -96,6 +96,38 @@ def table_row(cells, widths, sep="  "):
     return sep.join(pad(str(c), w) for c, w in zip(cells, widths))
 
 
+def fit_width(text, width):
+    """按显示列数截断，截断了就用省略号收尾。"""
+    text = str(text)
+    if width <= 0:
+        return ""
+    if dwidth(text) <= width:
+        return text
+    if width == 1:
+        return clip(text, 1)
+    return clip(text, width - 1) + "…"
+
+
+def config_columns(labels, width):
+    """设置列表的名字列与值列宽。width 是行首缩进之后剩下的列数。
+
+    名字列按实际标签宽度计算并封顶；值列吃掉剩下的宽度。
+    两列之间留两列间隔，状态列留四列，截断不会让名字和值贴在一起。
+    """
+    max_name = max([dwidth(x) for x in labels] or [0])
+    name_w = max(8, min(max_name, 20, max(8, width - 20)))
+    val_w = max(4, width - name_w - 8)
+    return name_w, val_w
+
+
+def config_line(label, value, status, name_w, val_w):
+    """一行配置：名字、值、状态之间至少隔两列。"""
+    return "%s  %s  %s" % (
+        pad(fit_width(label, name_w), name_w),
+        pad(fit_width(value, val_w), val_w),
+        fit_width(status, 4))
+
+
 def wrap_text(text, width):
     """按显示列宽折行。中文可以在任何两个字之间断，不做按词断行。"""
     if width <= 0:
@@ -212,6 +244,13 @@ SLURM_BINS = ("sbatch", "scancel", "squeue", "scontrol", "sacctmgr",
 SITE_GROUPS = (
     ("端口池", ("range_start", "range_end", "reserved_ranges",
                 "candidates_per_session")),
+    ("服务端口", ("max_service_ports_per_session", "port_attempts",
+                  "port_conflict_cooldown", "port_assign_timeout")),
+    ("作业控制连接", (
+        "job_listener_bind", "job_listener_port", "job_endpoints",
+        "job_tls_cert", "job_tls_key", "job_tls_ca",
+        "job_connect_timeout", "job_handshake_timeout", "job_start_timeout",
+        "job_ping_interval", "job_idle_timeout", "job_max_connections")),
     ("配额", ("max_sessions_per_user", "max_connections_per_user",
               "max_rpc_per_second")),
     ("提交缺省", ("default_plugin",)),
@@ -226,7 +265,39 @@ SITE_LABELS = {
     "range_end": ("结束端口", "端口池的终点，要大于起点。"),
     "reserved_ranges": ("避让区间", "其他系统占着的区间，写成 起-止,起-止。"),
     "candidates_per_session": (
-        "候选端口数", "一次提交分几个候选，被占就试下一个。"),
+        "旧候选数", "已弃用；读取旧配置时告警，不再决定分配。"),
+    "max_service_ports_per_session": (
+        "单会话端口数", "一条会话最多申请几个服务端口。"),
+    "port_attempts": (
+        "换号尝试次数", "端口被占或启动失败时最多换几次。"),
+    "port_conflict_cooldown": (
+        "冲突号冷却", "被占过的端口多久之后可以再次分配，单位秒。"),
+    "port_assign_timeout": (
+        "分配超时", "端口分下去后多久没有结果就收回，单位秒。"),
+    "job_listener_bind": (
+        "控制监听地址", "作业控制连接监听的地址。"),
+    "job_listener_port": (
+        "控制监听端口", "作业控制连接监听的端口，要避开 Slurm 端口。"),
+    "job_endpoints": (
+        "作业端点列表", "作业按顺序尝试的地址；留空用本机与监听端口。"),
+    "job_tls_cert": (
+        "控制证书", "控制连接的服务端证书路径。"),
+    "job_tls_key": (
+        "控制私钥", "控制连接的服务端私钥路径。"),
+    "job_tls_ca": (
+        "站点 CA", "作业校验控制连接用的站点 CA 路径。"),
+    "job_connect_timeout": (
+        "连接超时", "连接一个作业端点最多等多久，单位秒。"),
+    "job_handshake_timeout": (
+        "握手超时", "TLS 握手最多等多久，单位秒。"),
+    "job_start_timeout": (
+        "启动时限", "从连上控制器到登记完成最多多久，单位秒。"),
+    "job_ping_interval": (
+        "保活间隔", "作业多久发一次保活，单位秒。"),
+    "job_idle_timeout": (
+        "空闲断开", "控制连接多久没有收发就断开，单位秒。"),
+    "job_max_connections": (
+        "连接总数上限", "控制连接同时最多开多少条。"),
     "max_sessions_per_user": (
         "每人最多会话", "占着位置的都算，排队中的也算。"),
     "max_connections_per_user": (
@@ -432,27 +503,35 @@ class App(object):
     def setting_rows(self):
         """设置页的扁平行：分组标题 + 可编辑项。选中只停在可编辑项上。
 
+        非首组之前插一条分隔行，帮助扫读时看清这里是另一部分。
         表里没列到的键补在「其他」下面：界面漏一个键的后果是它永远改不了，
         而那与"这个键不存在"在屏幕上分不开。
         """
         by_key = {}
         for g in (self.config or {}).get("globals") or []:
             by_key[g.get("key")] = g
-        rows = []
+        blocks = []
         seen = set()
         for group, keys in SITE_GROUPS:
-            rows.append(("group", group, None))
+            items = []
             for key in keys:
                 g = by_key.get(key)
                 if g is not None:
-                    rows.append(("item", key, g))
+                    items.append(("item", key, g))
                     seen.add(key)
+            if items:
+                blocks.append((group, items))
         rest = [g for g in (self.config or {}).get("globals") or []
                 if g.get("key") not in seen]
         if rest:
-            rows.append(("group", "其他", None))
-            for g in rest:
-                rows.append(("item", g.get("key"), g))
+            blocks.append(("其他", [("item", g.get("key"), g)
+                                    for g in rest]))
+        rows = []
+        for i, (group, items) in enumerate(blocks):
+            if i:
+                rows.append(("sep", "", None))
+            rows.append(("group", group, None))
+            rows.extend(items)
         return rows
 
     def setting_value(self, meta):
@@ -1071,11 +1150,15 @@ class App(object):
             self.setting_sel = 0
         sel = self.setting_sel
         start = max(0, min(sel - room + 1, len(rows) - room))
-        name_w, val_w = (16, 24) if lw >= 56 else (
-            (14, 18) if lw >= 40 else (10, 12))
+        labels = [site_label(k)[0] for kind, k, _m in rows
+                  if kind == "item"]
+        name_w, val_w = config_columns(labels, max(4, lw - 1))
         for i in range(start, min(len(rows), start + room)):
             kind, key, meta = rows[i]
             y = body + (i - start)
+            if kind == "sep":
+                self.rule(y, lw)
+                continue
             if kind == "group":
                 self._line_at(y, self.ox, " " + key, lw,
                               self.attr(C_DIM, curses.A_BOLD))
@@ -1083,8 +1166,8 @@ class App(object):
             tail = "*" if self.dirty("site", key) else (
                 "缺省" if meta.get("raw") is None else "")
             val = self.setting_value(meta) or "（空）"
-            line = "%s%s  %s" % (pad(site_label(key)[0], name_w),
-                                 pad(val, val_w), tail)
+            line = config_line(site_label(key)[0], val, tail,
+                               name_w, val_w)
             attr = self.sel_attr() if i == sel else 0
             # 选中的那一行一直铺到右边，与说明块连成一块亮区。
             width = (w - 1) if (i == sel and w >= 96) else lw
@@ -1119,16 +1202,16 @@ class App(object):
             self.plugin_sel = 0
         sel = self.plugin_sel
         start = max(0, min(sel - room + 1, len(keys) - room))
-        name_w, val_w = (16, 24) if lw >= 56 else (
-            (14, 18) if lw >= 40 else (10, 12))
+        labels = [plugin_label(m.get("key"))[0] for m in keys]
+        name_w, val_w = config_columns(labels, max(4, lw - 1))
         for j in range(start, min(len(keys), start + room)):
             meta = keys[j]
             tail = "*" if self.dirty("plugin", p.get("id"),
                                      meta.get("key")) else (
                 "缺省" if meta.get("raw") is None else "")
             val = self.plugin_value(p, meta) or "（空）"
-            line = "%s%s  %s" % (pad(plugin_label(meta.get("key"))[0], name_w),
-                                 pad(val, val_w), tail)
+            line = config_line(plugin_label(meta.get("key"))[0], val,
+                               tail, name_w, val_w)
             attr = self.sel_attr() if j == sel else 0
             width = (w - 1) if (j == sel and w >= 96) else lw
             self._line_at(y0 + (j - start), self.ox, " " + line, width, attr)
