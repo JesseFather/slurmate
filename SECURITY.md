@@ -80,7 +80,7 @@ UID 区分，而本机进程访问本机 IP 走的是 `lo`，通常被放行。
   （`cluster/slurmate-sessiond.service`）
 
 这一层不依赖任何站点配置。共享存储通常是一个独立挂载点，而按路径设的只读
-盖不盖得住子挂载要实测 —— `tools/check-cluster.sh` 第 8 节会在一个真实用户的
+盖不盖得住子挂载要实测 —— `tools/check-cluster.sh` 第 7 节会在一个真实用户的
 家目录里试写一次，写完立刻删。
 
 ### 会话文件的读取做了一整套硬校验
@@ -113,8 +113,8 @@ UID 区分，而本机进程访问本机 IP 走的是 `lo`，通常被放行。
 
 ### 部署脚本只增不改
 
-`cluster/install-base.sh` 不碰任何不属于本系统的 nft 表、服务、锁目录、站点的 sshd 配置
-与 sudoers 条目，并且绝不执行 `nft flush ruleset`、绝不 reload 或 restart
+`cluster/install-base.sh` 不碰任何不属于本系统的 nft 表、服务、文件与 systemd
+单元，并且绝不执行 `nft flush ruleset`、绝不 reload 或 restart
 `nftables.service` —— 那会清掉整台机器上所有表的规则集，包括别人的。
 
 安装任何文件之前，先检查目标是否已存在且不属于本系统：是则中止，绝不覆盖。卸载

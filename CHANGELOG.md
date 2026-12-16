@@ -503,21 +503,14 @@ code-server 里正开着的对话会被当成「在别处还开着」—— 服�
 断言（提示页与插件页面同一块矩形，状态条与两条栏都露着）、
 `client/test/renderer.test.mjs`〈提示页只顶替插件那块页面：它自己不长出出口〉。
 
-### Fixed — 体检不再把「本来就没有的既有设施」报成问题，也不再认不得 `publickey`
+### Fixed — 体检不再认不得 `publickey`
 
-真机上报了两句：
+真机上报：「有 1 条活跃会话的 auth_mode 不是 password 也不是 none」。需要公钥的
+插件写进去的正是第三种值 `publickey`（`session_auth_mode`）。白名单从前只抄了密码
+那两种，于是每一条用公钥认证的会话都会被报成「认不得」。现在值域从三处取：列默认
+值、框架自己写的两个、以及插件规范里的 `auth_mode` 枚举。
 
-- 「现有的 inet codeserver 表不见了」。`install-base.sh` 把同一批设施叫作「可选
-  基线」，写着「别人的集群上没有这些是正常的」—— 一台只装了 Slurmate 的站点本来
-  就可能没有那张表。`existing` 仍照实报出来供人核对，但不再进 `problems`：它回答
-  的是既有系统现在长什么样，不是本系统坏了没有。
-- 「有 1 条活跃会话的 auth_mode 不是 password 也不是 none」。需要公钥的插件写进去
-  的正是第三种值 `publickey`（`session_auth_mode`）。白名单从前只抄了密码那两种，
-  于是每一条用公钥认证的会话都会被报成「认不得」。现在值域从三处取：列默认值、
-  框架自己写的两个、以及插件规范里的 `auth_mode` 枚举。
-
-**判据**：`cluster/test-sessiond-logic.py` 29.14 那两条（`publickey` 不算问题；
-两张基线表都不在时 `problems` 为空，而 `existing` 记着 `false`）。
+**判据**：`cluster/test-sessiond-logic.py` 29.14 那一条（`publickey` 不算问题）。
 
 ### Fixed — 握手超时之后说得清是哪一半卡住了
 
@@ -901,9 +894,8 @@ shebang 与 `#SBATCH`、有 `start_<短名>`、其余函数带 `_<短名>_` 前�
 `require`）。
 
 仓库正文里不再出现任何插件层面的名称：文档、源码注释、帮助文案、夹具里的示例名与
-按插件写死的分支说明，全部改成机制语言。真实的 OpenSSH `sshd` 保持原样 —— 它指的
-是集群自己的 SSH 服务，与本项目装什么插件无关。站点自身已有的组件（`inet codeserver`
-表、`codeserver-guard` 那几条路径）也保持原名，它们是本系统之外的既有设施。
+按插件写死的分支说明，全部改成机制语言。真实的 OpenSSH `sshd` 保持原样，它指的是
+集群自己的 SSH 服务，与本项目装什么插件无关。
 记录类文档（本文件与 `docs/KNOWN-ISSUES.md`）原样保留。
 
 **判据**：客户端 782 条与集群 1459 条全绿；`git ls-files plugins/` 一个文件都没有。
@@ -1564,7 +1556,7 @@ code-server 合法地占着 55001 时，那一节会红在与被测行为无关�
 `--check` 跑完之后，同一个会话里退格键显示 `^H`，要重新登录才恢复
 （2026-10-19 真机）。
 
-`tools/check-cluster.sh` 第 8 节那条探针不读标准输入，现在把它的 stdin 接到
+`tools/check-cluster.sh` 第 7 节那条探针不读标准输入，现在把它的 stdin 接到
 `/dev/null`。`--pipe` 保留 —— 探针的输出要靠它接回 `$SANDBOX_OUT`。
 
 同一节里另有一条从未执行过的判据：`_no_rec="\$(find …)"` 存下的是一段字面

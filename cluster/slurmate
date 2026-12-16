@@ -2158,12 +2158,6 @@ def cmd_doctor(args):
     else:
         # 没有这一格的是旧守护进程。不能拿"它没报问题"当"没有问题"。
         print("  不变量检查         : ?（守护进程没有 problems 这一格，版本过低）")
-    ex = d.get("existing") or {}
-    print("  --- 现有系统（只读检查，本系统不碰它们）---")
-    print("    控制节点 inet codeserver 表 : %s"
-          % (ok if ex.get("codeserver_table") else bad))
-    print("    port-daemon DNAT 表        : %s"
-          % (ok if ex.get("portdaemon_table") else bad))
     # 检查要能真的失败：有问题、或者对面太旧而根本没检查，退出码都非零 ——
     #   脚本里那句 `&&` 才不会把"说不清"读成"通过"。
     return 0 if probs == [] else 1

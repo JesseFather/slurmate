@@ -1247,9 +1247,6 @@ def main():
     c = mod.Nft.comment_for(UID, 5712, 55017)
     check("comment 格式", c == "slurmate-sess-%d-5712-55017" % UID, c)
     check("comment 不含空格", " " not in c)
-    # 必须与现有系统的前缀不冲突（guard 用 cs-*，port-daemon 用 job-*）
-    check("不与 guard 的 cs- 前缀冲突", not c.startswith("cs-"))
-    check("不与 port-daemon 的 job- 前缀冲突", not c.startswith("job-"))
     # 正则能从 nft 输出里抠回来
     line = ('\t\tip daddr 192.0.2.11 tcp dport 55017 ct state new '
             'meta skuid != %d meta skuid != 0 drop comment "%s" # handle 7' % (UID, c))
@@ -11897,87 +11894,71 @@ exit 0
         def comment_for(self, uid, job_id, port, service_plugin=None, slot=0):
             return mod.Nft.comment_for(uid, job_id, port, service_plugin, slot=slot)
 
-    _doc_real_run_cmd = mod.run_cmd
-    mod.run_cmd = lambda argv, *a, **k: (0, "", "")
-    try:
-        _doc_sock = os.path.join(tmpdir, "doctor.sock")
-        with open(_doc_sock, "w"):
-            pass
-        dd = _mkd()
-        dd.nft = _DoctorNft()
-        dd.cfg.socket_path = _doc_sock
-        dd.last_tick_at = mod.now_ts()
-        _add(dd, "s-doc1", job_id="701", state=mod.ST_ENROLLED)
-        dd.store.update("s-doc1", node_ip="192.0.2.11", service_port=55001)
-        _doc_c = dd.nft.comment_for(UID, 701, 55001)
-        dd.nft.rules = {_doc_c: 1}
+    _doc_sock = os.path.join(tmpdir, "doctor.sock")
+    with open(_doc_sock, "w"):
+        pass
+    dd = _mkd()
+    dd.nft = _DoctorNft()
+    dd.cfg.socket_path = _doc_sock
+    dd.last_tick_at = mod.now_ts()
+    _add(dd, "s-doc1", job_id="701", state=mod.ST_ENROLLED)
+    dd.store.update("s-doc1", node_ip="192.0.2.11", service_port=55001)
+    _doc_c = dd.nft.comment_for(UID, 701, 55001)
+    dd.nft.rules = {_doc_c: 1}
 
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("一致时 problems 为空、checked 是一个正数"
-              "（没有 checked，「没有告警」就与「检查根本没跑」分不开）",
-              _dr.get("problems") == [] and isinstance(_dr.get("checked"), int)
-              and _dr.get("checked") > 0,
-              "doctor=%r" % (_dr,))
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    check("一致时 problems 为空、checked 是一个正数"
+          "（没有 checked，「没有告警」就与「检查根本没跑」分不开）",
+          _dr.get("problems") == [] and isinstance(_dr.get("checked"), int)
+          and _dr.get("checked") > 0,
+          "doctor=%r" % (_dr,))
 
-        # 数量仍是 1 对 1，而集合整个错开 —— 这是"数数量"判据的盲区。
-        dd.nft.rules = {dd.nft.comment_for(UID, 799, 55001): 1}
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        _keys = [p.get("key") for p in (_dr.get("problems") or [])]
-        check("规则数与会话数相等、而集合错开时，两个方向各报一条"
-              "（数量相等不是不变量）",
-              _dr.get("rules_count") == _dr.get("active_sessions") == 1
-              and "rule_missing" in _keys and "rule_orphan" in _keys,
-              "doctor=%r" % (_dr,))
+    # 数量仍是 1 对 1，而集合整个错开 —— 这是"数数量"判据的盲区。
+    dd.nft.rules = {dd.nft.comment_for(UID, 799, 55001): 1}
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    _keys = [p.get("key") for p in (_dr.get("problems") or [])]
+    check("规则数与会话数相等、而集合错开时，两个方向各报一条"
+          "（数量相等不是不变量）",
+          _dr.get("rules_count") == _dr.get("active_sessions") == 1
+          and "rule_missing" in _keys and "rule_orphan" in _keys,
+          "doctor=%r" % (_dr,))
 
-        # 一条 `slurmate-sess-` 开头却拆不开的规则：`session_rules()` 收不到它，
-        #   所以只有全量列举这一路看得见。
-        dd.nft.rules = {_doc_c: 1, "slurmate-sess-这不是数字": 2}
-        check("前提：拆不开的那条规则真的不在 `session_rules()` 里"
-              "（否则下一条测的是一条看得见的规则）",
-              "slurmate-sess-这不是数字" not in dd.nft.session_rules(),
-              str(sorted(dd.nft.session_rules())))
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        _keys = [p.get("key") for p in (_dr.get("problems") or [])]
-        check("而从全量列举里能认出它、并报成 rule_unparsable",
-              "rule_unparsable" in _keys, "doctor=%r" % (_dr,))
+    # 一条 `slurmate-sess-` 开头却拆不开的规则：`session_rules()` 收不到它，
+    #   所以只有全量列举这一路看得见。
+    dd.nft.rules = {_doc_c: 1, "slurmate-sess-这不是数字": 2}
+    check("前提：拆不开的那条规则真的不在 `session_rules()` 里"
+          "（否则下一条测的是一条看得见的规则）",
+          "slurmate-sess-这不是数字" not in dd.nft.session_rules(),
+          str(sorted(dd.nft.session_rules())))
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    _keys = [p.get("key") for p in (_dr.get("problems") or [])]
+    check("而从全量列举里能认出它、并报成 rule_unparsable",
+          "rule_unparsable" in _keys, "doctor=%r" % (_dr,))
 
-        # 口令那一格：none 是显式宽松，不是问题；认不得的值才是。
-        dd.nft.rules = {_doc_c: 1}
-        dd.store.update("s-doc1", auth_mode="none")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("`auth_mode = none` 不算问题，但要说出来（报条数）",
-              (_dr.get("problems") or []) == []
-              and _dr.get("auth_mode_none") == 1, "doctor=%r" % (_dr,))
-        dd.store.update("s-doc1", auth_mode="nonsense")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        _keys = [p.get("key") for p in (_dr.get("problems") or [])]
-        check("认不得的 auth_mode 报一条（它既不是 password 也不是 none）",
-              "auth_mode_unknown" in _keys, "doctor=%r" % (_dr,))
-        dd.store.update("s-doc1", auth_mode="password")
+    # 口令那一格：none 是显式宽松，不是问题；认不得的值才是。
+    dd.nft.rules = {_doc_c: 1}
+    dd.store.update("s-doc1", auth_mode="none")
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    check("`auth_mode = none` 不算问题，但要说出来（报条数）",
+          (_dr.get("problems") or []) == []
+          and _dr.get("auth_mode_none") == 1, "doctor=%r" % (_dr,))
+    dd.store.update("s-doc1", auth_mode="nonsense")
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    _keys = [p.get("key") for p in (_dr.get("problems") or [])]
+    check("认不得的 auth_mode 报一条（它既不是 password 也不是 none）",
+          "auth_mode_unknown" in _keys, "doctor=%r" % (_dr,))
+    dd.store.update("s-doc1", auth_mode="password")
 
-        # 公钥认证是框架自己写的第三种值（`session_auth_mode`：需要公钥的插件
-        #   → `publickey`）。少了它，code-server 这一类插件的每一条活跃会话都会
-        #   被体检报成「认不得」—— 而那个值本来就是本系统写进去的
-        #   （2026-11-02 真机报的正是这个）。
-        dd.store.update("s-doc1", auth_mode="publickey")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("`auth_mode = publickey` 不算问题（框架自己写的值，不是认不得）",
-              (_dr.get("problems") or []) == [], "doctor=%r" % (_dr,))
-        dd.store.update("s-doc1", auth_mode="password")
+    # 公钥认证是框架自己写的第三种值（`session_auth_mode`：需要公钥的插件
+    #   → `publickey`）。少了它，code-server 这一类插件的每一条活跃会话都会
+    #   被体检报成「认不得」—— 而那个值本来就是本系统写进去的
+    #   （2026-11-02 真机报的正是这个）。
+    dd.store.update("s-doc1", auth_mode="publickey")
+    _dr = (dd.op_doctor(UID) or {}).get("data") or {}
+    check("`auth_mode = publickey` 不算问题（框架自己写的值，不是认不得）",
+          (_dr.get("problems") or []) == [], "doctor=%r" % (_dr,))
+    dd.store.update("s-doc1", auth_mode="password")
 
-        # 既有系统那两张表是可选基线：`install-base.sh` 明确写着「别人的集群上
-        #   没有这些是正常的」。体检把它们的不在报成问题，等于把站点的部署选择
-        #   当成故障（2026-11-02 真机：只装了 Slurmate 的站点被报
-        #   「现有的 inet codeserver 表不见了」）。
-        mod.run_cmd = lambda argv, *a, **k: (1, "", "")
-        _dr = (dd.op_doctor(UID) or {}).get("data") or {}
-        check("既有基线那两张表都不在时，体检不报问题（它们是事实，不是不变量）",
-              (_dr.get("problems") or []) == []
-              and (_dr.get("existing") or {}).get("codeserver_table") is False,
-              "doctor=%r" % (_dr,))
-        mod.run_cmd = lambda argv, *a, **k: (0, "", "")
-    finally:
-        mod.run_cmd = _doc_real_run_cmd
 
     # ══ 30. 释放那条路要能说实话（v0.9 阶段 4：账本 F12 / F13）══════════════
     #

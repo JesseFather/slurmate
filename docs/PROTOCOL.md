@@ -1683,8 +1683,7 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
  "version": "0.37", "last_tick_at": 1790301794,
  "tick_age_seconds": 2, "last_tick_error": null,
  "auth_mode_none": 0,
- "checked": 14, "problems": [],
- "existing": {"codeserver_table": true, "portdaemon_table": true}}
+ "checked": 14, "problems": []}
 ```
 
 `problems` 是体检的结论。空数组 = 检查过、没有发现；每一项是
@@ -1713,10 +1712,6 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 
 `consistent` = 规则集合 == 活跃 claim 集合，两个方向都比。数量相等而集合不等
 同样是问题（见 `rule_missing` / `rule_orphan`）。
-
-`existing` 是非侵入式体检：只读地看一眼既有系统还在不在，本系统绝不碰它们。
-它只报事实，不参与 `problems`：站点的既有设施本来就没有是正常的，「没有」不等于
-「本系统坏了」（`install-base.sh` 把同一批设施叫作「可选基线」）。
 
 `auth_mode_none` 是活跃会话里关闭了口令的条数。`none` 是站点显式配的宽松模式，
 不算问题，但体检要说出来。

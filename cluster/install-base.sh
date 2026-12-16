@@ -43,8 +43,8 @@
 #
 #  设计原则：只增不改，绝不影响集群上已有的任何功能
 #  ──────────────────────────────────────────────
-#  1. 只增不改：不碰任何不属于本系统的 nft 表、服务、锁目录、sshd 配置与
-#     sudoers 条目。Slurmate 只创建自己的 `inet slurmate` 表与自己的 systemd 单元。
+#  1. 只增不改：不碰任何不属于本系统的 nft 表、服务、文件与 systemd 单元。
+#     Slurmate 只创建自己的 `inet slurmate` 表、自己的文件与自己的 systemd 单元。
 #  2. 绝不执行 `nft flush ruleset`，绝不 reload/restart nftables.service
 #     —— 那会清掉整台机器上所有表的规则集，包括别人的。
 #  3. 部署前后各取一次 nftables 规则集【结构化】快照，剥掉本系统新增的
@@ -69,7 +69,6 @@
 #    sudo bash install-base.sh --no-restart        # 装完不重启服务（演练/脚本用）
 #    sudo bash install-base.sh --uninstall --purge-state
 #    sudo bash install-base.sh --uninstall --force  # 会话停不干净时仍继续
-#    sudo bash install-base.sh --require-baseline  # 前置基线缺失即中止（见下）
 #    sudo bash install-base.sh --rollback <目录>   # 收尾一次没有走完的部署
 #
 #  卸载也可以不依赖安装包：装好之后用 `sudo slurmate-uninstall`
@@ -100,12 +99,6 @@
 #    包是构建产物（作者在他机器上 `packer build` 出来的 `<id>.splug`），
 #      不进 git；本脚本与安装器永不打包，服务器上从头到尾没有源码树。
 #    一个插件都没有是合法状态：基座照常起，会话照常能查能停。
-#
-#  关于 --require-baseline
-#  ─────────────────────
-#  本脚本最初是为「一台已经跑着别的端口管理方案的登录节点」写的，因此会检查
-#  若干前置设施是否存在。在别人的集群上这些设施通常不存在，所以默认只
-#  警告、继续部署。若你需要"前置条件不满足就绝不继续"的严格语义，加这个开关。
 #
 # ==============================================================================
 
@@ -155,7 +148,6 @@ NFT="$(command -v nft || echo /sbin/nft)"
 
 # ─── 参数 ────────────────────────────────────────────────────────────────────
 MODE="install"
-REQUIRE_BASELINE=0
 DRYRUN=0
 PURGE=0
 FORCE=0
@@ -171,9 +163,7 @@ while [[ $# -gt 0 ]]; do
         --uninstall)         MODE="uninstall" ;;
         --dry-run)           DRYRUN=1 ;;
         --no-restart)        NORESTART=1 ;;
-        --require-baseline)  REQUIRE_BASELINE=1 ;;
         # 只有卸载读它：会话停不干净时仍然继续。
-        #   别处仍然是空操作（基线不完整时默认就继续），旧命令行照旧能跑。
         --force)             FORCE=1 ;;
         --purge-state)       PURGE=1 ;;
         --rollback)
@@ -933,7 +923,7 @@ fi
 # ==============================================================================
 #  卸载：放在最前面，且只要求 root
 # ==============================================================================
-#  卸载不做预检 —— 不能因为基线不完整、源文件缺失、配置损坏而拦不住。
+#  卸载不做预检：源文件缺失、配置损坏都不该拦住它。
 #  唯一会拦它的是一件事：还有会话停不下来。那一格默认拒绝（先停会话、再删
 #    ACL 是安全顺序），`--force` 是保证它能走完的那一格。
 #  它也是一次事务：删每一样之前先写撤销记录；中途失败按日志恢复。
@@ -1130,7 +1120,7 @@ src_hash_all() {
 # 脚本会据此宣称"比对器可信" —— 判定能力已经被削弱，报告却更绿了。
 # 所以这里既解析真实项数（打印出来，不再写死一个会过期的数字），又断言项数
 # 不低于下限：少一项就拒绝部署。下限与比对器一起维护，改动比对器时同步更新。
-COMPARATOR_MIN_TESTS=23
+COMPARATOR_MIN_TESTS=19
 SELFTEST_COUNT=""
 comparator_selftest() {
     local script="$1" out n
@@ -1424,31 +1414,6 @@ esac
 #    这一条刻意不是 `validate()` 的硬错误：控制器抖一下不该让整个站点起
 #      不来（那连"停掉正在跑的会话"都做不到）。所以 `--check` 只是打印它，
 #      退出码不受影响 —— 部署照常继续。
-
-# ── 可选基线检查：本系统最初部署环境的其余端口管理设施 ──
-# Slurmate 不依赖它们（独立的 nft 表、独立的端口区间、独立的服务），
-# 别人的集群上没有这些是正常的，所以默认只提示、不中止。
-# 若你的场景是"我确认这台机器上就应该有它们，缺了说明我搞错了机器"，
-# 加 --require-baseline 把警告升级为中止。
-BASE_MISSING=()
-"$NFT" list table inet codeserver >/dev/null 2>&1 || BASE_MISSING+=("nft 表 inet codeserver")
-"$NFT" list table ip port-daemon  >/dev/null 2>&1 || BASE_MISSING+=("nft 表 ip port-daemon")
-[[ -x /usr/local/bin/codeserver-nft-helper ]]     || BASE_MISSING+=("codeserver-nft-helper")
-[[ -d /tmp/codeserver-ports ]]                   || BASE_MISSING+=("锁目录 /tmp/codeserver-ports")
-for s in port-daemon port-query codeserver-port-cleanup; do
-    systemctl is-active --quiet "$s" 2>/dev/null || BASE_MISSING+=("服务 $s 未运行")
-done
-if [[ ${#BASE_MISSING[@]} -gt 0 ]]; then
-    for m in "${BASE_MISSING[@]}"; do
-        warn "可选设施不在位：$m"
-    done
-    if [[ "$REQUIRE_BASELINE" -eq 1 ]]; then
-        die "基线不完整，且指定了 --require-baseline。去掉该开关可继续部署。"
-    fi
-    info "以上是旧端口管理设施（code-server 端口管理、port-daemon 等），不是 Slurmate 插件；均与 Slurmate 零耦合，继续部署。"
-else
-    ok "可选基线完整"
-fi
 
 info "本次工作目录：${WORK_DIR}"
 
@@ -1811,69 +1776,6 @@ else
     warn "无法保存 nftables 规则集快照，非干扰比对将降级"
 fi
 
-# 需要证明"未被改动"的【外部】文件（本系统之外、但部署可能会碰到的）。
-# 只在这里定义一次 —— 早期版本在"部署前记录"和"部署后比对"两处各抄了一份，
-# 改一处漏一处就会让比对的两侧根本不是同一组文件。
-FOREIGN_FILES=(
-    /usr/local/bin/codeserver-nft-helper
-    /usr/local/bin/codeserver-guard
-    /usr/local/bin/my-port
-    /usr/local/sbin/user-session-cleanup
-    /etc/ssh/sshd_config
-    /etc/ssh/sshd_config.d/99-codeserver-guard.conf
-    /etc/sudoers.d/codeserver-guard
-    /etc/systemd/system/user@.service.d/cleanup.conf
-    /etc/port-daemon.conf
-)
-
-# 外部文件的哈希
-# 注意：早期版本写成 `[[ -e ]] && sha256sum | awk || echo MISSING`。
-# 由于 && / || 同优先级左结合，sha256sum 失败时也会输出 MISSING，
-# 而部署前后两份都是 MISSING → diff 相等 → 打印"哈希全部未变"（假绿）。
-# 现在把失败显式区分出来，由调用方 grep 产物文件里的 HASHFAIL 判定。
-#
-# MISSING 还藏着第二重假绿：在别人的集群上这几个文件【全都不存在】，
-# 前后都是 MISSING，diff 同样相等 —— 于是打印"哈希全部未变"，
-# 而实际一个字节都没比。所以比对时必须把"不存在"单独计数、显式声明
-# 它未参与校验（见 5.2）。
-hash_of() {
-    if [[ ! -e "$1" ]]; then
-        printf 'MISSING'
-        return
-    fi
-    local h
-    h="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')"
-    if [[ -z "$h" ]]; then
-        # 注意：这个函数是在 $( ) 里被调用的，子 shell 里设置的变量传不回来。
-        # 所以失败只体现在【输出内容】上，由调用方 grep 产物文件来判定。
-        printf 'HASHFAIL'
-        return
-    fi
-    printf '%s' "$h"
-}
-for f in "${FOREIGN_FILES[@]}"; do
-    printf '%s  %s\n' "$(hash_of "$f")" "$f"
-done > "${WORK_DIR}/hashes-before.txt"
-ok "已保存外部文件哈希（$(wc -l < "${WORK_DIR}/hashes-before.txt") 项）"
-
-# 锁目录内容
-ls -A /tmp/codeserver-ports 2>/dev/null | sort > "${WORK_DIR}/locks-before.txt" || : > "${WORK_DIR}/locks-before.txt"
-ok "已保存锁目录清单（$(wc -l < "${WORK_DIR}/locks-before.txt") 项）"
-
-# 需要确认"部署后仍在运行"的邻居服务名单。
-# 这些是本系统最初部署环境里的其余端口管理服务 —— 在别的集群上它们通常
-# 不存在。所以 5.5 是按【部署前的实际状态】比对的：之前就不在运行的，
-# 不做任何要求。否则在干净集群上会对着三个不存在的服务狂报 FAIL。
-NEIGHBOR_SERVICES=(port-daemon port-query codeserver-port-cleanup)
-
-# 现有服务状态
-{
-    for s in "${NEIGHBOR_SERVICES[@]}" nftables; do
-        printf '%s=%s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || echo unknown)"
-    done
-} > "${WORK_DIR}/services-before.txt"
-ok "已保存服务状态"
-
 if [[ "$MODE" == "check" ]]; then
     step "只体检模式（--check）：不做任何安装"
     info "源文件与目标位置检查通过。"
@@ -2227,13 +2129,6 @@ case "$RULESET_VERDICT" in
     SAME)
         ok "nftables 规则集除新增的 inet slurmate 表外完全一致"
         ;;
-    DYNAMIC)
-        warn "nftables 规则集有差异，但仅涉及【已知会随用户作业流动】的规则："
-        printf '%s\n' "$RULESET_OUT" | tail -n +2 | sed 's/^/        /' >&2
-        warn "  即部署这几秒内恰有用户启停编辑器（cs-*）或提交带端口"
-        warn "  转发的作业（job-*）。本系统不会产生这两类 comment，可以放行。"
-        warn "  若想拿到完全干净的 SAME，可在业务空闲时重跑 --check 复核。"
-        ;;
     ALIEN)
         bad "nftables 规则集出现了【本系统不应造成】的差异："
         printf '%s\n' "$RULESET_OUT" | tail -n +2 | sed 's/^/        /' >&2
@@ -2257,66 +2152,7 @@ case "$RULESET_VERDICT" in
         ;;
 esac
 
-# ── 5.2 外部文件哈希未变 ──
-for f in "${FOREIGN_FILES[@]}"; do
-    printf '%s  %s\n' "$(hash_of "$f")" "$f"
-done > "${WORK_DIR}/hashes-after.txt"
-
-if grep -q 'HASHFAIL' "${WORK_DIR}/hashes-after.txt" 2>/dev/null; then
-    bad "有文件哈希计算失败（见上面的 HASHFAIL），【无法】证明现有文件未被改动"
-    grep 'HASHFAIL' "${WORK_DIR}/hashes-after.txt" | sed 's/^/        /' >&2
-elif diff -q "${WORK_DIR}/hashes-before.txt" "${WORK_DIR}/hashes-after.txt" >/dev/null; then
-    # "两份相等"有两种截然不同的含义：真的都没变，或者【本来就不存在】。
-    # 后者什么都没证明。分开报告，别让"没有可比的东西"冒充成"一切正常"。
-    n_total="$(wc -l < "${WORK_DIR}/hashes-after.txt")"
-    n_absent="$(grep -c '^MISSING' "${WORK_DIR}/hashes-after.txt" || true)"
-    n_compared=$(( n_total - n_absent ))
-    if (( n_compared == 0 )); then
-        info "外部文件全部不存在（${n_total} 项），本项【未参与校验】，不代表它们未被改动"
-    else
-        ok "外部文件哈希未变（实际比对 ${n_compared} 项，另有 ${n_absent} 项本就不存在）"
-    fi
-else
-    bad "现有文件发生变化："
-    diff "${WORK_DIR}/hashes-before.txt" "${WORK_DIR}/hashes-after.txt" | sed 's/^/        /' >&2
-fi
-
-# ── 5.3 锁目录内容未变（并发用户活动会影响它，故只警告） ──
-ls -A /tmp/codeserver-ports 2>/dev/null | sort > "${WORK_DIR}/locks-after.txt" || : > "${WORK_DIR}/locks-after.txt"
-if diff -q "${WORK_DIR}/locks-before.txt" "${WORK_DIR}/locks-after.txt" >/dev/null; then
-    ok "codeserver 锁目录内容未变"
-else
-    warn "锁目录有变化（通常是并发用户启停了编辑器，非本系统所致）："
-    diff "${WORK_DIR}/locks-before.txt" "${WORK_DIR}/locks-after.txt" | sed 's/^/        /' >&2
-fi
-
-# ── 5.4 sshd 配置语法 ──
-if ! command -v sshd >/dev/null 2>&1; then
-    warn "未找到 sshd 命令，跳过语法检查（本系统确实未修改 sshd 配置）"
-elif sshd -t 2>/dev/null; then
-    ok "sshd 配置语法正常"
-else
-    bad "sshd 配置语法异常（本系统未修改 sshd，请立即排查）"
-fi
-
-# ── 5.5 部署前在运行的邻居服务仍在运行 ──
-# 只在"部署前就是 active"时才要求它现在仍 active。之前就没在跑的
-# （包括根本不存在这个服务的情况）不产生任何结论 —— 也就不会误报。
-n_svc_checked=0
-for s in "${NEIGHBOR_SERVICES[@]}"; do
-    grep -qx "${s}=active" "${WORK_DIR}/services-before.txt" 2>/dev/null || continue
-    n_svc_checked=$(( n_svc_checked + 1 ))
-    if systemctl is-active --quiet "$s" 2>/dev/null; then
-        ok "部署前在运行的服务 $s 仍在运行"
-    else
-        bad "服务 $s 在部署前是 active，现在不是了！请检查：journalctl -u $s -n 50"
-    fi
-done
-if (( n_svc_checked == 0 )); then
-    info "部署前没有本名单中的服务在运行，本项无对象可查（不是失败）"
-fi
-
-# ── 5.6 Slurmate 自身功能自检 ──
+# ── 5.2 Slurmate 自身功能自检 ──
 if systemctl is-active --quiet "$SERVICE"; then
     ok "slurmate-sessiond 运行中"
 else

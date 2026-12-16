@@ -126,9 +126,9 @@ fi
 echo "  --- /etc/selinux/config ---"
 run grep -E '^[[:space:]]*SELINUX' /etc/selinux/config | sed 's/^/    /'
 
-echo "  --- 本机自定义策略模块（找 slurmate / codeserver 相关）---"
+echo "  --- 本机自定义策略模块（找 slurmate 相关）---"
 if command -v semodule >/dev/null 2>&1; then
-    MODS="$(run semodule -l | awk '{print $1}' | grep -iE 'slurmate|codeserver|port' || true)"
+    MODS="$(run semodule -l | awk '{print $1}' | grep -iE 'slurmate' || true)"
     [[ -n "$MODS" ]] && echo "$MODS" | sed 's/^/    /' || echo "    （无相关模块）"
 else
     echo "    semodule 不可用"
@@ -161,7 +161,7 @@ else
 fi
 
 # ==============================================================================
-sec "防火墙 / nftables 管理方式（RHEL 9 默认 firewalld，PORT-DAEMON 却依赖 nftables.service）"
+sec "防火墙 / nftables 管理方式（RHEL 9 默认 firewalld；Slurmate 使用 nftables）"
 # ==============================================================================
 for s in firewalld nftables iptables; do
     a="$(systemctl is-active "$s" 2>/dev/null | head -n1)"; a="${a:-n/a}"
@@ -175,7 +175,7 @@ if systemctl cat nftables.service >/dev/null 2>&1; then
     echo "    --- ExecStart / ExecStop / ExecReload ---"
     systemctl cat nftables.service 2>/dev/null | grep -E '^(ExecStart|ExecStop|ExecReload|Type)' | sed 's/^/    /'
 else
-    r FAIL "nftables.service 不存在，port-daemon 的 BindsTo 依赖会失败（但它现在在跑，需查明原因）"
+    r FAIL "nftables.service 不存在（Slurmate 的单元声明了 PartOf=nftables.service，需查明原因）"
 fi
 
 echo "  --- /etc/nftables.conf（RHEL9 实际用的是 /etc/sysconfig/nftables.conf）---"
@@ -248,46 +248,6 @@ if nft list ruleset > "$SNAP_DIR/nft-ruleset.before" 2>/dev/null; then
 else
     r FAIL "无法保存 nft 规则快照"
 fi
-
-# ==============================================================================
-sec "现有三件套是否在运行（旧端口管理设施，与 Slurmate 插件无关；新系统必须与它们零耦合）"
-# ==============================================================================
-echo "  --- nft 表 ---"
-for t in "inet codeserver" "ip port-daemon"; do
-    if nft list table $t >/dev/null 2>&1; then
-        n="$(nft list table $t 2>/dev/null | grep -c 'handle\|[0-9]' || echo '?')"
-        r PASS "表 $t 存在"
-    else
-        r FAIL "表 $t 不存在（基线不完整，或本机不是登录节点）"
-    fi
-done
-
-echo "  --- 文件 ---"
-for f in /usr/local/bin/codeserver-nft-helper \
-         /usr/local/bin/codeserver-guard \
-         /usr/local/bin/my-port \
-         /etc/ssh/sshd_config.d/99-codeserver-guard.conf \
-         /etc/sudoers.d/codeserver-guard \
-         /usr/local/sbin/user-session-cleanup; do
-    if [[ -e "$f" ]]; then r PASS "$f"; else r INFO "$f 不存在"; fi
-done
-
-echo "  --- 服务 ---"
-for s in port-daemon port-query codeserver-port-cleanup; do
-    a="$(systemctl is-active "$s" 2>/dev/null | head -n1)"; a="${a:-n/a}"
-    [[ "$a" == "active" ]] && r PASS "$s: active" || r WARN "$s: $a"
-done
-
-echo "  --- 锁目录 ---"
-if [[ -d /tmp/codeserver-ports ]]; then
-    r PASS "/tmp/codeserver-ports 存在，权限 $(stat -c '%a %U:%G' /tmp/codeserver-ports 2>/dev/null)"
-    r INFO "当前条目数: $(ls -A /tmp/codeserver-ports 2>/dev/null | wc -l)"
-else
-    r INFO "/tmp/codeserver-ports 不存在"
-fi
-
-echo "  --- inet codeserver output 链现状（Slurmate 绝不能碰这个表）---"
-nft list chain inet codeserver output 2>/dev/null | sed 's/^/    /' || echo "    （读取失败）"
 
 # ==============================================================================
 sec "Python（守护进程语言）"

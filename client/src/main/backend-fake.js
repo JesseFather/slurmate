@@ -2300,7 +2300,6 @@ class FakeBackend extends Backend {
       tick_age_seconds: 0,
       last_tick_error: null,
       port_range: [55001, 55999],
-      existing: { codeserver_table: true, portdaemon_table: true },
       // 假站点上没有一条会失败的不变量；`checked` 仍然要给，否则界面上
       //   "检查了 N 项"那一句会显示成 undefined。
       checked: 10,

@@ -29,10 +29,9 @@ slurmate-sessiond — Slurmate 会话守护进程
 4. 心跳判活、到期续期、孤儿释放、崩溃恢复。
 5. 通过 unix socket 为 slurmate CLI 提供 RPC（身份取自 SO_PEERCRED）。
 
-与现有系统零耦合
+与别的系统零耦合
 ----------------
-不碰 inet codeserver 表、ip port-daemon 表、/tmp/codeserver-ports、
-/usr/local/bin/codeserver-*、sshd 配置、sudoers、user@.service。
+不碰任何不属于本系统的 nft 表、服务、文件与 systemd 单元。
 独立表、独立端口区间（55001-55999）、独立状态目录、独立单元。
 
 为什么是 Python
@@ -641,7 +640,7 @@ class MountGuard(object):
     `ProtectSystem=strict` 把单元启动那一刻已经存在的挂载逐个挂成只读，而
     systemd.exec(5) 明写：按路径设的只读不延伸到后来出现的子挂载。于是
     autofs 一类的站点上，家目录树在单元跑起来之后才挂上，那个挂载点可写，
-    而 `tools/check-cluster.sh` 第 8 节只在启动那一刻量过一次。
+    而 `tools/check-cluster.sh` 第 7 节只在启动那一刻量过一次。
 
     它只报，不拦：一次误判就杀光所有会话，代价比这个洞本身大。基线取第一次
     读到的那一份（启动时那一次）；之后每轮复读，新出现的可写挂载每个路径只报
@@ -13010,17 +13009,6 @@ class Sessiond(object):
                                    else int(time.time() - self.last_tick_at))
         out["last_tick_error"] = self.last_tick_error
         out["port_range"] = [self.cfg.port_start, self.cfg.port_end]
-        # 非侵入式体检：现有三件套是否还在
-        # 用与 Nft 相同的路径解析，不要硬编码 /sbin/nft，
-        # 在只有 /usr/sbin/nft 的主机上会把生产的表误报成"不存在"，
-        # 那是一条把运维引向生产系统的假警报。
-        nftbin = self.nft.bin
-        out["existing"] = {
-            "codeserver_table": run_cmd([nftbin, "list", "table",
-                                         "inet", "codeserver"])[0] == 0,
-            "portdaemon_table": run_cmd([nftbin, "list", "table",
-                                         "ip", "port-daemon"])[0] == 0,
-        }
 
         problems = []
 
@@ -13044,14 +13032,6 @@ class Sessiond(object):
              "对账一次都还没有跑过")
         must(not out["last_tick_error"], "tick_error",
              "最近一次对账出错：%s" % (out["last_tick_error"] or ""))
-        # 既有系统那两张表是【环境事实】，不是本系统的不变量。
-        #   `install-base.sh` 把同一批设施叫作「可选基线」，写着「别人的集群上
-        #   没有这些是正常的」，默认只提示、不中止。这里把「本来就没有」报成
-        #   问题，等于把一个站点的部署选择当成故障（2026-11-02 真机：一台只装了
-        #   Slurmate 的站点被报「现有的 inet codeserver 表不见了」）。
-        #   `existing` 照旧报出来供人核对，但不进 problems —— 它回答的是
-        #   「既有系统现在长什么样」，不是「本系统坏了没有」。
-
         # 活跃 claim 的期望规则名。缺节点地址或端口的那些各自记一条 ——
         #   它们算作活跃，却拼不出一条该有的规则，那本身就是问题。
         expected = {}
