@@ -42,9 +42,11 @@ bash 无法 getsockopt(SO_PEERCRED)（身份认证的唯一可信来源），且
 """
 
 import argparse
+import contextlib
 import errno
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -56,6 +58,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import stat
 import struct
 import subprocess
@@ -69,14 +72,14 @@ import time
 #   第四处（package-lock）容易漏：`npm ci` 不比较 lock 里根那个
 #   version 字段，所以它可能停在旧值而没人发现。
 #   规则见下面「版本号：两套方案」。
-VERSION = "0.40"
+VERSION = "0.41"
 # 发布标识：这一份是哪一个预览版（或正式版）。`--version`、`daemon` 应答里那
 #   一格、审计与启动日志报它，站点包名也用它。形状是 `VERSION` 后面跟可选的
 #   `-<后缀>`；正式版没有后缀，那时它与 `VERSION` 逐字相同。
 #   它不是协议版本：`ping` 报的仍是 `VERSION`。rc 与正式版之间的协议
 #   完全一样，把它报成两个号会让客户端判成"对面不是我们的守护进程"。
 #   与 `cluster/slurmate` 的那一行必须相同，由 .github/workflows/checks.yml 断言。
-RELEASE = "0.40"
+RELEASE = "0.41-rc1"
 # 这一版在基线之上多支持的几样东西。客户端据此决定用不用新行为，而不是
 #   拿版本号猜 —— 后者在 0.y 期间连拦都不拦（见 docs/PROTOCOL.md〈三方〉）。
 # 缺省即基线：不在这一个列表里的，客户端必须按最老的行为处理。
@@ -2056,7 +2059,16 @@ SLURM_COMMANDS = ("sbatch", "scancel", "squeue", "scontrol", "sacctmgr",
 #   这些东西是插件的策略（有界面的插件声明的认证方式、中转站声明的可执行文件路径），
 #   不是站点的事实，所以它们各自住在那个插件的配置里，而不是在顶层排成一排。
 GLOBAL_KEYS = frozenset([
-    "range_start", "range_end", "reserved_ranges", "candidates_per_session",
+    "range_start", "range_end", "reserved_ranges",
+    # 过渡期保留的旧键：解析时警告，不再决定分配。
+    "candidates_per_session",
+    # 服务端口账本与控制连接。
+    "max_service_ports_per_session", "port_attempts",
+    "port_conflict_cooldown", "port_assign_timeout",
+    "job_listener_bind", "job_listener_port", "job_endpoints",
+    "job_tls_cert", "job_tls_key", "job_tls_ca",
+    "job_connect_timeout", "job_handshake_timeout", "job_start_timeout",
+    "job_ping_interval", "job_idle_timeout", "job_max_connections",
     # 每人最多几个会话。名字不是 v0.2 那个 `max_active_per_user`，
     # 合并之后它数的是「占着位置的」（排队中的也算），沿用旧名字会让这个名字说谎；
     # 而旧名字留在白名单外，正好让那条「老配置里的键会被明确拒绝」的用例
@@ -2124,8 +2136,26 @@ RELOAD_CLASS = {
     # ── 随时可热 ──────────────────────────────────────────────────────────
     # 缺省插件：只决定"以后不带 service_kind 的提交落到哪个插件上"。
     "default_plugin": RELOAD_HOT,
-    # 端口候选数：只影响下一次分配时给出去的那个候选列表。
+    # 旧端口候选数：过渡期只解析、不再影响分配。
     "candidates_per_session": RELOAD_HOT,
+    # 端口账本与作业启动参数：只影响此后的申请与提交，不动已建租约。
+    "max_service_ports_per_session": RELOAD_HOT,
+    "port_attempts": RELOAD_NOTICE,
+    "port_conflict_cooldown": RELOAD_NOTICE,
+    "port_assign_timeout": RELOAD_NOTICE,
+    "job_connect_timeout": RELOAD_HOT,
+    "job_handshake_timeout": RELOAD_HOT,
+    "job_start_timeout": RELOAD_HOT,
+    "job_ping_interval": RELOAD_HOT,
+    "job_idle_timeout": RELOAD_HOT,
+    "job_max_connections": RELOAD_HOT,
+    # 控制连接监听与证书：改了必须重启。
+    "job_listener_bind": RELOAD_COLD,
+    "job_listener_port": RELOAD_COLD,
+    "job_endpoints": RELOAD_COLD,
+    "job_tls_cert": RELOAD_COLD,
+    "job_tls_key": RELOAD_COLD,
+    "job_tls_ca": RELOAD_COLD,
     # 两个配额：只判新会话与新连接（见 validate() 里那两段）。已经开着的
     # 一个都不动，这正是"只影响从这一刻之后新发生的事"。
     "max_sessions_per_user": RELOAD_HOT,
@@ -5891,6 +5921,27 @@ def parse_reserved_ranges(spec):
     return out
 
 
+def parse_job_endpoints(spec):
+    """`"host:port,host:port"` → [(host, port), …]。空串返回空列表。"""
+    out = []
+    for item in (spec or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        host, sep, port_s = item.rpartition(":")
+        if not sep or not host:
+            raise ValueError("job_endpoints 的每一项应为 host:port 形式，得到: %r"
+                             % item)
+        try:
+            port = int(port_s)
+        except ValueError:
+            raise ValueError("job_endpoints 的端口必须是数字，得到: %r" % item)
+        if port < 1 or port > 65535:
+            raise ValueError("job_endpoints 的端口越界，得到: %r" % item)
+        out.append((host, port))
+    return out
+
+
 # ── 配置的编辑面（`--dump-config --json`）──────────────────────────────────
 #
 # 站点的 21 个通用键与每个插件那一份的键，摊成给 `slurmate config` 与终端
@@ -5906,6 +5957,22 @@ GLOBAL_DUMP_KEYS = (
     ("range_end", "port_end", "int"),
     ("reserved_ranges", "reserved_ranges", "ranges"),
     ("candidates_per_session", "candidates_per_session", "int"),
+    ("max_service_ports_per_session", "max_service_ports_per_session", "int"),
+    ("port_attempts", "port_attempts", "int"),
+    ("port_conflict_cooldown", "port_conflict_cooldown", "int"),
+    ("port_assign_timeout", "port_assign_timeout", "int"),
+    ("job_listener_bind", "job_listener_bind", "text"),
+    ("job_listener_port", "job_listener_port", "int"),
+    ("job_endpoints", "job_endpoints", "text"),
+    ("job_tls_cert", "job_tls_cert", "text"),
+    ("job_tls_key", "job_tls_key", "text"),
+    ("job_tls_ca", "job_tls_ca", "text"),
+    ("job_connect_timeout", "job_connect_timeout", "int"),
+    ("job_handshake_timeout", "job_handshake_timeout", "int"),
+    ("job_start_timeout", "job_start_timeout", "int"),
+    ("job_ping_interval", "job_ping_interval", "int"),
+    ("job_idle_timeout", "job_idle_timeout", "int"),
+    ("job_max_connections", "job_max_connections", "int"),
     ("max_sessions_per_user", "max_sessions_per_user", "int"),
     ("max_connections_per_user", "max_connections_per_user", "int"),
     ("max_rpc_per_second", "max_rpc_per_second", "int"),
@@ -6145,9 +6212,36 @@ class Config(object):
             return parse_byte_size(v, key) if v else default
 
         # ── 端口池 ──
-        self.port_start = getint("range_start", 55001)
-        self.port_end = getint("range_end", 55999)
+        self.port_start = getint("range_start", 61000)
+        self.port_end = getint("range_end", 65530)
+        # 过渡期旧键：保留属性供旧配置检查与警告使用，不再参与分配。
         self.candidates_per_session = getint("candidates_per_session", 6)
+        self.deprecated_warnings = []
+        if "candidates_per_session" in raw:
+            self.deprecated_warnings.append(
+                "配置里的 candidates_per_session 已弃用，不再决定分配；"
+                "服务端口由控制器按运行节点逐槽位分配。")
+        self.max_service_ports_per_session = getint(
+            "max_service_ports_per_session", 10)
+        self.port_attempts = getint("port_attempts", 6)
+        self.port_conflict_cooldown = getint("port_conflict_cooldown", 300)
+        self.port_assign_timeout = getint("port_assign_timeout", 60)
+        # ── 控制连接 ──
+        self.job_listener_bind = get("job_listener_bind", "0.0.0.0").strip()
+        self.job_listener_port = getint("job_listener_port", 6850)
+        self.job_endpoints = parse_job_endpoints(get("job_endpoints"))
+        self.job_tls_cert = get("job_tls_cert",
+                                "/etc/slurmate/tls/job-service.crt").strip()
+        self.job_tls_key = get("job_tls_key",
+                               "/etc/slurmate/tls/job-service.key").strip()
+        self.job_tls_ca = get("job_tls_ca",
+                              "/etc/slurmate/tls/job-service-ca.crt").strip()
+        self.job_connect_timeout = getint("job_connect_timeout", 10)
+        self.job_handshake_timeout = getint("job_handshake_timeout", 10)
+        self.job_start_timeout = getint("job_start_timeout", 120)
+        self.job_ping_interval = getint("job_ping_interval", 30)
+        self.job_idle_timeout = getint("job_idle_timeout", 180)
+        self.job_max_connections = getint("job_max_connections", 4096)
         # 需要避让的其他端口区间。若集群上还有别的端口管理系统（某些 guard /
         # DNAT 守护进程之类），把它们的区间写进配置，启动时会断言不交。
         # nftables 对同 hook 同 priority 的【跨表顺序不给保证】，只有"集合不交"
@@ -6350,12 +6444,45 @@ class Config(object):
             return []                       # 读不到（多半是权限），不当作错误
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+            meta_cols = {r[1] for r in conn.execute("PRAGMA table_info(meta)")}
+            version = None
+            if meta_cols:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if row is not None:
+                    try:
+                        version = int(row[0])
+                    except (TypeError, ValueError):
+                        version = -1
         except sqlite3.Error:
             return []
         finally:
             conn.close()
         if not cols:
             return []                       # 表还不存在，Store 会建
+        if version is None:
+            if cols == V1_SESSION_COLUMNS:
+                return []                   # 版本 1，Store 启动时自动迁移
+            required = _required_session_columns()
+            if cols == required:
+                return []
+            missing = sorted(required - cols)
+            extra = sorted(cols - required)
+            diff = []
+            if missing:
+                diff.append("少 %s" % "、".join(missing))
+            if extra:
+                diff.append("多 %s" % "、".join(extra))
+            return ["数据库 %s 没有版本标记，列集与 0.40 不一致（%s），"
+                    "超出自动迁移窗口。请先备份再删除该库重启：rm -f %s"
+                    % (self.db_path, "；".join(diff), self.db_path)]
+        if version < DB_SCHEMA_MIN_SUPPORTED or version > DB_SCHEMA_VERSION:
+            return ["数据库 %s 的 schema_version=%d 超出支持窗口 %d..%d，"
+                    "拒绝启动。请先备份再删除该库重启：rm -f %s"
+                    % (self.db_path, version, DB_SCHEMA_MIN_SUPPORTED,
+                       DB_SCHEMA_VERSION, self.db_path)]
+        if version == 1:
+            return []
         required = _required_session_columns()
         missing = sorted(required - cols)
         extra = sorted(cols - required)
@@ -6366,10 +6493,9 @@ class Config(object):
             diff.append("少 %s" % "、".join(missing))
         if extra:
             diff.append("多 %s" % "、".join(extra))
-        return ["数据库 %s 的 sessions 表与本版不一致（%s）。SQLite 不会改已存在的"
-                "表，而两种方向的错都只会在第一次用到时才炸成一个不提数据库的"
-                "「内部错误」。删掉它再启动即可，会话归属能从 nft 规则重建："
-                "rm -f %s" % (self.db_path, "；".join(diff), self.db_path)]
+        return ["数据库 %s 的 sessions 表与本版不一致（%s）。"
+                "请先备份再删除该库重启：rm -f %s"
+                % (self.db_path, "；".join(diff), self.db_path)]
 
     def validate(self):
         """启动时自检。任何一条不满足都拒绝启动，宁可不起，也不要带病运行。"""
@@ -6465,6 +6591,25 @@ class Config(object):
                               % (self.port_start, self.port_end, _a, _b))
         if self.port_end > 65535:
             errors.append("端口区间上界 %d 越界" % self.port_end)
+        if self.max_service_ports_per_session < 1:
+            errors.append("max_service_ports_per_session 必须 >= 1")
+        if self.port_attempts < 1:
+            errors.append("port_attempts 必须 >= 1")
+        if self.port_conflict_cooldown < 1:
+            errors.append("port_conflict_cooldown 必须 >= 1")
+        if self.port_assign_timeout < 1:
+            errors.append("port_assign_timeout 必须 >= 1")
+        if self.job_listener_port < 1 or self.job_listener_port > 65535:
+            errors.append("job_listener_port 越界: %d" % self.job_listener_port)
+        if not self.job_listener_bind:
+            errors.append("job_listener_bind 不能为空")
+        if not self.job_tls_cert or not self.job_tls_key or not self.job_tls_ca:
+            errors.append("job_tls_cert / job_tls_key / job_tls_ca 都不能为空")
+        for _name in ("job_connect_timeout", "job_handshake_timeout",
+                      "job_start_timeout", "job_ping_interval",
+                      "job_idle_timeout", "job_max_connections"):
+            if getattr(self, _name) < 1:
+                errors.append("%s 必须 >= 1" % _name)
         # 阈值关系。这几个现在是代码常量，正常情况下恒成立，留着是因为
         # "恒成立"这句话本身该由机器来断言，而不是由读代码的人来相信。
         if self.job_missing_confirm_ticks < 1:
@@ -6522,22 +6667,27 @@ class Config(object):
 #  数据库
 # ==============================================================================
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS sessions (
+DB_SCHEMA_VERSION = 2
+# 支持窗口内的最老版本。当前只有版本 1 与版本 2；今后每加一版把这里向前推。
+DB_SCHEMA_MIN_SUPPORTED = 1
+
+# 版本 1（0.40）的 sessions 列集。没有 meta 表时用它辨认是不是可迁移的版本 1。
+V1_SESSION_COLUMNS = frozenset((
+    "session_id", "uid", "user", "partition", "account", "cpus", "mem",
+    "gres", "requested_time", "job_id", "state", "node", "node_ip",
+    "service_port", "candidates", "auth_mode", "service_kind",
+    "service_plugin", "created_at", "submitted_at", "enrolled_at",
+    "ended_at", "last_hb_socket", "keeper", "file_inode", "file_ctime",
+    "job_started_at", "renew_count", "renew_last_at", "trust", "note",
+    "final_state",
+))
+
+
+def _sessions_table_sql(name, if_not_exists=True):
+    return """CREATE TABLE %s%s (
     session_id      TEXT PRIMARY KEY,
     uid             INTEGER NOT NULL,
     user            TEXT NOT NULL,
-    -- v0.2 删掉了 purpose 列（「用途」这一层没有了）。已存在的旧库不会被
-    -- `CREATE TABLE IF NOT EXISTS` 改动，而那一列是 NOT NULL，所以启动时会
-    -- 明确拒绝（见 Config._db_schema_errors），而不是等第一次提交时炸成内部错误。
-    --
-    -- partition 存的是【交给 -p 的那个串】，它有三种形状：
-    --   · 一个分区名  = 用户点了名；
-    --   · 一列（逗号）= 几个候选一起交给了 Slurm，由它挑最早能开始的；
-    --   · 空串        = 分区权限查不到（sacctmgr 失败），退化成不带 -p。
-    -- 后两种在提交那一刻都不知道"实际落在哪个"，而空串与一列就是它诚实的
-    --   表示。作业进队列之后 phase_running 会把实际那一个写回来，session_view
-    --   也一直用 Slurm 报的那个覆盖。
     partition       TEXT NOT NULL DEFAULT '',
     account         TEXT NOT NULL,
     cpus            INTEGER NOT NULL DEFAULT 1,
@@ -6549,42 +6699,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     node            TEXT,
     node_ip         TEXT,
     service_port    INTEGER,
-    candidates      TEXT NOT NULL,
+    legacy_candidates TEXT,
     auth_mode       TEXT NOT NULL DEFAULT 'password',
-    -- 这个会话提供哪种服务（插件短名，例如 'web-demo'）。
-    -- 可空，NULL = 未知，从 nft 规则恢复出来的会话不知道自己是什么服务，
-    --   那时报 NULL 比编一个具体的插件名诚实（与 cpus/mem 在恢复态报 null 而不是 0
-    --   是同一条原则）。
     service_kind    TEXT,
-    -- 这个会话用的是哪一个插件、哪一版，`"<id>@<版本>"`。
-    -- 与 service_kind 一样可空，NULL = 不知道（从 nft 规则恢复出来的会话）。
-    --   但两者记的是不同的事：service_kind 是站点内的短名（给人读），
-    --   而这一列是解析键。
-    -- 它必须是提交那一刻的值，不能在读取时按站点当前清单现算：作业侧跑的
-    --   是那一版的代码，站点升级插件之后现算会把新版本的客户端代码接到旧版本的
-    --   作业实现上。
     service_plugin  TEXT,
     created_at      INTEGER NOT NULL,
     submitted_at    INTEGER,
     enrolled_at     INTEGER,
     ended_at        INTEGER,
     last_hb_socket  INTEGER,
-    -- v0.9：这条会话此刻谁在看，一个 `client_id`（见 parse_client_claim），
-    --   或者 NULL。
-    --
-    -- NULL 是合法状态，不是缺失值。 它指的是「确实没人在看」：submit 由
-    --      CLI 发起、用户点了「临时离开」、或者从来没有人连上过。与三态那条纪律
-    --      同源（空 = 确实没有，而不是不知道）。别把它读成 "unknown" 或空串，
-    --      取值只有两种：一个 client_id，或者 NULL。
-    --
-    -- 它管的只有一件事：上一格 `last_hb_socket` 谁刷得动。而"谁刷得动
-    --     心跳"就是"谁的作业不会被 300/1800 秒那条超时干掉"，所以这一列的
-    --     判据写错，后果是批量 scancel。判据本身只有一份，在 op_heartbeat()
-    --     里，那是唯一该改它的地方。
-    --
-    -- 它是本机的身份（一台电脑一个），不是"哪条 SSH 连接"：同一个用户在
-    --     一个站点上本来就会有很多条 SSH 连接（终端、rpc、VS Code…），那些都不是
-    --     "在看"。所以这一格只认常驻通道报上来的身份，见 register_client()。
     keeper          TEXT,
     file_inode      INTEGER,
     file_ctime      INTEGER,
@@ -6593,29 +6716,25 @@ CREATE TABLE IF NOT EXISTS sessions (
     renew_last_at   INTEGER,
     trust           TEXT NOT NULL DEFAULT 'owned',
     note            TEXT,
-    -- v0.11（账本 F32）：释放走完之后这条会话落在哪个终态，
-    --   `released` / `rejected` / `expired` 三者之一，NULL 读作 `released`。
-    --
-    --   要存它的理由：`rejected` 与 `expired` 从前自己跳到终态，绕过了
-    --   `phase_release()` 那道闸（作业确认消失才拆），于是 `scancel` 失败时
-    --   作业继续占着节点跑到 `TimeLimit`，而那条会话再也没有人回收。
-    --   现在三条路都先进 `releasing`、过同一道闸，而"走完之后叫什么"必须
-    --   跨 tick 记得住（闸可能等几个小时，作业一直杀不掉就一直等），
-    --   所以它是一列，不是一个只在内存里的表：守护进程重启之后那条会话还在
-    --   `releasing`，而它该落哪个终态不能因为重启就丢掉。
-    --
-    -- 取值只在 `releasing` 期间有意义。`recover_from_rules()` 造出来的行、
-    --     以及一切没走过释放流程的行，这一格都是 NULL，而它们不会被读。
-    final_state     TEXT
+    final_state     TEXT,
+    token_hash      TEXT,
+    service_port_count INTEGER,
+    job_restart     INTEGER,
+    auth_password   TEXT,
+    ssh_host_key    TEXT,
+    service_pid     INTEGER
+)""" % ("IF NOT EXISTS " if if_not_exists else "", name)
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
+""" + _sessions_table_sql("sessions") + """;
 CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
 CREATE INDEX IF NOT EXISTS idx_sessions_job   ON sessions(job_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_uid   ON sessions(uid, state);
--- 活跃期间 (node_ip, service_port) 唯一：防止两个会话抢同一个节点端口
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_port_active
-    ON sessions(node_ip, service_port)
-    WHERE service_port IS NOT NULL
-      AND state IN ('enrolled','suspect','orphaned','releasing');
 
 CREATE TABLE IF NOT EXISTS rejects (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -6624,7 +6743,129 @@ CREATE TABLE IF NOT EXISTS rejects (
     reason     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rejects_uid ON rejects(uid, at);
+
+CREATE TABLE IF NOT EXISTS port_leases (
+    node_ip      TEXT NOT NULL,
+    port         INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    session_id   TEXT NOT NULL,
+    job_id       INTEGER NOT NULL,
+    slot         INTEGER NOT NULL CHECK (slot >= 0),
+    state        TEXT NOT NULL CHECK (state IN ('assigned', 'in_use')),
+    attempt      INTEGER NOT NULL DEFAULT 1,
+    assigned_at  INTEGER NOT NULL,
+    expires_at   INTEGER,
+    PRIMARY KEY (node_ip, port)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_port_leases_slot
+    ON port_leases(session_id, slot);
+CREATE INDEX IF NOT EXISTS idx_port_leases_session
+    ON port_leases(session_id);
+
+CREATE TABLE IF NOT EXISTS port_conflicts (
+    node_ip TEXT NOT NULL,
+    port    INTEGER NOT NULL,
+    until   INTEGER NOT NULL,
+    PRIMARY KEY (node_ip, port)
+);
 """
+
+
+def _table_columns(conn, table):
+    try:
+        return frozenset(r[1] for r in conn.execute("PRAGMA table_info(%s)" % table))
+    except sqlite3.Error:
+        return frozenset()
+
+
+def _backup_db(conn, path, target_version):
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    base = "%s.pre-v%d-%s" % (path, target_version, stamp)
+    dst_path = base
+    n = 1
+    while os.path.exists(dst_path):
+        dst_path = "%s-%d" % (base, n)
+        n += 1
+    dst = sqlite3.connect(dst_path)
+    try:
+        conn.backup(dst)
+        dst.commit()
+    finally:
+        dst.close()
+    os.chmod(dst_path, 0o600)
+    return dst_path
+
+
+def _migrate_v1_to_v2(conn):
+    now = now_ts()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta ("
+                     "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute(_sessions_table_sql("sessions_v2", if_not_exists=True))
+        conn.execute(
+            "INSERT INTO sessions_v2 ("
+            "session_id, uid, user, partition, account, cpus, mem, gres, "
+            "requested_time, job_id, state, node, node_ip, service_port, "
+            "legacy_candidates, auth_mode, service_kind, service_plugin, "
+            "created_at, submitted_at, enrolled_at, ended_at, last_hb_socket, "
+            "keeper, file_inode, file_ctime, job_started_at, renew_count, "
+            "renew_last_at, trust, note, final_state, token_hash, "
+            "service_port_count, job_restart, auth_password, ssh_host_key, "
+            "service_pid) "
+            "SELECT session_id, uid, user, partition, account, cpus, mem, gres, "
+            "requested_time, job_id, state, node, node_ip, service_port, "
+            "CASE WHEN state IN ('reserved','submitted','enrolled','suspect',"
+            "'orphaned','releasing') THEN candidates ELSE NULL END, "
+            "auth_mode, service_kind, service_plugin, created_at, submitted_at, "
+            "enrolled_at, ended_at, last_hb_socket, keeper, file_inode, "
+            "file_ctime, job_started_at, renew_count, renew_last_at, trust, "
+            "note, final_state, NULL, 1, 0, NULL, NULL, NULL FROM sessions")
+        conn.execute("DROP TABLE sessions")
+        conn.execute("ALTER TABLE sessions_v2 RENAME TO sessions")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_state "
+                     "ON sessions(state)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_job "
+                     "ON sessions(job_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_uid "
+                     "ON sessions(uid, state)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS port_leases ("
+            "node_ip TEXT NOT NULL, port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535), "
+            "session_id TEXT NOT NULL, job_id INTEGER NOT NULL, "
+            "slot INTEGER NOT NULL CHECK (slot >= 0), "
+            "state TEXT NOT NULL CHECK (state IN ('assigned','in_use')), "
+            "attempt INTEGER NOT NULL DEFAULT 1, assigned_at INTEGER NOT NULL, "
+            "expires_at INTEGER, PRIMARY KEY (node_ip, port))")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_port_leases_slot "
+                     "ON port_leases(session_id, slot)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_port_leases_session "
+                     "ON port_leases(session_id)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS port_conflicts ("
+            "node_ip TEXT NOT NULL, port INTEGER NOT NULL, "
+            "until INTEGER NOT NULL, PRIMARY KEY (node_ip, port))")
+        rows = conn.execute(
+            "SELECT session_id, job_id, node_ip, service_port FROM sessions "
+            "WHERE state IN ('enrolled','suspect','orphaned','releasing') "
+            "AND node_ip IS NOT NULL AND service_port IS NOT NULL").fetchall()
+        for r in rows:
+            try:
+                port = int(r[3])
+            except (TypeError, ValueError):
+                continue
+            if not is_ipv4(r[2]) or not (1 <= port <= 65535) or not r[1]:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO port_leases (node_ip, port, session_id, "
+                "job_id, slot, state, attempt, assigned_at, expires_at) "
+                "VALUES (?,?,?,?,0,'in_use',1,?,NULL)",
+                (r[2], port, r[0], int(r[1]), now))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) "
+                     "VALUES ('schema_version', ?)", (str(DB_SCHEMA_VERSION),))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def _required_session_columns():
@@ -6650,7 +6891,74 @@ class Store(object):
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.execute("PRAGMA busy_timeout=5000")
+        self._migrate_or_create()
+
+    def _migrate_or_create(self):
+        cols = _table_columns(self.conn, "sessions")
+        required = _required_session_columns()
+        if cols:
+            version = None
+            if _table_columns(self.conn, "meta"):
+                row = self.conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if row is not None:
+                    try:
+                        version = int(row[0])
+                    except (TypeError, ValueError):
+                        self.close()
+                        raise ValueError("数据库 schema_version 不是整数: %r" % row[0])
+            if version is None:
+                if cols == V1_SESSION_COLUMNS:
+                    version = 1
+                elif cols == required:
+                    version = DB_SCHEMA_VERSION
+                else:
+                    missing = sorted(required - cols)
+                    extra = sorted(cols - required)
+                    diff = []
+                    if missing:
+                        diff.append("少 %s" % "、".join(missing))
+                    if extra:
+                        diff.append("多 %s" % "、".join(extra))
+                    self.close()
+                    raise ValueError(
+                        "数据库 %s 没有版本标记，列集与 0.40 不一致（%s），"
+                        "超出自动迁移窗口。请先备份再删除该库重启：rm -f %s"
+                        % (self.path, "；".join(diff), self.path))
+            if version > DB_SCHEMA_VERSION:
+                self.close()
+                raise ValueError(
+                    "数据库 %s 的 schema_version=%d 高于本程序认识的 %d，拒绝启动。"
+                    % (self.path, version, DB_SCHEMA_VERSION))
+            if version < DB_SCHEMA_MIN_SUPPORTED:
+                self.close()
+                raise ValueError(
+                    "数据库 %s 的 schema_version=%d 超出支持窗口 %d..%d，拒绝启动。"
+                    "请先备份再删除该库重启：rm -f %s"
+                    % (self.path, version, DB_SCHEMA_MIN_SUPPORTED,
+                       DB_SCHEMA_VERSION, self.path))
+            if version == 1:
+                backup = _backup_db(self.conn, self.path, DB_SCHEMA_VERSION)
+                try:
+                    _migrate_v1_to_v2(self.conn)
+                except Exception as e:                       # noqa: BLE001
+                    self.close()
+                    raise RuntimeError(
+                        "数据库自动迁移失败，已回滚并保留备份 %s：%s"
+                        % (backup, e))
+            elif version == DB_SCHEMA_VERSION and cols != required:
+                missing = sorted(required - cols)
+                extra = sorted(cols - required)
+                self.close()
+                raise ValueError(
+                    "数据库 %s 的 sessions 列集与版本 %d 不一致（少 %s / 多 %s）。"
+                    "请先备份再删除该库重启：rm -f %s"
+                    % (self.path, version, "、".join(missing) or "无",
+                       "、".join(extra) or "无", self.path))
         self.conn.executescript(SCHEMA_SQL)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+            (str(DB_SCHEMA_VERSION),))
 
     def close(self):
         try:
@@ -6688,16 +6996,90 @@ class Store(object):
                 "SELECT * FROM sessions WHERE uid=? ORDER BY created_at", (uid,))
         return [dict(r) for r in cur.fetchall()]
 
-    def active_ports(self):
-        """所有占着位置的会话占用的端口（候选集 ∪ 已选定），用于分配时避让。"""
+    @contextlib.contextmanager
+    def immediate(self):
+        """`BEGIN IMMEDIATE` 事务。退出时提交，异常时回滚。"""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        else:
+            self.conn.execute("COMMIT")
+
+    def legacy_avoid_ports(self):
+        """旧排队会话候选端口的全局避让集合。终态会话不再贡献。"""
         used = set()
         for s in self.by_state(OCCUPYING_STATES):
-            for tok in (s.get("candidates") or "").split(","):
+            for tok in (s.get("legacy_candidates") or "").split(","):
                 if tok.strip().isdigit():
                     used.add(int(tok))
-            if s.get("service_port"):
-                used.add(int(s["service_port"]))
         return used
+
+    def get_lease(self, node_ip, port):
+        row = self.conn.execute(
+            "SELECT * FROM port_leases WHERE node_ip=? AND port=?",
+            (node_ip, int(port))).fetchone()
+        return dict(row) if row else None
+
+    def lease_for_slot(self, session_id, slot):
+        row = self.conn.execute(
+            "SELECT * FROM port_leases WHERE session_id=? AND slot=?",
+            (session_id, int(slot))).fetchone()
+        return dict(row) if row else None
+
+    def leases_for_session(self, session_id):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM port_leases WHERE session_id=? ORDER BY slot",
+            (session_id,)).fetchall()]
+
+    def all_leases(self):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM port_leases").fetchall()]
+
+    def insert_lease(self, node_ip, port, session_id, job_id, slot, state,
+                     attempt, assigned_at, expires_at=None):
+        self.conn.execute(
+            "INSERT INTO port_leases (node_ip, port, session_id, job_id, slot, "
+            "state, attempt, assigned_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (node_ip, int(port), session_id, int(job_id), int(slot), state,
+             int(attempt), int(assigned_at), expires_at))
+
+    def update_lease(self, node_ip, port, **kw):
+        if not kw:
+            return
+        sets = ",".join("%s=?" % k for k in kw)
+        self.conn.execute(
+            "UPDATE port_leases SET %s WHERE node_ip=? AND port=?" % sets,
+            tuple(kw.values()) + (node_ip, int(port)))
+
+    def delete_lease(self, node_ip, port):
+        self.conn.execute(
+            "DELETE FROM port_leases WHERE node_ip=? AND port=?",
+            (node_ip, int(port)))
+
+    def delete_session_leases(self, session_id):
+        self.conn.execute("DELETE FROM port_leases WHERE session_id=?",
+                          (session_id,))
+
+    def conflict_active(self, node_ip, port, now):
+        row = self.conn.execute(
+            "SELECT until FROM port_conflicts WHERE node_ip=? AND port=?",
+            (node_ip, int(port))).fetchone()
+        return bool(row and int(row[0]) > int(now))
+
+    def add_conflict(self, node_ip, port, until):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO port_conflicts (node_ip, port, until) "
+            "VALUES (?,?,?)", (node_ip, int(port), int(until)))
+
+    def purge_expired(self, now):
+        self.conn.execute(
+            "DELETE FROM port_leases WHERE state='assigned' "
+            "AND expires_at IS NOT NULL AND expires_at <= ?", (int(now),))
+        self.conn.execute("DELETE FROM port_conflicts WHERE until <= ?",
+                          (int(now),))
 
     def count_occupying(self, uid, plugin_id=None):
         """这个用户占着几个位置。
@@ -7178,7 +7560,8 @@ def job_log_dir(home):
     return os.path.join(home, JOB_LOG_SUBDIR) if home else None
 
 
-def build_sbatch_argv(cfg, sess, env, logdir, job_script, service_kind):
+def build_sbatch_argv(cfg, sess, env, logdir, job_script, service_kind,
+                      script_via_stdin=False):
     """拼 sbatch 的命令行。纯函数，不 fork、不切身份，所以可以直接断言。
 
     `job_script` 与 `service_kind` 由调用方显式传入（`op_submit` 从 `spec` 取），
@@ -7259,8 +7642,39 @@ def build_sbatch_argv(cfg, sess, env, logdir, job_script, service_kind):
         exports.append("%s=%s" % (k, v))
     argv.append("--export=%s" % ",".join(exports))
     # 操作数放最后（posix 惯例：选项在前）。这是「提交了哪一份」的落点。
-    argv.append(job_script)
+    # 走标准输入时没有操作数，脚本内容由调用方通过进程输入送入。
+    if not script_via_stdin:
+        argv.append(job_script)
     return argv
+
+
+JOB_BOOTSTRAP_MARKER = "# @@SLURMATE_JOB_BOOTSTRAP@@"
+
+
+def inject_job_bootstrap(script_text, bootstrap_b64):
+    """把引导信息注入在模板标记处，返回新脚本文本。
+
+    引导信息是 base64 字符，放在不导出的 shell 变量里；位置在所有
+    `#SBATCH` 指令之后，Slurm 对批处理指令的解析不受影响。
+    """
+    if "'" in bootstrap_b64 or "\\" in bootstrap_b64:
+        raise ValueError("引导信息含非法字符")
+    line = "SLURMATE_JOB_BOOTSTRAP='%s'" % bootstrap_b64
+    lines = script_text.splitlines(True)
+    out = []
+    found = 0
+    for raw in lines:
+        if raw.strip() == JOB_BOOTSTRAP_MARKER:
+            if raw.endswith("\n"):
+                out.append(line + "\n")
+            else:
+                out.append(line)
+            found += 1
+        else:
+            out.append(raw)
+    if found != 1:
+        raise ValueError("作业脚本里应当恰好有一个引导信息标记（实际 %d 个）；升级后请运行 slurmate plugin sync 重新编织" % found)
+    return "".join(out)
 
 
 class NodeCatalog(object):
@@ -7367,10 +7781,9 @@ class Slurm(object):
         ️ 为什么必须区分 JOB_MISSING 与 JOB_UNKNOWN：
         早期实现把两者合并成 None，于是 scontrol 的一次抖动（slurmctld 重启、
         munge 重启、控制器繁忙）就会让所有活跃会话在同一个 tick 内被判成
-        "作业已结束"→ phase_release 删掉 nft 规则 + 删掉用户家目录里的会话文件，
-        而作业还在跑。
-        这是最危险的一类误判：静默、批量、且不可恢复（会话文件被删后无法重新登记，
-        防护消失而服务仍在监听端口，直到 TimeLimit 到期）。
+        "作业已结束"→ phase_release 删掉 nft 规则与租约，而作业还在跑。
+        这是最危险的一类误判：静默、批量、且不可恢复（防护消失而服务仍在监听端口，
+        直到 TimeLimit 到期）。
         运维重启 slurmctld 是例行动作，所以这条路径必须保守。
 
         `scontrol show job <不存在的 id>` 通常返回非零并打印 "Invalid job id
@@ -8047,7 +8460,8 @@ class Slurm(object):
                          "partition": f[6].strip() or None})
         return list(reversed(rows[-HISTORY_MAX_ROWS:]))
 
-    def submit(self, sess, env, home, uid, user, job_script, service_kind):
+    def submit(self, sess, env, home, uid, user, job_script, service_kind,
+               bootstrap=None):
         """以目标用户身份提交作业。返回 (job_id, None) 或 (None, 错误)。
 
         身份切换用 Popen(user=/group=/extra_groups=)（Python 3.9+），
@@ -8061,8 +8475,20 @@ class Slurm(object):
         logdir = job_log_dir(home)
         if not logdir:
             return None, "无法查询这个 uid 的家目录（NSS），无法确定作业日志的落点"
-        argv = build_sbatch_argv(self.cfg, sess, env, logdir,
-                                 job_script, service_kind)
+        script_input = None
+        if bootstrap is not None:
+            try:
+                with open(job_script, "r", encoding="utf-8") as f:
+                    template = f.read()
+                script_input = inject_job_bootstrap(template, bootstrap)
+            except (OSError, ValueError) as e:
+                return None, "无法生成作业脚本: %s" % e
+            argv = build_sbatch_argv(self.cfg, sess, env, logdir,
+                                     job_script, service_kind,
+                                     script_via_stdin=True)
+        else:
+            argv = build_sbatch_argv(self.cfg, sess, env, logdir,
+                                     job_script, service_kind)
         pw = pwd.getpwnam(user)
         try:
             groups = os.getgrouplist(user, pw.pw_gid)
@@ -8070,6 +8496,8 @@ class Slurm(object):
             groups = [pw.pw_gid]
         try:
             p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               input=(script_input.encode("utf-8")
+                                      if script_input is not None else None),
                                timeout=30, cwd=home, user=uid, group=pw.pw_gid,
                                extra_groups=groups,
                                env={"PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -8716,6 +9144,98 @@ class Conn(object):
         return ev
 
 
+JOB_LISTENER_DATA = object()
+JOB_LINE_MAX = 64 * 1024
+JOB_PROTOCOL_VERSION = 1
+JOB_CAPS = ("service_ports/1",)
+
+
+class JobConn(object):
+    """一条作业控制连接。TLS 非阻塞握手与读写都在事件循环里推进。"""
+
+    __slots__ = ("cfg", "sock", "handshake_done", "want", "reg_mask",
+                 "inbuf", "out", "out_off", "closing", "close_after_flush",
+                 "created_at", "last_activity", "session_id", "job_id",
+                 "restart", "node", "node_ip")
+
+    def __init__(self, cfg, sock):
+        self.cfg = cfg
+        self.sock = sock
+        self.handshake_done = False
+        self.want = selectors.EVENT_READ | selectors.EVENT_WRITE
+        self.reg_mask = 0
+        self.inbuf = b""
+        self.out = b""
+        self.out_off = 0
+        self.closing = False
+        self.close_after_flush = False
+        self.created_at = time.time()
+        self.last_activity = self.created_at
+        self.session_id = None
+        self.job_id = None
+        self.restart = None
+        self.node = None
+        self.node_ip = None
+
+    def pending(self):
+        return len(self.out) - self.out_off
+
+    def want_events(self):
+        if self.closing:
+            return 0
+        if not self.handshake_done:
+            return self.want
+        if self.close_after_flush:
+            return selectors.EVENT_WRITE if self.pending() else 0
+        ev = selectors.EVENT_READ
+        if self.pending():
+            ev |= selectors.EVENT_WRITE
+        return ev
+
+    def queue_msg(self, msg):
+        self.out += (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def pump(self):
+        while self.out_off < len(self.out):
+            try:
+                n = self.sock.send(memoryview(self.out)[self.out_off:])
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                return True
+            except (ssl.SSLError, OSError):
+                return False
+            if n == 0:
+                return False
+            self.out_off += n
+            self.last_activity = time.time()
+        self.out = b""
+        self.out_off = 0
+        return True
+
+    def compact(self):
+        if self.out_off >= len(self.out):
+            self.out = b""
+            self.out_off = 0
+        elif self.out_off >= (1 << 16) and self.out_off * 2 >= len(self.out):
+            self.out = self.out[self.out_off:]
+            self.out_off = 0
+
+    def do_handshake(self):
+        try:
+            self.sock.do_handshake()
+        except ssl.SSLWantReadError:
+            self.want = selectors.EVENT_READ
+            return None
+        except ssl.SSLWantWriteError:
+            self.want = selectors.EVENT_WRITE
+            return None
+        except (ssl.SSLError, OSError):
+            return False
+        self.handshake_done = True
+        self.want = selectors.EVENT_READ
+        self.last_activity = time.time()
+        return True
+
+
 class Sessiond(object):
 
     def __init__(self, cfg):
@@ -8735,6 +9255,9 @@ class Sessiond(object):
         self.cluster = Cluster(cfg, lambda: self.slurm)
         self.selector = selectors.DefaultSelector()
         self.listener = None
+        self.job_listener = None
+        self.job_ssl_context = None
+        self.job_conn_by_session = {}
         self.audit_fp = None
         self.port_cursor = cfg.port_start
         self.rpc_hits = {}          # uid -> [ts, ...]
@@ -8749,6 +9272,9 @@ class Sessiond(object):
         # 存时刻而不是计数：tick 之间有别的活（查询、fork），按 tick 数算会把
         # 一个跑了 8 秒的 tick 当成 2 秒。
         self.job_stuck = {}
+        # session_id -> 这次 RUNNING 第一次被观察到的时刻。登记超时从这里算，
+        # 不从 submitted_at 算，否则排队超过 enroll_ttl 的作业一起跑就被误收。
+        self.job_running_since = {}
         # session_id -> (第一次读到"会话文件不见了"的时刻, 上一次说这句话的时刻)。
         # 两个都要：一个用来算"已经持续多久"，一个用来算"该不该再说一次"。
         # 见 note_enrollment_file_missing()。
@@ -8840,6 +9366,8 @@ class Sessiond(object):
           handler 抓即可。
         """
         cfg = self.cfg
+        for _w in getattr(cfg, "deprecated_warnings", []):
+            log.warning("%s", _w)
         # 插件：坏掉的目录在这里逐条说出来。不是启动错误，一个插件坏了不该
         # 带走整个站点，而其余插件照常工作。但静默跳过是绝对不能接受的：那会让
         # "我明明装了啊"变成一句谁也答不上来的话。
@@ -8908,6 +9436,9 @@ class Sessiond(object):
         except Exception:                                    # noqa: BLE001
             log.exception("从规则恢复会话时异常（继续启动，对账会收敛）")
         self.setup_socket()
+        if not self.setup_job_listener():
+            log.error("控制连接监听启动失败，拒绝启动")
+            return False
         self.audit("daemon_start", version=RELEASE, pid=os.getpid(),
                    port_range=[self.cfg.port_start, self.cfg.port_end],
                    plugins=list(self.cfg.enabled_kinds))
@@ -8940,6 +9471,32 @@ class Sessiond(object):
         # `data=None` 是约定，写出来而不是靠缺省值：`handle_events()` 靠它区分
         # "监听 socket"与"一条连接"（后者的 `key.data` 是一个 `Conn`）。
         self.selector.register(self.listener, selectors.EVENT_READ, None)
+
+    def setup_job_listener(self):
+        """建立作业控制连接的 TLS 监听。证书缺失或监听失败时拒绝启动。"""
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(self.cfg.job_tls_cert, self.cfg.job_tls_key)
+            self.job_ssl_context = ctx
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.cfg.job_listener_bind, self.cfg.job_listener_port))
+            sock.listen(128)
+            sock.setblocking(False)
+            self.job_listener = sock
+            self.selector.register(sock, selectors.EVENT_READ, JOB_LISTENER_DATA)
+            return True
+        except (OSError, ssl.SSLError) as e:
+            log.error("控制连接监听启动失败（%s:%s）: %s",
+                      self.cfg.job_listener_bind, self.cfg.job_listener_port, e)
+            if self.job_listener is not None:
+                try:
+                    self.job_listener.close()
+                except OSError:
+                    pass
+                self.job_listener = None
+            return False
 
     def install_signal_handlers(self):
         """装信号处理。由 main() 调，不放在 run() 里，`signal.signal()`
@@ -9022,6 +9579,12 @@ class Sessiond(object):
             conn = key.data
             if conn is None:                # 监听 socket 的 data 是 None
                 self.accept_ready()
+                continue
+            if conn is JOB_LISTENER_DATA:
+                self.accept_job_ready()
+                continue
+            if isinstance(conn, JobConn):
+                self.service_job_conn(conn, mask)
                 continue
             self.service_conn(conn, mask)
 
@@ -9130,7 +9693,7 @@ class Sessiond(object):
           判据，于是以后新加一个持有者，它自动被管住。
         """
         return ([v for v in vars(self).values() if hasattr(v, "cfg")]
-                + list(self.conns()))
+                + list(self.conns()) + list(self.job_conns()))
 
     def _adopt_config(self, new):
         """把新配置装上去。只在全过之后调（见 `reload_config`）。
@@ -9220,6 +9783,10 @@ class Sessiond(object):
         try:
             if self.listener:
                 self.listener.close()
+            if self.job_listener:
+                self.job_listener.close()
+            for jc in list(self.job_conns()):
+                self.drop_job_conn(jc, "shutdown")
             if os.path.exists(self.cfg.socket_path):
                 os.unlink(self.cfg.socket_path)
         except OSError:
@@ -9234,6 +9801,8 @@ class Sessiond(object):
         #   于是每个会话每个 tick 查两次 Slurm（实测约 8 ms 一次）。
         self._tick_job = {}
         self._tick_snap = {}
+        self.store.purge_expired(now_ts())
+        self.sweep_job_conns(time.time())
         # 集群信息在最前面刷，而且不受 `reconcile()` 成败影响。
         #   它读的是集群的事实，与 nft 规则是不是读得到毫无关系；而"读不到规则
         #   就不刷集群信息"会让用户在集群明明好好的时候看到一片"取不到"。
@@ -9370,18 +9939,23 @@ class Sessiond(object):
             # NULL = 未知。绝不要在这里填一个具体的插件名当默认，猜错会让界面
             # 拿口令去 POST 一个 SSH 端口，弹出一句语义完全错误的"自动登录失败"。
             # （service_kind 不在下面的参数里，所以它天然是 NULL；写下来是防后人"顺手补全"。）
+            sid = os.urandom(8).hex()
             self.store.insert(
-                session_id=os.urandom(8).hex(), uid=uid, user=user,
+                session_id=sid, uid=uid, user=user,
                 partition=job.get("Partition", ""),
                 account=job.get("Account", "?"), cpus=0, mem="",
                 requested_time=job.get("TimeLimit", "?"), job_id=job_id,
                 state=ST_ENROLLED, node=node, node_ip=node_ip,
-                service_port=port, candidates=str(port),
+                service_port=port, legacy_candidates=str(port),
+                service_port_count=1, job_restart=0,
                 # 规则里写了哪个插件就填哪个；老规则没有这一段，仍然是 NULL
                 #   （不猜）。种类（service_kind）依旧不填 —— 规则里没有它。
                 service_plugin=service_plugin,
                 auth_mode="password", created_at=now, enrolled_at=now,
                 submitted_at=now, trust="recovered", note="recovered_from_rule")
+            if self.store.get_lease(node_ip, port) is None:
+                self.store.insert_lease(node_ip, port, sid, job_id, 0,
+                                        "in_use", 1, now, None)
             recovered += 1
             log.warning("从 nft 规则恢复会话：uid=%d job=%s -> %s:%d（trust=recovered，"
                         "不会自动 scancel）", uid, job_id, node_ip, port)
@@ -9508,6 +10082,7 @@ class Sessiond(object):
             #   TERMINAL_JOB_STATES 上面那一段。
             if job_is_terminal(job):
                 self.job_stuck.pop(s["session_id"], None)
+                self.job_running_since.pop(s["session_id"], None)
                 self.begin_release(s, "job_%s" % jstate.lower())
                 continue
 
@@ -9515,11 +10090,31 @@ class Sessiond(object):
             if jstate == "RUNNING":
                 self.job_stuck.pop(s["session_id"], None)
                 if s["state"] == ST_SUBMITTED:
-                    self.try_enroll(s, job)
+                    if not s.get("token_hash"):
+                        self.try_enroll(s, job)
+                    else:
+                        since = self.job_running_since.setdefault(
+                            s["session_id"], now)
+                        waited = now - since
+                        if waited > self.cfg.enroll_ttl:
+                            log.warning("会话 %s（job=%s）在跑却迟迟没有控制"
+                                        "连接登记，已等 %d 秒，回收并取消作业",
+                                        s["session_id"], s["job_id"], waited)
+                            self.audit("expired", session=s["session_id"],
+                                       reason="enroll_timeout",
+                                       job=s["job_id"],
+                                       detail="no_control_register",
+                                       seconds=waited)
+                            self.begin_release(s, "enroll_timeout:no_register",
+                                               final_state=ST_EXPIRED)
                 else:
-                    self.refresh_enrollment(s, job)
+                    if not s.get("token_hash"):
+                        self.refresh_enrollment(s, job)
                     self.maybe_renew(s, job)
                 continue
+
+            # 离开 RUNNING 就清掉这一轮的起点，下一次再起来重新计时。
+            self.job_running_since.pop(s["session_id"], None)
 
             # 非终态、而这条会话从提交起就没跑起来过，这里问一句
             #    「它是不是已经等太久了」（账本 F27）。
@@ -9690,6 +10285,12 @@ class Sessiond(object):
 
         node_ip = info["node_ip"]
         port = int(info["service_port"])
+        existing = self.store.get_lease(node_ip, port)
+        if existing and existing["session_id"] != s["session_id"]:
+            log.error("拒绝旧会话 %s：端口 %s:%d 已被新流程租约占用",
+                      s["session_id"], node_ip, port)
+            self.reject(s, "legacy_port_taken", info)
+            return
         ok, detail = self.nft.add_session_rule(node_ip, port, s["uid"],
                                               s["job_id"], s.get("service_plugin"))
         if not ok:
@@ -9703,13 +10304,20 @@ class Sessiond(object):
                 self.note_enroll_acl_failed(s, detail)
             return
 
-        self.store.update(
-            s["session_id"], state=ST_ENROLLED, node=info.get("node"),
-            node_ip=node_ip, service_port=port, enrolled_at=now,
-            file_inode=info.get("_inode"), file_ctime=info.get("_ctime"),
-            job_started_at=info.get("job_started_at"),
-            auth_mode=info.get("auth_mode", "password"),
-            last_hb_socket=s["last_hb_socket"] or now, note=None)
+        with self.store.immediate():
+            if existing is None:
+                self.store.insert_lease(node_ip, port, s["session_id"],
+                                        s["job_id"], 0, "in_use", 1, now, None)
+            else:
+                self.store.update_lease(node_ip, port, state="in_use",
+                                        expires_at=None)
+            self.store.update(
+                s["session_id"], state=ST_ENROLLED, node=info.get("node"),
+                node_ip=node_ip, service_port=port, enrolled_at=now,
+                file_inode=info.get("_inode"), file_ctime=info.get("_ctime"),
+                job_started_at=info.get("job_started_at"),
+                auth_mode=info.get("auth_mode", "password"),
+                last_hb_socket=s["last_hb_socket"] or now, note=None)
         # 登记上了：原因那一格与节流状态都该走 —— 它们说的是"还没登记"。
         self.enroll_problem.pop(s["session_id"], None)
         self.enroll_file_missing.pop(s["session_id"], None)
@@ -9784,6 +10392,11 @@ class Sessiond(object):
         port = int(info["service_port"])
         if node_ip == s["node_ip"] and port == s["service_port"]:
             return
+        existing = self.store.get_lease(node_ip, port)
+        if existing and existing["session_id"] != s["session_id"]:
+            log.warning("会话 %s 刷新失败：端口 %s:%d 已被其他租约占用",
+                        s["session_id"], node_ip, port)
+            return
         log.warning("会话 %s 目标变更 %s:%s → %s:%d，重装 ACL", s["session_id"],
                     s["node_ip"], s["service_port"], node_ip, port)
         self.nft.del_by_comment(self.nft.comment_for(
@@ -9791,9 +10404,15 @@ class Sessiond(object):
         ok, detail = self.nft.add_session_rule(node_ip, port, s["uid"],
                                               s["job_id"], s.get("service_plugin"))
         if ok:
-            self.store.update(s["session_id"], node=info.get("node"), node_ip=node_ip,
-                              service_port=port, file_inode=info.get("_inode"),
-                              file_ctime=info.get("_ctime"), note=None)
+            now = now_ts()
+            with self.store.immediate():
+                self.store.delete_session_leases(s["session_id"])
+                self.store.insert_lease(node_ip, port, s["session_id"],
+                                        s["job_id"], 0, "in_use", 1, now, None)
+                self.store.update(
+                    s["session_id"], node=info.get("node"), node_ip=node_ip,
+                    service_port=port, file_inode=info.get("_inode"),
+                    file_ctime=info.get("_ctime"), note=None)
             self.audit("reenrolled", session=s["session_id"], node_ip=node_ip,
                        port=port, rule=detail)
 
@@ -9954,9 +10573,10 @@ class Sessiond(object):
         self.audit("releasing", session=s["session_id"], job=s["job_id"], reason=reason)
 
     def phase_release(self):
-        """拆除：先确认作业真的停了，再删 ACL → 删口令文件 → 兜底删会话文件 → 置终态。
+        """拆除：先确认作业真的停了，再删 ACL、租约与口令 → 置终态。
 
-        终态之前规则一定在，之后规则一定不在。
+        终态之前规则一定在，之后规则一定不在。控制器不删除用户家目录中的
+        会话文件，过期文件由作业侧清扫。
 
         落哪个终态由 `begin_release()` 的 `final_state` 决定（缺省 `released`，
         见那一处）；所有终态都从这里出，别让 `rejected` / `expired` 走别的路，
@@ -9964,7 +10584,7 @@ class Sessiond(object):
 
         这道闸是账本 F13 的落点。不确认作业是否
         还在，则「已释放」这句话可以是假的：作业占着节点跑到 `TimeLimit`
-        （GPU 分区上那是 12 小时实打实的算力），而会话文件已经删了、`released`
+        （GPU 分区上那是 12 小时实打实的算力），而规则与租约已经删了、`released`
         又不在 `phase_running` 的扫描集合里，再也找不回来。
 
         闸只放行两种答案：`JOB_MISSING`（确认不存在），以及 `JOB_OK` 且
@@ -9975,8 +10595,8 @@ class Sessiond(object):
         三态存在的原因，它的 docstring 里写着合并两者的后果：一次控制器抖动
         = 所有活跃会话在同一个 tick 内被判成"作业已结束"。
 
-        拆的三件事一起推迟，不是只推迟状态那一格：ACL、口令文件、会话
-        文件一件都不动，直到确认作业停了。好处有两个：① 上面那条不变量一个字
+        拆的三件事一起推迟，不是只推迟状态那一格：ACL、租约与口令
+        一件都不动，直到确认作业停了。好处有两个：① 上面那条不变量一个字
         都不用改；② 一个还在跑（或还杀不掉）的作业上，用户仍然连得进去，
         看得见它还在烧，那正是要让人看见的事。
 
@@ -10007,24 +10627,27 @@ class Sessiond(object):
                 if comment.startswith(prefix):
                     self.nft.del_by_comment(comment)
                     self.audit("acl_removed", session=s["session_id"], comment=comment)
-            # 2) 口令文件
-            # 3) 会话文件（只在能被安全确认属于该用户时才删）
-            self.remove_session_file(s)
-            # 4) 几个按 session_id 记账的观察表一起清掉。
+            # 2) 口令、主机公钥与租约在同一个事务里清掉。
+            #    控制器不删除用户家目录中的会话文件，过期文件由作业侧清扫。
+            # 3) 几个按 session_id 记账的观察表一起清掉。
             #    不清的话它们会随每一个曾经存在过的会话一直长下去，这是
             #    守护进程里唯一没有上限的容器，而它的症状是"跑几个月之后内存
             #    慢慢涨"，指不回任何一行。
             #    这张名册是唯一一处：往上面加一个表却忘了加进这里，症状
             #      与上面那句一模一样，而它指不回任何一行，所以这几行挨着放。
             for _t in (self.job_missing, self.job_unknown, self.job_stuck,
-                       self.enroll_file_missing, self.enroll_problem,
-                       self.release_retry):
+                       self.job_running_since, self.enroll_file_missing,
+                       self.enroll_problem, self.release_retry):
                 _t.pop(s["session_id"], None)
             # 落哪个终态是 `begin_release()` 当时定下的（缺省 `released`）。
             #   缺一格时回落到 `released`：这是三选一里唯一一个不含判断的
             #   答案，而这条路上不可能停在这里等人来修。
             final = s.get("final_state") or ST_RELEASED
-            self.store.update(s["session_id"], state=final, ended_at=now)
+            with self.store.immediate():
+                self.store.delete_session_leases(s["session_id"])
+                self.store.update(
+                    s["session_id"], state=final, ended_at=now,
+                    auth_password=None, ssh_host_key=None, service_pid=None)
             # 审计多带一格 `state`：事件名 `released` 说的是"拆除做完了"，
             #   而它落进 `rejected` / `expired` 时，光看事件名是分不出来的，
             #   而这两件事在排查时问的是不同的问题。
@@ -10233,12 +10856,13 @@ class Sessiond(object):
             port = int(info.get("service_port", 0))
         except (TypeError, ValueError):
             return False, "port_not_int"
-        cands = [int(x) for x in (s["candidates"] or "").split(",") if x.strip().isdigit()]
+        cands = [int(x) for x in (s.get("legacy_candidates") or "").split(",")
+                 if x.strip().isdigit()]
         if port not in cands:
-            # 这是防伪造的核心：端口必须是【守护进程分配的那几个】之一，
+            # 这是防伪造的核心：旧会话的端口必须是迁移时保留的候选之一，
             # 否则用户可以写任意端口让守护进程去建 ACL。
             return False, "port_not_in_candidates"
-        if not (self.cfg.port_start <= port <= self.cfg.port_end):
+        if not (1 <= port <= 65535):
             return False, "port_out_of_range"
 
         if str(info.get("state", "")) != "running":
@@ -10300,64 +10924,628 @@ class Sessiond(object):
         self.begin_release(s, why, final_state=ST_REJECTED)
 
     # ── 文件清理（安全关键）─────────────────────────────────────────────────
-    def remove_session_file(self, s):
-        # 常规清理就在这里。而它删不动的时候（共享存储在本进程这一侧是只读
-        #   挂载的，见单元里的 `ProtectSystem=strict`），
-        #   失败是静默的：下面那个 `except OSError` 连 `EROFS` 一起吞。
-        # 所以作业侧另有一次清扫兜着（`run.sbatch` 的 `sweep_stale_sessions()`，
-        #   在下一次作业开头跑）。
-        # 不能改由作业在退出时删：会话文件里写着墓碑（`state` 与 `exit_code`），
-        #   本进程正是读它才知道那个会话已经结束了（作业跑起来就失败、一次都没
-        #   登记上的那些全靠它立刻释放，否则要干等一个 enroll 周期）。删早了
-        #   那个信号就没了。
-        # `job_id` 可能是 NULL，而这一条不是防御性编程：`op_goodbye` 只挡
-        #   终态，不挡 `job_id` 为空，所以一条 `reserved`（提交中途被打断留下来的）
-        #   会话被 goodbye 之后会走到这里，而 `"job-%d.json" % None` 是
-        #   TypeError，它从 phase_release 里抛出去会中止整个 tick：
-        #   同一个 tick 的 phase_gc 与 phase_push 全部不跑，每 2 秒一次，
-        #   直到那条会话消失为止（用户看到的是"所有推送停了"，指不回这一行）。
-        #   没有 job_id 就没有会话文件，直接返回。
-        if not s.get("job_id"):
-            return
-        home = self.user_home(s["uid"])
-        if not home:
-            return
-        p = os.path.join(home, ".slurmate", "sessions", "job-%d.json" % s["job_id"])
-        try:
-            st = os.lstat(p)
-            # 只删我们自己能确认属于该用户的常规文件
-            if (stat.S_ISREG(st.st_mode) and st.st_uid == s["uid"]
-                    and st.st_nlink == 1 and not stat.S_ISLNK(st.st_mode)):
-                os.unlink(p)
-        except OSError:
-            pass
-        for suffix in (".jobhb",):
-            q = p[:-5] + suffix
-            try:
-                st = os.lstat(q)
-                if stat.S_ISREG(st.st_mode) and st.st_uid == s["uid"]:
-                    os.unlink(q)
-            except OSError:
-                pass
+    # ── 服务端口账本 ────────────────────────────────────────────────────────
+    def job_endpoint_list(self):
+        if self.cfg.job_endpoints:
+            return list(self.cfg.job_endpoints)
+        return [(socket.getfqdn(), self.cfg.job_listener_port)]
 
-    # ── 用户目录与密钥文件（以 root 写用户家目录，必须防符号链接）──────────
-    def allocate_candidates(self, n):
-        used = self.store.active_ports()
-        out = []
+    def job_bootstrap_blob(self, token):
+        """构造提交时注入每作业脚本的引导信息（base64 JSON）。"""
+        with open(self.cfg.job_tls_ca, "r", encoding="utf-8") as f:
+            ca = f.read()
+        payload = {
+            "v": 1,
+            "endpoints": [[h, int(p)] for h, p in self.job_endpoint_list()],
+            "ca": ca,
+            "token": token,
+            "connect_timeout": self.cfg.job_connect_timeout,
+            "handshake_timeout": self.cfg.job_handshake_timeout,
+            "start_timeout": self.cfg.job_start_timeout,
+            "ping_interval": self.cfg.job_ping_interval,
+            "idle_timeout": self.cfg.job_idle_timeout,
+        }
+        raw = json.dumps(payload, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+        return base64.b64encode(raw).decode("ascii")
+
+    def _pick_free_port(self, node_ip, avoid):
+        now = now_ts()
+        occupied = {int(r[0]) for r in self.store.conn.execute(
+            "SELECT port FROM port_leases WHERE node_ip=?", (node_ip,))}
+        conflicts = {int(r[0]) for r in self.store.conn.execute(
+            "SELECT port FROM port_conflicts WHERE node_ip=? AND until>?",
+            (node_ip, now))}
+        legacy = self.store.legacy_avoid_ports()
         total = self.cfg.port_end - self.cfg.port_start + 1
+        if total <= 0:
+            return None
+        start = self.port_cursor
+        if not (self.cfg.port_start <= start <= self.cfg.port_end):
+            start = self.cfg.port_start
         for i in range(total):
-            p = self.cfg.port_start + ((self.port_cursor - self.cfg.port_start + i)
-                                       % total)
-            if p in used:
+            p = self.cfg.port_start + ((start - self.cfg.port_start + i) % total)
+            if (p in occupied or p in conflicts or p in legacy or p in avoid
+                    or any(a <= p <= b for a, b in self.cfg.reserved_ranges)):
                 continue
-            out.append(p)
-            if len(out) >= n:
-                break
-        if out:
-            self.port_cursor = out[-1] + 1
+            self.port_cursor = p + 1
             if self.port_cursor > self.cfg.port_end:
                 self.port_cursor = self.cfg.port_start
-        return out
+            return p
+        return None
+
+    def allocate_slot_lease(self, s, slot, node_ip):
+        """给槽位申请一个租约。返回 (lease, code, detail)。"""
+        with self.store.immediate():
+            existing = self.store.lease_for_slot(s["session_id"], slot)
+            if existing:
+                return existing, None, None
+            port = self._pick_free_port(node_ip, set())
+            if port is None:
+                return None, "no_port", "节点暂时没有空闲服务端口"
+            now = now_ts()
+            self.store.insert_lease(
+                node_ip, port, s["session_id"], s["job_id"], slot,
+                "assigned", 1, now, now + self.cfg.port_assign_timeout)
+            self.store.update(s["session_id"], service_port=port)
+            lease = self.store.lease_for_slot(s["session_id"], slot)
+            return lease, None, None
+
+    def replace_slot_lease(self, s, slot, old_port, reason):
+        """旧端口被占或启动失败后换号。返回 (lease, code, detail)。"""
+        with self.store.immediate():
+            cur = self.store.lease_for_slot(s["session_id"], slot)
+            if not cur or int(cur["port"]) != int(old_port):
+                return None, "lease_expired", "租约已过期或不存在"
+            node_ip = cur["node_ip"]
+            now = now_ts()
+            if reason == "busy":
+                self.store.add_conflict(
+                    node_ip, old_port, now + self.cfg.port_conflict_cooldown)
+            attempt = int(cur["attempt"]) + 1
+            self.store.delete_lease(node_ip, old_port)
+            if attempt > self.cfg.port_attempts:
+                if int(slot) == 0:
+                    self.store.update(s["session_id"], service_port=None)
+                return None, "attempts_exhausted", "端口换号次数用尽"
+            port = self._pick_free_port(node_ip, {int(old_port)})
+            if port is None:
+                if int(slot) == 0:
+                    self.store.update(s["session_id"], service_port=None)
+                return None, "no_port", "节点暂时没有空闲服务端口"
+            self.store.insert_lease(
+                node_ip, port, s["session_id"], s["job_id"], slot,
+                "assigned", attempt, now, now + self.cfg.port_assign_timeout)
+            if int(slot) == 0:
+                self.store.update(s["session_id"], service_port=port)
+            lease = self.store.lease_for_slot(s["session_id"], slot)
+            return lease, None, None
+
+    def mark_lease_in_use(self, session_id, slot, port):
+        with self.store.immediate():
+            cur = self.store.lease_for_slot(session_id, slot)
+            if not cur or int(cur["port"]) != int(port):
+                return False
+            if cur["state"] == "assigned":
+                self.store.update_lease(cur["node_ip"], cur["port"],
+                                        state="in_use", expires_at=None)
+            if int(slot) == 0:
+                self.store.update(session_id, service_port=int(port))
+            return True
+
+
+
+    # ── 作业控制连接 ────────────────────────────────────────────────────────
+    def job_conns(self):
+        return [k.data for k in self.selector.get_map().values()
+                if isinstance(k.data, JobConn)]
+
+    def accept_job_ready(self):
+        while True:
+            try:
+                sock, _addr = self.job_listener.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            if len(self.job_conns()) >= self.cfg.job_max_connections:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                sock.setblocking(False)
+                tls = self.job_ssl_context.wrap_socket(
+                    sock, server_side=True, do_handshake_on_connect=False)
+                tls.setblocking(False)
+            except (OSError, ssl.SSLError):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                continue
+            conn = JobConn(self.cfg, tls)
+            try:
+                self.selector.register(tls, conn.want_events(), conn)
+                conn.reg_mask = conn.want_events()
+            except (OSError, ValueError):
+                try:
+                    tls.close()
+                except OSError:
+                    pass
+                continue
+            r = conn.do_handshake()
+            if r is False:
+                self.drop_job_conn(conn, "TLS 握手失败")
+                continue
+            self.sync_job_events(conn)
+
+    def sync_job_events(self, conn):
+        if conn.closing:
+            return
+        want = conn.want_events()
+        if want == 0:
+            self.drop_job_conn(conn, "没有可等待的事件")
+            return
+        if want == conn.reg_mask:
+            return
+        conn.reg_mask = want
+        try:
+            self.selector.modify(conn.sock, want, conn)
+        except (KeyError, OSError, ValueError):
+            self.drop_job_conn(conn, "改事件掩码失败")
+
+    def drop_job_conn(self, conn, why):
+        try:
+            self.selector.unregister(conn.sock)
+        except (KeyError, OSError, ValueError):
+            pass
+        try:
+            conn.sock.close()
+        except OSError:
+            pass
+        conn.closing = True
+        if (conn.session_id
+                and self.job_conn_by_session.get(conn.session_id) is conn):
+            self.job_conn_by_session.pop(conn.session_id, None)
+        log.debug("控制连接：关闭（session=%s，%s）", conn.session_id, why)
+
+    def service_job_conn(self, conn, mask):
+        if conn.closing:
+            return
+        if not conn.handshake_done:
+            r = conn.do_handshake()
+            if r is None:
+                self.sync_job_events(conn)
+                return
+            if not r:
+                self.drop_job_conn(conn, "TLS 握手失败")
+                return
+        if conn.out:
+            if not conn.pump():
+                self.drop_job_conn(conn, "写失败")
+                return
+            conn.compact()
+        if conn.close_after_flush and not conn.pending():
+            self.drop_job_conn(conn, "发送错误后关闭")
+            return
+        if mask & selectors.EVENT_READ and conn.handshake_done:
+            self.read_job_ready(conn)
+            if conn.closing:
+                return
+        if not conn.closing:
+            if conn.out and conn.pending():
+                if not conn.pump():
+                    self.drop_job_conn(conn, "写失败")
+                    return
+                conn.compact()
+            self.sync_job_events(conn)
+
+    def read_job_ready(self, conn):
+        try:
+            data = conn.sock.recv(65536)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return
+        except (ssl.SSLError, OSError):
+            self.drop_job_conn(conn, "读失败")
+            return
+        if not data:
+            self.drop_job_conn(conn, "对端关闭")
+            return
+        conn.last_activity = time.time()
+        conn.inbuf += data
+        if len(conn.inbuf) > JOB_LINE_MAX and b"\n" not in conn.inbuf:
+            self.drop_job_conn(conn, "帧过长")
+            return
+        while b"\n" in conn.inbuf:
+            line, conn.inbuf = conn.inbuf.split(b"\n", 1)
+            if conn.inbuf and len(conn.inbuf) > JOB_LINE_MAX:
+                pass
+            line = line.strip()
+            if not line:
+                continue
+            if len(line) > JOB_LINE_MAX:
+                self.drop_job_conn(conn, "帧过长")
+                return
+            self.handle_job_line(conn, line)
+            if conn.closing:
+                return
+
+    def sweep_job_conns(self, now):
+        for conn in list(self.job_conns()):
+            if conn.closing:
+                self.drop_job_conn(conn, "已标记关闭")
+                continue
+            if not conn.handshake_done:
+                if now - conn.created_at > self.cfg.job_handshake_timeout:
+                    self.drop_job_conn(conn, "握手超时")
+                continue
+            if now - conn.last_activity > self.cfg.job_idle_timeout:
+                self.drop_job_conn(conn, "空闲超时")
+
+    def handle_job_line(self, conn, line):
+        try:
+            msg = json.loads(line.decode("utf-8"))
+            if not isinstance(msg, dict):
+                raise ValueError("not an object")
+        except Exception:                                    # noqa: BLE001
+            self.job_error(conn, None, "bad_request", "请求不是合法的 JSON 对象")
+            conn.close_after_flush = True
+            return
+        try:
+            self.dispatch_job_message(conn, msg)
+        except Exception:                                    # noqa: BLE001
+            log.exception("处理控制连接消息时异常")
+            self.job_error(conn, msg.get("id"), "internal", "控制器内部错误")
+
+    def job_error(self, conn, rid, code, detail, close=False):
+        msg = {"type": "error", "code": code, "detail": detail}
+        if rid is not None:
+            msg["id"] = rid
+        conn.queue_msg(msg)
+        if close:
+            conn.close_after_flush = True
+
+    def job_send(self, conn, typ, rid, **fields):
+        msg = {"type": typ}
+        if rid is not None:
+            msg["id"] = rid
+        msg.update(fields)
+        conn.queue_msg(msg)
+
+    def dispatch_job_message(self, conn, msg):
+        typ = msg.get("type")
+        rid = msg.get("id")
+        if not isinstance(typ, str):
+            self.job_error(conn, rid, "bad_request", "缺少 type")
+            return
+        if conn.session_id is None:
+            if typ != "hello":
+                self.job_error(conn, rid, "auth_failed",
+                               "第一条消息必须是 hello", close=True)
+                return
+            self.job_handle_hello(conn, msg, rid)
+            return
+        if typ == "hello":
+            self.job_error(conn, rid, "bad_request", "连接已经完成握手")
+            return
+        if typ == "port_need":
+            self.job_handle_port_need(conn, msg, rid)
+        elif typ == "port_acquire":
+            self.job_handle_port_acquire(conn, msg, rid)
+        elif typ == "port_result":
+            self.job_handle_port_result(conn, msg, rid)
+        elif typ == "session_register":
+            self.job_handle_session_register(conn, msg, rid)
+        elif typ == "ping":
+            self.job_send(conn, "pong", rid)
+        else:
+            self.job_error(conn, rid, "unsupported", "不认识的消息类型")
+
+    def job_handle_hello(self, conn, msg, rid):
+        if msg.get("v") != JOB_PROTOCOL_VERSION:
+            self.job_error(conn, rid, "bad_version", "协议版本不支持", close=True)
+            return
+        token = msg.get("token")
+        sid = msg.get("session_id")
+        job_id = msg.get("job_id")
+        restart = msg.get("restart")
+        node = msg.get("node")
+        node_ip = msg.get("node_ip")
+        if (not isinstance(token, str) or not token
+                or not isinstance(sid, str) or not sid
+                or not isinstance(job_id, int) or isinstance(job_id, bool)
+                or not isinstance(restart, int) or isinstance(restart, bool)
+                or not isinstance(node, str) or not node
+                or not isinstance(node_ip, str) or not node_ip):
+            self.job_error(conn, rid, "bad_request", "hello 字段不合法")
+            return
+        s = self.store.get(sid)
+        if not s or not s.get("token_hash"):
+            self.job_error(conn, rid, "auth_failed", "会话或令牌不匹配", close=True)
+            return
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(str(s["token_hash"]), digest):
+            self.job_error(conn, rid, "auth_failed", "会话或令牌不匹配", close=True)
+            return
+        if int(s.get("job_id") or 0) != job_id:
+            self.job_error(conn, rid, "auth_failed", "作业号不匹配", close=True)
+            return
+        if s["state"] in TERMINAL_STATES:
+            self.job_error(conn, rid, "job_not_running", "会话已结束", close=True)
+            return
+        status, job = self.slurm.job_state(job_id)
+        if status == self.slurm.JOB_UNKNOWN:
+            self.job_error(conn, rid, "unavailable", "暂时无法查询作业状态")
+            return
+        if status != self.slurm.JOB_OK or not job or \
+                job.get("JobState") != "RUNNING":
+            self.job_error(conn, rid, "job_not_running", "作业不在运行状态",
+                           close=True)
+            return
+        actual_node = self.slurm.expand_node(job.get("NodeList"))
+        if not actual_node:
+            self.job_error(conn, rid, "unavailable", "暂时无法解析作业节点")
+            return
+        real_ip = self.slurm.node_ip(actual_node)
+        if not real_ip:
+            self.job_error(conn, rid, "unavailable", "暂时无法解析节点地址")
+            return
+        if actual_node != node or real_ip != node_ip:
+            self.job_error(conn, rid, "node_mismatch",
+                           "上报节点与 Slurm 不一致", close=True)
+            return
+        stored_restart = s.get("job_restart")
+        stored_node_ip = s.get("node_ip")
+        changed = ((stored_restart is not None
+                    and int(stored_restart) != restart)
+                   or (stored_node_ip and stored_node_ip != real_ip))
+        if changed:
+            prefix = "slurmate-sess-%d-%s-" % (s["uid"], s["job_id"])
+            for comment in list((self.nft.session_rules() or {}).keys()):
+                if comment.startswith(prefix):
+                    self.nft.del_by_comment(comment)
+            with self.store.immediate():
+                self.store.delete_session_leases(sid)
+                self.store.update(
+                    sid, state=ST_SUBMITTED, node=actual_node,
+                    node_ip=real_ip, service_port=None, job_restart=restart,
+                    auth_password=None, ssh_host_key=None, service_pid=None,
+                    enrolled_at=None)
+            self.job_running_since.pop(sid, None)
+            self.audit("job_restarted", session=sid, job=job_id,
+                       restart=restart, node=actual_node)
+        else:
+            with self.store.immediate():
+                self.store.update(sid, job_restart=restart, node=actual_node,
+                                  node_ip=real_ip)
+                if s["state"] == ST_RESERVED:
+                    self.store.update(sid, state=ST_SUBMITTED,
+                                      submitted_at=s["submitted_at"] or now_ts())
+        old = self.job_conn_by_session.get(sid)
+        if old is not None and old is not conn:
+            old.queue_msg({"type": "event", "event": "superseded"})
+            if old.pump() and old.pending():
+                old.close_after_flush = True
+            else:
+                self.drop_job_conn(old, "被新连接顶替")
+        conn.session_id = sid
+        conn.job_id = job_id
+        conn.restart = restart
+        conn.node = actual_node
+        conn.node_ip = real_ip
+        conn.last_activity = time.time()
+        self.job_conn_by_session[sid] = conn
+        self.job_send(conn, "hello_ok", rid, v=JOB_PROTOCOL_VERSION,
+                      caps=list(JOB_CAPS))
+        self.audit("job_connected", session=sid, job=job_id,
+                   node=actual_node, restart=restart)
+
+    def _job_bound_session(self, conn, rid):
+        s = self.store.get(conn.session_id)
+        if not s or s["state"] in TERMINAL_STATES:
+            self.job_error(conn, rid, "unknown_session", "会话不存在或已结束")
+            return None
+        return s
+
+    def job_handle_port_need(self, conn, msg, rid):
+        s = self._job_bound_session(conn, rid)
+        if s is None:
+            return
+        count = msg.get("count")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            self.job_error(conn, rid, "bad_count", "端口数量不合法")
+            return
+        if count != 1:
+            self.job_error(conn, rid, "bad_count", "第一版只支持一个服务端口")
+            return
+        if count > self.cfg.max_service_ports_per_session:
+            self.job_error(conn, rid, "bad_count", "端口数量超过上限")
+            return
+        if s.get("service_port_count") is not None and \
+                int(s["service_port_count"]) != count:
+            self.job_error(conn, rid, "bad_count", "端口数量已申报")
+            return
+        with self.store.immediate():
+            self.store.update(s["session_id"], service_port_count=count)
+        self.job_send(conn, "port_need_ok", rid, count=count)
+
+    def job_handle_port_acquire(self, conn, msg, rid):
+        s = self._job_bound_session(conn, rid)
+        if s is None:
+            return
+        slot = msg.get("slot")
+        if not isinstance(slot, int) or isinstance(slot, bool) or slot != 0:
+            self.job_error(conn, rid, "bad_slot", "槽位不合法")
+            return
+        if s.get("service_port_count") is None:
+            self.job_error(conn, rid, "bad_request", "先申报服务端口数量")
+            return
+        if s.get("node_ip") and s.get("node_ip") != conn.node_ip:
+            self.job_error(conn, rid, "node_mismatch", "节点已变化")
+            return
+        lease, code, detail = self.allocate_slot_lease(s, slot, conn.node_ip)
+        if code:
+            self.job_error(conn, rid, code, detail)
+            return
+        if lease["node_ip"] != conn.node_ip:
+            self.job_error(conn, rid, "node_mismatch", "租约节点不一致")
+            return
+        self.job_send(conn, "port_grant", rid, slot=slot,
+                      port=int(lease["port"]), attempt=int(lease["attempt"]))
+
+    def job_handle_port_result(self, conn, msg, rid):
+        s = self._job_bound_session(conn, rid)
+        if s is None:
+            return
+        slot = msg.get("slot")
+        port = msg.get("port")
+        ok = msg.get("ok")
+        if not isinstance(slot, int) or isinstance(slot, bool) or slot != 0:
+            self.job_error(conn, rid, "bad_slot", "槽位不合法")
+            return
+        if (not isinstance(port, int) or isinstance(port, bool)
+                or not (1 <= port <= 65535)):
+            self.job_error(conn, rid, "bad_request", "端口不合法")
+            return
+        if not isinstance(ok, bool):
+            self.job_error(conn, rid, "bad_request", "ok 必须是布尔值")
+            return
+        lease = self.store.lease_for_slot(s["session_id"], slot)
+        if not lease:
+            self.job_error(conn, rid, "lease_expired", "租约已过期或不存在")
+            return
+        if int(lease["port"]) != port:
+            self.job_error(conn, rid, "port_mismatch", "端口与租约不一致")
+            return
+        if ok:
+            if not self.mark_lease_in_use(s["session_id"], slot, port):
+                self.job_error(conn, rid, "lease_expired", "租约已过期或不存在")
+                return
+            self.job_send(conn, "port_result_ok", rid)
+            return
+        reason = msg.get("reason")
+        if reason not in ("busy", "start_failed"):
+            self.job_error(conn, rid, "bad_request", "失败报告缺少合法原因")
+            return
+        new_lease, code, detail = self.replace_slot_lease(
+            s, slot, port, reason)
+        if code:
+            self.job_send(conn, "port_failed", rid, code=code, detail=detail)
+            return
+        self.job_send(conn, "port_grant", rid, slot=slot,
+                      port=int(new_lease["port"]),
+                      attempt=int(new_lease["attempt"]))
+
+    def job_handle_session_register(self, conn, msg, rid):
+        s = self._job_bound_session(conn, rid)
+        if s is None:
+            return
+        node = msg.get("node")
+        node_ip = msg.get("node_ip")
+        partition = msg.get("partition")
+        ports = msg.get("service_ports")
+        auth_mode = msg.get("auth_mode")
+        password = msg.get("auth_password")
+        host_key = msg.get("ssh_host_key")
+        pid = msg.get("service_pid")
+        started = msg.get("job_started_at")
+        if (not isinstance(node, str) or not node
+                or not isinstance(node_ip, str) or not node_ip
+                or not isinstance(partition, str)
+                or not isinstance(ports, list) or len(ports) != 1
+                or not isinstance(ports[0], dict)
+                or not isinstance(ports[0].get("slot"), int)
+                or isinstance(ports[0].get("slot"), bool)
+                or ports[0].get("slot") != 0
+                or not isinstance(ports[0].get("port"), int)
+                or isinstance(ports[0].get("port"), bool)
+                or not isinstance(auth_mode, str) or not auth_mode
+                or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+                or not isinstance(started, int) or isinstance(started, bool)
+                or started < 0):
+            self.job_error(conn, rid, "bad_request", "登记字段不合法")
+            return
+        if host_key is not None and not isinstance(host_key, str):
+            self.job_error(conn, rid, "bad_request", "ssh_host_key 不合法")
+            return
+        if auth_mode == "password":
+            if not isinstance(password, str) or not password:
+                self.job_error(conn, rid, "register_rejected",
+                               "口令模式缺少 auth_password")
+                self.reject(s, "register_rejected:missing_password", None)
+                return
+            if len(password) > 512:
+                self.job_error(conn, rid, "bad_request", "口令过长")
+                return
+        elif password is not None and not isinstance(password, str):
+            self.job_error(conn, rid, "bad_request", "auth_password 不合法")
+            return
+        port = int(ports[0]["port"])
+        if not (1 <= port <= 65535):
+            self.job_error(conn, rid, "bad_request", "端口不合法")
+            return
+
+        def reject_register(detail):
+            self.job_error(conn, rid, "register_rejected", detail)
+            self.reject(s, "register_rejected:%s" % detail, None)
+
+        if node != conn.node or node_ip != conn.node_ip:
+            reject_register("节点与连接不一致")
+            return
+        if node != s.get("node") or node_ip != s.get("node_ip"):
+            reject_register("节点与会话不一致")
+            return
+        lease = self.store.lease_for_slot(s["session_id"], 0)
+        if not lease or int(lease["port"]) != port or lease["node_ip"] != node_ip:
+            reject_register("端口与账本不一致")
+            return
+        status, job = self.slurm.job_state(int(s["job_id"]))
+        if status == self.slurm.JOB_UNKNOWN:
+            self.job_error(conn, rid, "unavailable", "暂时无法查询作业状态")
+            return
+        if status != self.slurm.JOB_OK or not job or \
+                job.get("JobState") != "RUNNING":
+            reject_register("作业不在运行状态")
+            return
+        actual = self.slurm.expand_node(job.get("NodeList"))
+        real_ip = self.slurm.node_ip(actual) if actual else None
+        if actual != node or not real_ip or real_ip != node_ip:
+            reject_register("节点与 Slurm 不一致")
+            return
+        ok, detail = self.nft.add_session_rule(
+            node_ip, port, s["uid"], s["job_id"], s.get("service_plugin"))
+        if not ok:
+            log.warning("会话 %s 装 ACL 失败（作业可重试登记）: %s",
+                        s["session_id"], detail)
+            self.job_error(conn, rid, "internal", "安装 ACL 失败，请重试")
+            return
+        now = now_ts()
+        with self.store.immediate():
+            cur = self.store.lease_for_slot(s["session_id"], 0)
+            if (not cur or int(cur["port"]) != port
+                    or cur["node_ip"] != node_ip):
+                raise RuntimeError("登记时租约已变化")
+            if cur["state"] == "assigned":
+                self.store.update_lease(node_ip, port, state="in_use",
+                                        expires_at=None)
+            self.store.update(
+                s["session_id"], state=ST_ENROLLED, node=node, node_ip=node_ip,
+                service_port=port, service_port_count=1, enrolled_at=now,
+                job_started_at=started, auth_mode=auth_mode,
+                auth_password=(password if auth_mode == "password" else None),
+                ssh_host_key=(host_key.strip() if isinstance(host_key, str)
+                              and host_key.strip() else None),
+                service_pid=pid, last_hb_socket=now, note=None,
+                job_restart=conn.restart)
+        self.enroll_problem.pop(s["session_id"], None)
+        self.audit("enrolled", session=s["session_id"], uid=s["uid"],
+                   job=s["job_id"], node=node, node_ip=node_ip, port=port,
+                   rule=detail)
+        log.info("会话登记: %s (uid=%d job=%s) → %s:%d",
+                 s["session_id"], s["uid"], s["job_id"], node_ip, port)
+        self.job_send(conn, "session_registered", rid)
 
     # ── RPC：接受连接与一条连接的读写 ───────────────────────────────────────
     def accept_ready(self):
@@ -11569,23 +12757,26 @@ class Sessiond(object):
                     d["job_restarts"] = job["Restarts"]
                 d["job_terminal"] = terminal
         if with_secret and s["state"] in ACL_STATES:
-            # 口令由【作业自己生成】并写在 0600 的会话文件里（守护进程从不写用户
-            # 家目录）。这里只读，复用带全部安全检查的读取路径。
-            info, _why = self.load_session_file(s["uid"], s["job_id"])
-            if info:
-                pw = info.get("auth_password")
-                if isinstance(pw, str) and pw:
-                    d["auth_password"] = pw
-                d["auth_mode"] = info.get("auth_mode", d.get("auth_mode"))
-                # 作业内服务的主机公钥（不是秘密，但和口令一起读最省一次文件 IO）。
-                # 客户端用它把这一条预先写进 known_hosts，没有它，那边的 ssh 只能
-                # 首次信任，而"首次"在这条通路上是可以被抢的（见 run.sbatch 里那段）。
-                # 空串 = 这个作业没有主机公钥（有界面的插件分支），此时不放进 d：
-                # 「没有这个字段」和「有这个字段但是空」对客户端是两件事，
-                # 后者会被读成"主机公钥是空的"，那是个没法处理的输入。
-                hk = info.get("ssh_host_key")
+            if s.get("token_hash") and s.get("trust") != "recovered":
+                if s.get("auth_password"):
+                    d["auth_password"] = s["auth_password"]
+                if s.get("auth_mode"):
+                    d["auth_mode"] = s["auth_mode"]
+                hk = s.get("ssh_host_key")
                 if isinstance(hk, str) and hk.strip():
                     d["ssh_host_key"] = hk.strip()
+            else:
+                # 口令由作业写进 0600 的会话文件。旧会话与恢复态继续读文件，
+                # 新会话从数据库读。
+                info, _why = self.load_session_file(s["uid"], s["job_id"])
+                if info:
+                    pw = info.get("auth_password")
+                    if isinstance(pw, str) and pw:
+                        d["auth_password"] = pw
+                    d["auth_mode"] = info.get("auth_mode", d.get("auth_mode"))
+                    hk = info.get("ssh_host_key")
+                    if isinstance(hk, str) and hk.strip():
+                        d["ssh_host_key"] = hk.strip()
         return d
 
     def op_status(self, uid, req):
@@ -12422,9 +13613,15 @@ class Sessiond(object):
             secs = ceiling
         time_str = fmt_slurm_time(secs)
 
-        cands = self.allocate_candidates(cfg.candidates_per_session)
-        if not cands:
-            return self._err(5, "no_port", "端口池暂时没有可用端口")
+        # 服务端口不再在提交时分配：作业落到节点后，由它连上控制连接逐槽位申请。
+        # 令牌在此时生成，数据库只存哈希；原文只进每作业引导信息。
+        token = os.urandom(32).hex()
+        token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+        try:
+            bootstrap = self.job_bootstrap_blob(token)
+        except Exception as e:                               # noqa: BLE001
+            return self._err(6, "submit_failed",
+                             "无法读取站点 CA 生成作业引导信息: %s" % e)
 
         # 注意：这里【不】创建用户目录、也【不】写口令文件。
         # 口令由作业自己生成、写进 0600 的会话文件；用户目录由作业自己
@@ -12449,7 +13646,8 @@ class Sessiond(object):
             #   写在这里只是让"提交之后、第一次心跳之前"那个窗口也说真话。
             keeper=client_id,
             requested_time=time_str, job_id=None, state=ST_RESERVED,
-            candidates=",".join(str(c) for c in cands),
+            token_hash=token_hash, service_port_count=None, job_restart=0,
+            legacy_candidates=None,
             # 这里只是登记那一刻的初值，作业跑起来后会用它自己写进会话文件的那份
             # 覆盖。初值就跟服务种类一致，免得中间态自相矛盾。
             auth_mode=pcfg.session_auth_mode,
@@ -12458,18 +13656,8 @@ class Sessiond(object):
             service_plugin="%s@%s" % (spec.id, spec.version),
             created_at=now)
 
-        # 口令通过【文件】传递，不经过环境变量（scontrol show job 可能暴露
-        # Environment 字段）。作业读文件、退出时删除。
         env = {
             "SLURMATE_SESSION_ID": sid,
-            # 分隔符是分号，不是逗号。实测（计算节点上，Slurm 的 --export）：
-            #     --export=ALL,SLURMATE_CANDIDATES=55001,55002,55003,AFTER=ok
-            #   作业收到的 SLURMATE_CANDIDATES 是 55001，Slurm 按逗号切
-            #   --export，后面那两段被当成"要导出的变量名"（未设置 → 丢掉）。
-            #   于是六个候选端口有五个静默消失，pick_port_and_start 只试一个，
-            #   那个端口恰好被占用时作业就以"候选端口全部失败"退出，一条指向
-            #   错误方向的错误信息，而且时有时无。分号实测可以完好穿过 --export。
-            "SLURMATE_CANDIDATES": ";".join(str(c) for c in cands),
             # 这是【请求】：空串（权限查不到而退化）或者一列候选，都由 Slurm
             # 做最终决定。作业侧读它只用于日志；会话文件里那一格记的是实际
             # 落到的那个（`$SLURM_JOB_PARTITION`，见 run.sbatch）。
@@ -12500,6 +13688,7 @@ class Sessiond(object):
             "SLURMATE_LOG_DIR_MAX_BYTES": str(cfg.log_dir_max_bytes),
             "SLURMATE_PORT_MIN": str(cfg.port_start),
             "SLURMATE_PORT_MAX": str(cfg.port_end),
+            "SLURMATE_JOB_START_TIMEOUT": str(cfg.job_start_timeout),
             # ── 服务种类与它需要的东西 ──
             "SLURMATE_SERVICE_KIND": kind,
             # 公钥可以走环境变量：它不是秘密（与"口令绝不走环境变量"是两回事，
@@ -12517,7 +13706,7 @@ class Sessiond(object):
         # 路径分量，不可能拼出 `../`。
         job_script = os.path.join(cfg.jobs_dir, spec.id + ".sbatch")
         job_id, why = self.slurm.submit(sess, env, home, uid, user,
-                                        job_script, kind)
+                                        job_script, kind, bootstrap=bootstrap)
         if job_id is None:
             self.store.update(sid, state=ST_REJECTED, ended_at=now_ts(),
                               note="submit_failed")
@@ -12528,11 +13717,11 @@ class Sessiond(object):
         self.audit("submitted", session=sid, uid=uid, job=job_id,
                    partition=partition or None, account=acct,
                    cpus=cpus, mem=mem, gres=gres,
-                   candidates=cands, time=time_str, service_kind=kind)
+                   time=time_str, service_kind=kind)
         log.info("已提交: uid=%d job=%s partition=%s cpus=%d mem=%s gres=%s "
-                 "candidates=%s time=%s",
+                 "time=%s",
                  uid, job_id, partition or "(Slurm 默认)", cpus, mem,
-                 gres_spec(gres) or "(不占)", cands, time_str)
+                 gres_spec(gres) or "(不占)", time_str)
         # 分区与 `session_view` 同一种形状：实际落到的那个，不知道就是 null；
         #   `partitions` 是这一次交给 Slurm 的候选列。两处各写一种形状的话，
         #   客户端要按"这是提交回包还是状态推送"分两套读法。
@@ -12540,7 +13729,7 @@ class Sessiond(object):
                "partition": parts[0] if len(parts) == 1 else None,
                "partitions": parts if len(parts) > 1 else None,
                "resources": {"cpus": cpus, "mem": mem, "gres": gres},
-               "candidates": cands, "requested_time": time_str}
+               "requested_time": time_str}
         if warning:
             # 服务端替用户做了决定（改了内存、截断了时间、或没按他以为的方式挑
             # 分区）时必须说出来。静默地替他决定正是这个项目一路在清的那类
@@ -12900,6 +14089,10 @@ def main():
         _rp = reserved_ports_warning(cfg)
         if _rp:
             print("  %s" % _rp)
+        for _w in getattr(cfg, "deprecated_warnings", []):
+            print("  提示: %s" % _w)
+        print("  控制连接      : %s:%d（TLS）"
+              % (cfg.job_listener_bind, cfg.job_listener_port))
         print("  socket        : %s" % cfg.socket_path)
         print("  数据库        : %s" % cfg.db_path)
         print("  作业脚本目录  : %s" % cfg.jobs_dir)
@@ -13122,7 +14315,11 @@ def main():
                   "以及 setuid 代表用户提交作业）。诊断用 --check 不需要 root。")
         return 1
 
-    d = Sessiond(cfg)
+    try:
+        d = Sessiond(cfg)
+    except Exception as e:                                   # noqa: BLE001
+        log.error("启动失败：%s", e)
+        return 1
     rc = 0
     try:
         if not d.start():

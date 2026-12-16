@@ -8,16 +8,19 @@
 > 「要写一个新后端」那张清单在 [IMPLEMENTING.md](IMPLEMENTING.md) —— 一份清单是
 > 实现指引，不是契约。
 
+> 作业与控制器的服务端口控制连接见
+> [SERVICE-PORT-PROTOCOL.md](SERVICE-PORT-PROTOCOL.md)。那一份是第一期的实现协议。
+
 ---
 
 ## 〇、协议版本
 
-当前版本：v0.40。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
+当前版本：v0.41。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
 三件东西，是一件的三个落点。四处声明由 `.github/workflows/checks.yml` 断言。
 
-`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.40`，而
+`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.41`，而
 `client/package.json` 与 `client/package-lock.json` 的 `version` 是三段
-（`0.40.0`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
+（`0.41.0-rc1`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
 它，两段会被当场拒掉（`Invalid version`）。协议版本 = 包版本的前两段，断言比的
 就是这四处的前两段。
 
@@ -728,7 +731,7 @@ F14 已经修掉：配额数的那个集合（`OCCUPYING_STATES`）含 `reserved
                             "error": null, "cold_keys": [], "notice_keys": []}},
  "sessions": {"active": 2},
  "plugins": {"total": 2, "enabled": 1},
- "port_range": [55001, 55999], "nft_table": true,
+ "port_range": [61000, 65530], "nft_table": true,
  "draining": {"until": 0}}
 ```
 
@@ -1262,7 +1265,7 @@ association 求交。客户端不再自己维护一份「用途 → 分区」的
 {"session_id": "9f2c…", "job_id": 12345, "state": "submitted",
  "partition": null, "partitions": ["2080TI", "A6000"],
  "resources": {"cpus": 2, "mem": "8G", "gres": null},
- "candidates": [55001, 55002, ...], "requested_time": "12:00:00"}
+ "requested_time": "12:00:00"}
 ```
 
 `partition` 是实际落到的那个分区，界面要显示出来。它常常是 `null`：缺省提交把
@@ -1675,7 +1678,7 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 {"socket": true, "table": true, "rules_readable": true,
  "rules_count": 3, "active_sessions": 3, "pending_sessions": 1,
  "consistent": true,
- "port_range": [55001, 55999],
+ "port_range": [61000, 65530],
  "version": "0.37", "last_tick_at": 1790301794,
  "tick_age_seconds": 2, "last_tick_error": null,
  "auth_mode_none": 0,

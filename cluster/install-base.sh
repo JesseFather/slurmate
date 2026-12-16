@@ -137,6 +137,11 @@ DEPLOY_DIR="${SHARE_DIR}/deploy"
 #   写方，就多一次"脚本以为装到了 A、守护进程扫的是 B"的机会。
 CONF_DIR="/etc/slurmate"
 CONF="${CONF_DIR}/slurmate.conf"
+TLS_DIR="${CONF_DIR}/tls"
+TLS_CA="${TLS_DIR}/job-service-ca.crt"
+TLS_CA_KEY="${TLS_DIR}/job-service-ca.key"
+TLS_CERT="${TLS_DIR}/job-service.crt"
+TLS_KEY="${TLS_DIR}/job-service.key"
 UNIT="/etc/systemd/system/slurmate-sessiond.service"
 SERVICE="slurmate-sessiond.service"
 
@@ -1062,6 +1067,13 @@ if [[ "$MODE" == "uninstall" ]]; then
         rm -f "$f" || die "删除 ${f} 失败（正在回滚）"
         ok "已删除 ${f}"
     done
+
+    # 站点证书目录：只属于本站，卸载时一并删除。
+    if [[ -d "$TLS_DIR" ]]; then
+        txn_save_dir "$TLS_DIR" || die "无法备份 ${TLS_DIR}（正在回滚）"
+        rm -rf "$TLS_DIR" || die "删除 ${TLS_DIR} 失败（正在回滚）"
+        ok "已删除 ${TLS_DIR}"
+    fi
 
     # 本机卸载器的载荷：先整棵备份，再删。脚本此刻跑在 /tmp 的副本上
     #   （见 cluster/slurmate-uninstall），删掉这一棵不会打断它。
@@ -1992,6 +2004,80 @@ else
     install_one "${SRC_DIR}/slurmate.conf.example" "$CONF" 644
 fi
 
+# ── 站点自包含的作业控制连接证书 ──
+# 只放在站点配置目录下，不写入系统信任库；卸载时一并删除。
+ensure_job_tls() {
+    local host short san csr extf ep h ipre old_umask
+    local -a hosts=()
+    if [[ -s "$TLS_CERT" && -s "$TLS_KEY" && -s "$TLS_CA" ]]; then
+        info "保留已有站点证书：${TLS_DIR}"
+        return 0
+    fi
+    if [[ -e "$TLS_CERT" || -e "$TLS_KEY" || -e "$TLS_CA" || -e "$TLS_CA_KEY" ]]; then
+        die "证书目录 ${TLS_DIR} 不完整。删除该目录后重跑本脚本以重新生成。"
+    fi
+    if [[ "$DRYRUN" -eq 1 ]]; then
+        echo "  [演练] 在 ${TLS_DIR} 生成本站点私有 CA 与服务器证书"
+        return 0
+    fi
+    if ! command -v openssl >/dev/null 2>&1; then
+        die "生成站点证书需要 openssl，本机未找到。装上后重跑本脚本。"
+    fi
+    host="$(hostname -f 2>/dev/null || hostname)"
+    short="$(hostname -s 2>/dev/null || echo "$host")"
+    hosts=("$host")
+    [[ "$short" != "$host" ]] && hosts+=("$short")
+    if [[ -r "$CONF" ]]; then
+        ep="$(sed -n 's/^[[:space:]]*job_endpoints[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' "$CONF" | head -n1)"
+        if [[ -n "$ep" ]]; then
+            local IFS=','
+            for h in $ep; do
+                h="${h%%:*}"
+                [[ -n "$h" ]] && hosts+=("$h")
+            done
+        fi
+    fi
+    san=""
+    for h in "${hosts[@]}"; do
+        if [[ "$h" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            ipre="IP:${h}"
+        else
+            ipre="DNS:${h}"
+        fi
+        san="${san:+${san},}${ipre}"
+    done
+    txn_mkdir_p "$TLS_DIR" 1 || die "无法创建证书目录 ${TLS_DIR}"
+    txn_mode "$TLS_DIR"
+    chmod 700 "$TLS_DIR" || die "无法设置证书目录权限"
+    for h in "$TLS_CERT" "$TLS_KEY" "$TLS_CA" "$TLS_CA_KEY"; do
+        txn_backup "$h" || die "无法记录证书文件 ${h} 的回滚状态"
+    done
+    csr="${WORK_DIR}/job-service.csr"
+    extf="${WORK_DIR}/job-service.ext"
+    old_umask="$(umask)"
+    umask 077
+    openssl genrsa -out "$TLS_CA_KEY" 2048 >/dev/null 2>&1 \
+        || die "生成站点 CA 私钥失败"
+    openssl req -x509 -new -key "$TLS_CA_KEY" -sha256 -days 3650 \
+        -subj "/CN=Slurmate Job Service CA" -out "$TLS_CA" >/dev/null 2>&1 \
+        || die "生成站点 CA 证书失败"
+    openssl genrsa -out "$TLS_KEY" 2048 >/dev/null 2>&1 \
+        || die "生成服务器私钥失败"
+    openssl req -new -key "$TLS_KEY" -subj "/CN=${host}" -out "$csr" >/dev/null 2>&1 \
+        || die "生成服务器证书请求失败"
+    printf 'subjectAltName=%s\n' "$san" >"$extf"
+    openssl x509 -req -in "$csr" -CA "$TLS_CA" -CAkey "$TLS_CA_KEY" \
+        -CAcreateserial -days 3650 -sha256 -extfile "$extf" \
+        -out "$TLS_CERT" >/dev/null 2>&1 \
+        || die "签发服务器证书失败"
+    chmod 600 "$TLS_KEY" "$TLS_CA_KEY" || die "设置私钥权限失败"
+    chmod 644 "$TLS_CERT" "$TLS_CA" || die "设置证书权限失败"
+    rm -f "$csr" "$extf" "${TLS_DIR}/job-service-ca.srl" 2>/dev/null || true
+    umask "$old_umask"
+    ok "已生成站点自包含证书：${TLS_DIR}"
+}
+ensure_job_tls
+
 # ── systemd 单元：逐字安装 ──
 # 它里面没有任何按站点替换的东西：沙箱那一条走 ProtectSystem=strict，家目录
 #   挂在哪由内核那一侧盖住，不需要站点报路径。（从前这里是从模板渲染的，
@@ -2083,6 +2169,31 @@ if [[ "$DRYRUN" -eq 0 ]]; then
     if [[ "$NORESTART" -eq 1 ]]; then
         info "按 --no-restart 跳过重启。守护进程仍在用启动时那一份配置。"
     else
+        # 迁移前的数据库备份：新守护进程启动时会把旧库自动迁移到新版本；
+        #   若这次部署回滚，必须把迁移前的库放回去（与守护进程自己留的
+        #   claims.db.pre-vN 备份互补，这里保证旧基座能直接接着跑）。
+        if [[ -e "$STATE_DIR/claims.db" ]]; then
+            _db_pre="${WORK_DIR}/claims.db.pre-migration"
+            if ! "$PY" - "$STATE_DIR/claims.db" "$_db_pre" <<'PYDB'
+import sqlite3
+import sys
+src = sqlite3.connect(sys.argv[1])
+dst = sqlite3.connect(sys.argv[2])
+try:
+    src.backup(dst)
+    dst.commit()
+finally:
+    dst.close()
+    src.close()
+PYDB
+            then
+                die "无法备份迁移前的 claims.db（未重启服务）"
+            fi
+            chmod 600 "$_db_pre" 2>/dev/null || true
+            txn_note "restore" "$STATE_DIR/claims.db" "$_db_pre"
+            [[ -e "${STATE_DIR}/claims.db-wal" ]] && txn_note "remove" "${STATE_DIR}/claims.db-wal"
+            [[ -e "${STATE_DIR}/claims.db-shm" ]] && txn_note "remove" "${STATE_DIR}/claims.db-shm"
+        fi
         # 记在动作之前：即使 restart 把旧进程停掉了却没能拉起新的，
         #   回滚也必须在这一点上把旧守护进程重新启动。
         txn_note "meta" "service_touched" "1"

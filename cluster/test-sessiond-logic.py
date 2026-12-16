@@ -474,6 +474,13 @@ def make_config(mod, tmpdir):
     for name in ("sbatch", "scancel", "squeue", "scontrol", "sacctmgr"):
         stub = write_stub(os.path.join(bindir, name), "exit 0\n")
         text = re.sub(r"(?m)^%s\s*=.*$" % name, "%s = %s" % (name, stub), text)
+    tls_dir = os.path.join(tmpdir, "tls")
+    os.makedirs(tls_dir, exist_ok=True)
+    ca_path = os.path.join(tls_dir, "job-service-ca.crt")
+    with open(ca_path, "w", encoding="utf-8") as _f:
+        _f.write("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n")
+    text = re.sub(r"(?m)^job_tls_ca\s*=.*$",
+                  "job_tls_ca = %s" % ca_path, text)
     p = os.path.join(tmpdir, "slurmate.conf")
     with open(p, "w", encoding="utf-8") as f:
         f.write(text)
@@ -823,7 +830,7 @@ def main():
 
     # ── 1. 配置解析（通用键 + [plugin:*] 块）───────────────────────────────
     section("1. 配置解析", first=True)
-    check("端口池解析", cfg.port_start == 55001 and cfg.port_end == 55999,
+    check("端口池解析", cfg.port_start == 61000 and cfg.port_end == 65530,
           "%d-%d" % (cfg.port_start, cfg.port_end))
     check("示例配置里没有认不出的键", cfg.unknown_keys == [], str(cfg.unknown_keys))
     check("闪断/孤儿阈值 300/1800",
@@ -1109,10 +1116,10 @@ def main():
         t.__dict__["reserved_ranges"] = _parse_ranges(spec)
         return [e for e in t.validate() if "重叠" in e]
 
-    # 与 55001-55999 的关系：覆盖下界、覆盖上界、整段覆盖 → 都必须被拦
-    for spec, want_hit in (("50000-56000", True), ("55001-55001", True),
-                           ("55999-60000", True), ("1000-49999", False),
-                           ("56000-60000", False), ("5000-49999,50000-55000", False)):
+    # 与 61000-65530 的关系：覆盖下界、覆盖上界、整段覆盖 → 都必须被拦
+    for spec, want_hit in (("60000-62000", True), ("61000-61000", True),
+                           ("65530-66000", True), ("1000-59999", False),
+                           ("66000-70000", False), ("5000-59999,60000-60500", False)):
         hit = bool(overlap_of(spec))
         check("reserved_ranges=%-24s → %s" % (spec, "拦下" if want_hit else "放行"),
               hit == want_hit, str(overlap_of(spec)))
@@ -1143,36 +1150,32 @@ def main():
     st.insert(session_id="s1", uid=UID, user="alice",
               partition="2080TI", account="myaccount", cpus=2, mem="4G",
               requested_time="12:00:00", job_id=5712, state=mod.ST_ENROLLED,
-              candidates="55001,55002", created_at=now, service_port=55001,
+              legacy_candidates="55001,55002", created_at=now, service_port=55001,
               node_ip="192.0.2.11")
     check("插入后可读回", st.get("s1")["state"] == mod.ST_ENROLLED)
     check("按 uid 查询", len(st.by_uid(UID)) == 1)
     check("占位计数", st.count_occupying(UID) == 1)
-    check("活跃端口包含候选集",
-          st.active_ports() == {55001, 55002}, str(st.active_ports()))
+    check("旧会话候选进入全局避让",
+          st.legacy_avoid_ports() == {55001, 55002}, str(st.legacy_avoid_ports()))
 
-    # 端口唯一索引：同 (node_ip, service_port) 的第二个活跃会话必须失败
+    # 租约主键按 (node_ip, port)：同节点同端口只能有一条
+    st.insert_lease("192.0.2.11", 61001, "s1", 5712, 0, "in_use", 1, now)
     try:
-        st.insert(session_id="s2", uid=2003, user="other",
-                  partition="2080TI", account="myaccount", cpus=2, mem="4G",
-                  requested_time="12:00:00", job_id=1002, state=mod.ST_ENROLLED,
-                  candidates="55001", created_at=now, service_port=55001,
-                  node_ip="192.0.2.11")
-        check("同节点同端口的第二个活跃会话被唯一索引拒绝", False, "竟然插进去了")
+        st.insert_lease("192.0.2.11", 61001, "s2", 5713, 0, "in_use", 1, now)
+        check("同一节点同端口只允许一条租约", False, "竟然插进去了")
     except Exception:                                        # noqa: BLE001
-        check("同节点同端口的第二个活跃会话被唯一索引拒绝", True)
-
-    # 但已释放的不应阻塞复用
-    st.update("s1", state=mod.ST_RELEASED, ended_at=now)
-    try:
-        st.insert(session_id="s3", uid=2003, user="other",
-                  partition="2080TI", account="myaccount", cpus=2, mem="4G",
-                  requested_time="12:00:00", job_id=1003, state=mod.ST_ENROLLED,
-                  candidates="55001", created_at=now, service_port=55001,
-                  node_ip="192.0.2.11")
-        check("已释放的端口可被复用", True)
-    except Exception as e:                                   # noqa: BLE001
-        check("已释放的端口可被复用", False, str(e))
+        check("同一节点同端口只允许一条租约", True)
+    st.insert_lease("192.0.2.12", 61001, "s2", 5713, 0, "in_use", 1, now)
+    check("不同节点可以分配同一个端口号", st.get_lease("192.0.2.12", 61001) is not None)
+    st.add_conflict("192.0.2.11", 61002, now + 60)
+    check("冲突号在冷却期内生效", st.conflict_active("192.0.2.11", 61002, now))
+    st.purge_expired(now + 61)
+    check("过期冲突与过期 assigned 租约被清理",
+          not st.conflict_active("192.0.2.11", 61002, now + 61))
+    st.insert_lease("192.0.2.11", 61003, "s1", 5712, 1, "assigned", 1, now,
+                    now + 10)
+    st.purge_expired(now + 11)
+    check("assigned 过期即释放", st.get_lease("192.0.2.11", 61003) is None)
 
     st.record_reject(UID, "test")
     check("拒绝计数", st.reject_count_since(UID, now - 10) == 1)
@@ -1181,26 +1184,63 @@ def main():
     # ── 5. 端口分配 ─────────────────────────────────────────────────────────
     section("5. 端口分配")
     d = mod.Sessiond(cfg)
-    st2 = mod.Store(cfg.db_path)
-    d.store = st2
-    cands = d.allocate_candidates(6)
-    check("分配出 6 个候选", len(cands) == 6, str(cands))
-    check("候选都在区间内",
-          all(cfg.port_start <= c <= cfg.port_end for c in cands), str(cands))
-    check("候选互不重复", len(set(cands)) == len(cands))
-    check("候选避开了活跃端口", not (set(cands) & {55001}), str(cands))
-    cands2 = d.allocate_candidates(6)
-    check("第二次分配不与第一次重叠", not (set(cands) & set(cands2)),
-          "%s vs %s" % (cands, cands2))
-    # 池耗尽：应返回"除已被占用之外的全部"
-    pool_size = cfg.port_end - cfg.port_start + 1
-    in_use = d.store.active_ports()
-    many = d.allocate_candidates(pool_size + 5)
-    check("请求超过池容量时返回可用的全部",
-          len(many) == pool_size - len(in_use),
-          "得到 %d，期望 %d（池 %d，占用 %d）"
-          % (len(many), pool_size - len(in_use), pool_size, len(in_use)))
-    st2.close()
+    ok_here = []
+    base = {"uid": UID, "user": "alice", "partition": "2080TI",
+            "account": "myaccount", "cpus": 2, "mem": "4G",
+            "requested_time": "12:00:00", "created_at": now,
+            "auth_mode": "password"}
+    d.store.insert(session_id="p1", job_id=9001, state=mod.ST_SUBMITTED,
+                   token_hash="x", **base)
+    d.store.insert(session_id="p2", job_id=9002, state=mod.ST_SUBMITTED,
+                   token_hash="y", uid=UID + 1, user="bob",
+                   partition="2080TI", account="myaccount", cpus=2, mem="4G",
+                   requested_time="12:00:00", created_at=now,
+                   auth_mode="password")
+    s1 = d.store.get("p1")
+    lease1, code, _why = d.allocate_slot_lease(s1, 0, "192.0.2.11")
+    check("按节点分配一个租约",
+          code is None and lease1 and cfg.port_start <= lease1["port"] <= cfg.port_end,
+          str(lease1))
+    d.port_cursor = cfg.port_start
+    s2 = d.store.get("p2")
+    lease2, code2, _why2 = d.allocate_slot_lease(s2, 0, "192.0.2.12")
+    check("不同节点可拿到同一个端口号",
+          code2 is None and lease2 and lease2["port"] == lease1["port"],
+          "%s / %s" % (lease1, lease2))
+    lease_again, code_again, _ = d.allocate_slot_lease(s1, 0, "192.0.2.11")
+    check("重复申请槽位返回同一个端口",
+          code_again is None and lease_again["port"] == lease1["port"])
+    check("端口确认前是 assigned", lease_again["state"] == "assigned")
+    check("报告可用后进入 in_use",
+          d.mark_lease_in_use("p1", 0, lease1["port"])
+          and d.store.get_lease("192.0.2.11", lease1["port"])["state"] == "in_use")
+    # busy 换号：旧号进冲突表，槽位换新号，次数加一
+    new_lease, code, _ = d.replace_slot_lease(s1, 0, lease1["port"], "busy")
+    check("busy 换号并记录冲突",
+          code is None and new_lease and new_lease["port"] != lease1["port"]
+          and new_lease["attempt"] == 2
+          and d.store.conflict_active("192.0.2.11", lease1["port"], mod.now_ts()),
+          str(new_lease))
+    # start_failed 不写冲突，但同样消耗次数
+    old_port = new_lease["port"]
+    new_lease2, code, _ = d.replace_slot_lease(s1, 0, old_port, "start_failed")
+    check("start_failed 换号不写冲突",
+          code is None and new_lease2 and new_lease2["attempt"] == 3
+          and not d.store.conflict_active("192.0.2.11", old_port, mod.now_ts()),
+          str(new_lease2))
+    # 旧排队会话的候选端口全局避让
+    d.store.insert(session_id="old1", uid=UID + 2, user="carol",
+                   partition="2080TI", account="myaccount", cpus=2, mem="4G",
+                   requested_time="12:00:00", job_id=None, state=mod.ST_SUBMITTED,
+                   legacy_candidates="61000,61001", created_at=now,
+                   auth_mode="password")
+    d.store.insert(session_id="p3", job_id=9003, state=mod.ST_SUBMITTED,
+                   token_hash="z", **base)
+    d.port_cursor = 61000
+    lease3, code3, _ = d.allocate_slot_lease(d.store.get("p3"), 0, "192.0.2.13")
+    check("分配跳过旧会话全局避让端口",
+          code3 is None and lease3["port"] not in (61000, 61001), str(lease3))
+    d.store.close()
 
     # ── 6. nft comment 格式 ─────────────────────────────────────────────────
     section("6. nft comment")
@@ -1446,7 +1486,7 @@ def main():
 
     # ── 8. validate_session：防伪造 ────────────────────────────────────────
     section("8. validate_session（防伪造）")
-    sess = {"uid": UID, "job_id": 5712, "candidates": "55017,55018"}
+    sess = {"uid": UID, "job_id": 5712, "legacy_candidates": "55017,55018"}
     job = {"JobState": "RUNNING", "NodeList": "node01"}
 
     info, _ = d.load_session_file(UID, 5712)
@@ -1477,7 +1517,7 @@ def main():
           d.validate_session(sess, dict(info, node="node04"), job)
           == (False, "node_mismatch_with_slurm"))
     # 关键：端口必须来自守护进程分配的那几个 —— 这是防伪造的核心
-    sprawl = {"uid": UID, "job_id": 5712, "candidates": "55017,55018"}
+    sprawl = {"uid": UID, "job_id": 5712, "legacy_candidates": "55017,55018"}
     ok, why = d.validate_session(sprawl, dict(info, service_port=55019), job)
     check("用户自造端口（不在候选集）→ 拒绝", not ok and why == "port_not_in_candidates",
           str(why))
@@ -1489,7 +1529,7 @@ def main():
     _now = int(time.time())
     _sess = {"session_id": "start-1", "uid": UID, "job_id": 5712,
              "submitted_at": _now, "created_at": _now,
-             "candidates": "55017,55018"}
+             "legacy_candidates": "55017,55018"}
     _rejected = []
     _real_reject = d.reject
     d.reject = lambda s, why, i: _rejected.append(why)
@@ -1535,7 +1575,7 @@ def main():
         d.store.insert(session_id="stuck-1", uid=UID, user="alice",
                        job_id=5712, partition="2080TI", account="acct",
                        cpus=2, mem="8G", requested_time="1:00:00",
-                       state=mod.ST_SUBMITTED, candidates="55017,55018",
+                       state=mod.ST_SUBMITTED, legacy_candidates="55017,55018",
                        created_at=_now2 - 120, submitted_at=_now2 - 120,
                        trust="owned")
         write_session("job-5712.json", good, mode=0o644)
@@ -1564,7 +1604,7 @@ def main():
         d.store.insert(session_id="stuck-2", uid=UID, user="alice",
                        job_id=5712, partition="2080TI", account="acct",
                        cpus=2, mem="8G", requested_time="1:00:00",
-                       state=mod.ST_SUBMITTED, candidates="55019,55020",
+                       state=mod.ST_SUBMITTED, legacy_candidates="55019,55020",
                        created_at=_now2 - 120, submitted_at=_now2 - 120,
                        trust="owned")
         d.nft.add_session_rule = lambda *a, **k: (False, "nft: 权限不足")
@@ -1883,7 +1923,7 @@ exit 0
 
     # ── 12. node_ip 必须与 Slurm 交叉核对（M2 回归）──────────────────────
     section("12. node_ip 与 Slurm 交叉核对")
-    sess2 = {"uid": UID, "job_id": 5712, "candidates": "55017,55018"}
+    sess2 = {"uid": UID, "job_id": 5712, "legacy_candidates": "55017,55018"}
     job_real = {"JobState": "RUNNING", "NodeList": "node01"}
     good_info = {"schema": 1, "job_id": 5712, "uid": UID,
                  "node": "node01", "node_ip": "192.0.2.11",
@@ -2136,7 +2176,8 @@ exit 0
         d.cluster = mod.Cluster(cfg, d.slurm)
         captured.clear()
 
-        def _sub(sess, env, h, u, usr, job_script, service_kind):
+        def _sub(sess, env, h, u, usr, job_script, service_kind,
+                 bootstrap=None):
             captured["sess"] = _Captured(sess)
             captured["env"] = _Captured(env)
             # 顺带记下这一节唯一看得见作业脚本的地方：submit 被打桩之后，
@@ -2144,6 +2185,7 @@ exit 0
             #   用例负责断言路径算得对，这里只保证传下来了。
             captured["job_script"] = job_script
             captured["service_kind"] = service_kind
+            captured["bootstrap"] = bootstrap
             return 12345, None
         d.slurm.submit = _sub
 
@@ -4229,12 +4271,12 @@ exit 0
     d.store.insert(session_id="s-known", uid=UID, user="alice",
                    partition="A6000", account="acct", cpus=2, mem="8G",
                    requested_time="1:00:00", state=mod.ST_ENROLLED,
-                   candidates="55001", created_at=mod.now_ts(),
+                   legacy_candidates="55001", created_at=mod.now_ts(),
                    service_kind=RELAY)
     d.store.insert(session_id="s-unknown", uid=UID, user="alice",
                    partition="A6000", account="acct", cpus=2, mem="8G",
                    requested_time="1:00:00", state=mod.ST_ENROLLED,
-                   candidates="55002", created_at=mod.now_ts())
+                   legacy_candidates="55002", created_at=mod.now_ts())
     # with_secret=False：这两行的 job_id 是空的，而取口令那条路要按 job_id 读会话
     # 文件。这里要验的只是 service_kind 的渲染，与口令无关。
     check("session_view 报出 service_kind",
@@ -4374,22 +4416,25 @@ exit 0
     check("本版刚建出来的库不被拒绝 —— 判据漂了就会误杀合法库",
           _cfg3.validate() == [], str(_cfg3.validate()))
 
-    # 19.9 候选端口表的分隔符
-    # 实测（在计算节点上）：`--export=ALL,SLURMATE_CANDIDATES=55001,55002,55003,AFTER=ok`
-    # 传给作业的 SLURMATE_CANDIDATES 是 55001 —— Slurm 按逗号切 --export，
-    # 后两段被当成"要导出的变量名"、未设置于是丢掉。六个候选端口有五个静默消失，
-    # 那个仅剩的端口恰好被占时作业就以"候选端口全部失败"退出。
+    # 19.9 提交时不再传候选端口，改为令牌与引导信息
     _r, _s, _e = run_submit({"op": "submit"})
-    _cands_env = _e.get("SLURMATE_CANDIDATES", "")
-    check("候选端口表用分号分隔（逗号会被 sbatch 的 --export 切碎，只剩第一个）",
-          ";" in _cands_env and "," not in _cands_env, repr(_cands_env))
-    # 全部走 `.get`：提交失败时 `_s` 是那个"缺键给 None"的容器，裸下标会抛
-    #   AttributeError 把脚本带崩（见第 18 节 `_Captured` 那段说明）。
-    _db_cands = (_s.get("candidates") or "")
-    check("候选个数没被截断成一个",
-          bool(_cands_env) and len(_cands_env.split(";")) == len(_db_cands.split(",")),
-          "%d 个 vs 数据库里 %d 个"
-          % (len(_cands_env.split(";")), len(_db_cands.split(","))))
+    check("新流程不向作业传候选端口", "SLURMATE_CANDIDATES" not in _e,
+          repr(_e.get("SLURMATE_CANDIDATES")))
+    check("数据库里有令牌哈希而没有旧候选集",
+          bool(_s.get("token_hash")) and not _s.get("legacy_candidates"),
+          "%r / %r" % (_s.get("token_hash"), _s.get("legacy_candidates")))
+    _bs = captured.get("bootstrap") or ""
+    try:
+        _boot = json.loads(base64.b64decode(_bs).decode("utf-8"))
+    except Exception:                                        # noqa: BLE001
+        _boot = {}
+    check("引导信息带端点、站点证书与令牌",
+          bool(_bs) and _boot.get("v") == 1 and _boot.get("token")
+          and _boot.get("endpoints") and _boot.get("ca"),
+          repr(_boot))
+    check("令牌不进作业全局环境",
+          all(v != _boot.get("token") for v in _e.values()),
+          "令牌出现在了环境里")
 
     # 19.10 作业内服务的主机公钥
     # 客户端拿它把这一条【预先】写进 known_hosts，从而能用 StrictHostKeyChecking yes
@@ -4413,7 +4458,7 @@ exit 0
                    node_ip="192.0.2.20", service_port=55003,
                    partition="A6000", account="acct", cpus=2, mem="8G",
                    requested_time="1:00:00", state=mod.ST_ENROLLED,
-                   candidates="55003", created_at=mod.now_ts(),
+                   legacy_candidates="55003", created_at=mod.now_ts(),
                    service_kind=RELAY)
     _real_load, _real_slurm = d.load_session_file, d.slurm
     d.slurm = _FakeSlurmNoJob()
@@ -8271,7 +8316,7 @@ exit 0
             partition="debug", account="myaccount", cpus=0, mem="",
             requested_time="?", job_id=9999, state=mod.ST_ENROLLED,
             node="n1", node_ip="192.0.2.11", service_port=55888,
-            candidates="55888", auth_mode="password",
+            legacy_candidates="55888", auth_mode="password",
             created_at=mod.now_ts(), enrolled_at=mod.now_ts(),
             submitted_at=mod.now_ts(), trust="recovered",
             note="recovered_from_rule")
@@ -8494,7 +8539,7 @@ exit 0
                            cpus=2, mem="8G", requested_time="1:00:00",
                            state=mod.ST_ENROLLED, node="node01",
                            node_ip="192.0.2.11", service_port=55000 + (_jid % 100),
-                           candidates="55000", created_at=_js_clock[0],
+                           legacy_candidates="55000", created_at=_js_clock[0],
                            enrolled_at=_js_clock[0],
                            last_hb_socket=_js_clock[0], trust="recovered")
             # Requeue=1 是集群上最常见的取值（见真机输出），所以非终态一律用它 ——
@@ -8510,7 +8555,7 @@ exit 0
                            cpus=2, mem="8G", requested_time="1:00:00",
                            state=mod.ST_ENROLLED, node="node01",
                            node_ip="192.0.2.11", service_port=55000 + (_jid % 100),
-                           candidates="55000", created_at=_js_clock[0],
+                           legacy_candidates="55000", created_at=_js_clock[0],
                            enrolled_at=_js_clock[0],
                            last_hb_socket=_js_clock[0], trust="recovered")
             _js_slurm.jobs[_jid] = {"JobState": _st, "Requeue": "0",
@@ -8524,7 +8569,7 @@ exit 0
                            cpus=2, mem="8G", requested_time="1:00:00",
                            state=mod.ST_ENROLLED, node="node01",
                            node_ip="192.0.2.11", service_port=55000 + (_jid % 100),
-                           candidates="55000", created_at=_js_clock[0],
+                           legacy_candidates="55000", created_at=_js_clock[0],
                            enrolled_at=_js_clock[0],
                            last_hb_socket=_js_clock[0], trust="recovered")
             _js_slurm.jobs[_jid] = {"JobState": _st, "Requeue": "1",
@@ -8588,7 +8633,7 @@ exit 0
                        cpus=2, mem="8G", requested_time="1:00:00",
                        state=mod.ST_SUBMITTED, node="node01",
                        node_ip="192.0.2.11", service_port=55401,
-                       candidates="55401", created_at=_js_clock[0],
+                       legacy_candidates="55401", created_at=_js_clock[0],
                        submitted_at=_js_clock[0], trust="owned")
         _js_slurm.jobs[9102] = {"JobState": "RUNNING", "Requeue": "0",
                                 "UserId": "alice(%d)" % _js_uid}
@@ -8597,7 +8642,7 @@ exit 0
                        cpus=2, mem="8G", requested_time="1:00:00",
                        state=mod.ST_ENROLLED, node="node01",
                        node_ip="192.0.2.11", service_port=55402,
-                       candidates="55402", created_at=_js_clock[0],
+                       legacy_candidates="55402", created_at=_js_clock[0],
                        enrolled_at=_js_clock[0], last_hb_socket=_js_clock[0],
                        trust="owned")
         d.phase_running()
@@ -8620,7 +8665,7 @@ exit 0
                        cpus=2, mem="8G", requested_time="1:00:00",
                        state=mod.ST_ENROLLED, node="node01",
                        node_ip="192.0.2.11", service_port=55403,
-                       candidates="55403", created_at=_js_clock[0],
+                       legacy_candidates="55403", created_at=_js_clock[0],
                        enrolled_at=_js_clock[0], last_hb_socket=_js_clock[0],
                        trust="recovered")
         _js_slurm.jobs.pop(9301, None)         # JOB_MISSING
@@ -8629,7 +8674,7 @@ exit 0
                        cpus=2, mem="8G", requested_time="1:00:00",
                        state=mod.ST_ENROLLED, node="node01",
                        node_ip="192.0.2.11", service_port=55404,
-                       candidates="55404", created_at=_js_clock[0],
+                       legacy_candidates="55404", created_at=_js_clock[0],
                        enrolled_at=_js_clock[0], last_hb_socket=_js_clock[0],
                        trust="recovered")
         for _i in range(1, cfg.job_missing_confirm_ticks):
@@ -8901,7 +8946,7 @@ exit 0
         d.store.insert(session_id="sess-f28", uid=UID, user="alice",
                        partition="A6000", account="acct", cpus=2, mem="8G",
                        requested_time="12:00:00", state=mod.ST_ENROLLED,
-                       candidates="55001", created_at=mod.now_ts(), job_id=88001)
+                       legacy_candidates="55001", created_at=mod.now_ts(), job_id=88001)
         _s = d.store.get("sess-f28")
 
         # `load_session_file` 报"无法读取"，别的一概不动 —— 这一条只问"说了几句"。
@@ -9414,7 +9459,7 @@ exit 0
                         #   节那几条"推进了没有"的断言要有一个真实的起点，而不是
                         #   NULL（从 None 上说"推进"是没法定判据的）。
                         last_hb_socket=hb,
-                        candidates="55001", created_at=mod.now_ts())
+                        legacy_candidates="55001", created_at=mod.now_ts())
 
     class _NftRec(object):
         """记账用的 nft：规则真的存下来、删掉真的记下来。
@@ -11126,11 +11171,11 @@ exit 0
     _dj.store = mod.Store(os.path.join(tmpdir, "joblog.db"))
     _dj.store.insert(session_id="s-jl", uid=UID, user="alice", job_id=4242,
                      state=mod.ST_ENROLLED, created_at=mod.now_ts(),
-                     service_kind=RELAY, candidates="55003", account="acct",
+                     service_kind=RELAY, legacy_candidates="55003", account="acct",
                      cpus=1, mem="1G", requested_time="1:00:00")
     _dj.store.insert(session_id="s-other", uid=UID + 1, user="bob", job_id=4243,
                      state=mod.ST_ENROLLED, created_at=mod.now_ts(),
-                     service_kind=RELAY, candidates="55003", account="acct",
+                     service_kind=RELAY, legacy_candidates="55003", account="acct",
                      cpus=1, mem="1G", requested_time="1:00:00")
 
     def _jlog(**over):
@@ -12106,7 +12151,7 @@ exit 0
     # ── 30.4 真停了才拆 ────────────────────────────────────────────────
     _dd, _ev, _sf = _rel_case("missing")
     check("`JOB_MISSING`（确认不存在）， 才拆",
-          _rel_state(_dd) == mod.ST_RELEASED and not os.path.exists(_sf)
+          _rel_state(_dd) == mod.ST_RELEASED and os.path.exists(_sf)
           and len(_dd.nft.rules) == 0,
           "state=%r 规则=%d 文件在=%s"
           % (_rel_state(_dd), len(_dd.nft.rules), os.path.exists(_sf)))
@@ -12120,7 +12165,7 @@ exit 0
     for _st in ("COMPLETED", "CANCELLED", "FAILED", "OUT_OF_MEMORY"):
         _dd, _ev, _sf = _rel_case(_st)
         check("真终态 %s，拆" % _st,
-              _rel_state(_dd) == mod.ST_RELEASED and not os.path.exists(_sf),
+              _rel_state(_dd) == mod.ST_RELEASED and os.path.exists(_sf),
               "state=%r" % _rel_state(_dd))
 
     # ── 30.4b 拆完之后，每一个按 session_id 记账的表都要清干净 ────────────
@@ -12375,7 +12420,7 @@ exit 0
         dd.store.insert(
             session_id=sid, uid=UID, user="alice", partition="A6000",
             account="acct", cpus=2, mem="8G", requested_time="1:00:00",
-            state=state or mod.ST_SUBMITTED, job_id=job_id, candidates="55001",
+            state=state or mod.ST_SUBMITTED, job_id=job_id, legacy_candidates="55001",
             created_at=_rel_clock[0] - waited,
             submitted_at=_rel_clock[0] - waited,
             last_hb_socket=_rel_clock[0])
@@ -12453,10 +12498,9 @@ exit 0
     check("作业确认消失，拆完落回 `rejected`，不是 `released`"
           "（「校验没过」与「正常结束」是两件不同的事）",
           _st_of(_rj, "s-rj") == mod.ST_REJECTED, _st_of(_rj, "s-rj"))
-    check("而拆是真拆：规则没了、会话文件也没了"
-          "（从前那份文件永远留在用户家目录里 —— 没有任何人删它）",
+    check("而拆是真拆：规则没了；会话文件留给作业侧清扫，控制器不删用户家目录",
           len(_rj.nft.rules) == 0
-          and not os.path.exists(os.path.join(sess_dir, "job-8101.json")),
+          and os.path.exists(os.path.join(sess_dir, "job-8101.json")),
           "规则=%s 文件在=%s" % (sorted(_rj.nft.rules),
                                 os.path.exists(os.path.join(sess_dir, "job-8101.json"))))
     _rel_ev = [e for e in _rev if e["event"] == "released"]
@@ -13994,7 +14038,7 @@ exit 0
     def _fins(sid, age=10, **over):
         row = dict(session_id=sid, uid=UID, user="alice", account="acct",
                    requested_time="01:00:00", state=mod.ST_RESERVED,
-                   candidates="55001,55002", created_at=_fn[0] - age,
+                   legacy_candidates="55001,55002", created_at=_fn[0] - age,
                    partition="A6000", cpus=1, mem="1G")
         row.update(over)
         _fd.store.insert(**row)
@@ -14080,7 +14124,7 @@ exit 0
 
     def _hins(sid, state, miss, trust=None, job=9001):
         row = dict(session_id=sid, uid=UID, user="alice", account="acct",
-                   requested_time="01:00:00", state=state, candidates="55001",
+                   requested_time="01:00:00", state=state, legacy_candidates="55001",
                    created_at=_hn[0] - 9000, last_hb_socket=_hn[0] - miss,
                    job_id=job)
         if trust:
@@ -14151,7 +14195,7 @@ exit 0
     _pd.slurm = _PartSlurm()
     _pd.store.insert(session_id="p-cand", uid=UID, user="alice", account="acct",
                      requested_time="01:00:00", state=mod.ST_SUBMITTED,
-                     candidates="55001", partition="A6000,RTX8000",
+                     legacy_candidates="55001", partition="A6000,RTX8000",
                      job_id=9101, created_at=0)
     _pv = _pd.session_view(_pd.store.get("p-cand"))
     check("落定之前 partition 是 null（不替 Slurm 编一个）",
@@ -14171,7 +14215,7 @@ exit 0
     # 点名了分区的那条路一个字都没变：库里就是一个名字，写回那一支不碰它。
     _pd.store.insert(session_id="p-one", uid=UID, user="alice", account="acct",
                      requested_time="01:00:00", state=mod.ST_SUBMITTED,
-                     candidates="55002", partition="A6000",
+                     legacy_candidates="55002", partition="A6000",
                      job_id=9102, created_at=0)
     _prow2 = _pd.store.get("p-one")
     check("单一个分区名（点了名）时视图直接就是它，没有待定那一格",
@@ -14666,10 +14710,10 @@ exit 0
     _gmap = {g["key"]: g for g in _dump["globals"]}
     check("摊开的配置每个键都带生效值，写过的还带行号",
           len(_dump["globals"]) == len(mod.GLOBAL_KEYS)
-          and _gmap["candidates_per_session"]["value"] == "6"
-          and _gmap["candidates_per_session"]["line"] == 4
+          and _gmap["port_attempts"]["value"] == "6"
+          and _gmap["port_attempts"]["line"] == 9
           and _gmap["max_sessions_per_user"]["raw"] == "1",
-          repr(_gmap["candidates_per_session"]))
+          repr(_gmap["port_attempts"]))
     check("没写的那几项报的是缺省，不编一个原文",
           _gmap["renew_increment"]["raw"] is None
           and _gmap["renew_increment"]["value"] == "01:00:00",
@@ -14712,7 +14756,7 @@ exit 0
         sys.stdout = open(os.devnull, "w")
         try:
             _rc = _cli_adm._config_apply(_ConfigArgs(), [
-                {"scope": "site", "key": "candidates_per_session",
+                {"scope": "site", "key": "port_attempts",
                  "value": "9"}])
         finally:
             sys.stdout.close()
@@ -14721,14 +14765,14 @@ exit 0
             _after = _f.read()
         check("改一个站点键：只换那一行，其余原样",
               _rc == 0
-              and "candidates_per_session = 9" in _after
-              and _after.replace("candidates_per_session = 9",
-                                 "candidates_per_session = 6") == _orig_text,
+              and "port_attempts = 9" in _after
+              and _after.replace("port_attempts = 9",
+                                 "port_attempts = 6") == _orig_text,
               repr(_after[:120]))
 
         _before_bad = _after
         _rc2 = _cli_adm._config_apply(_ConfigArgs(), [
-            {"scope": "site", "key": "candidates_per_session", "value": "abc"}])
+            {"scope": "site", "key": "port_attempts", "value": "abc"}])
         with open(_conf, "r", encoding="utf-8") as _f:
             _after2 = _f.read()
         check("值不成立时文件一个字节都不动",
@@ -14736,15 +14780,15 @@ exit 0
               repr(_after2[:120]))
 
         _rc3 = _cli_adm._config_apply(_ConfigArgs(), [
-            {"scope": "site", "key": "candidates_per_session"}])
+            {"scope": "site", "key": "port_attempts"}])
         check("没给值（又不是 unset）当场拒绝",
               _rc3 != 0)
 
         _rc4 = _cli_adm._config_apply(_ConfigArgs(), [
-            {"scope": "site", "key": "candidates_per_session",
+            {"scope": "site", "key": "port_attempts",
              "value": "9\nmax_sessions_per_user = 99"}])
         _rc5 = _cli_adm._config_apply(_ConfigArgs(), [
-            {"scope": "site", "key": "candidates_per_session",
+            {"scope": "site", "key": "port_attempts",
              "value": "9 # 注释"}])
         check("值里带换行或 # 当场拒绝（不让人往配置里塞一行、也不让值被悄悄截断）",
               _rc4 != 0 and _rc5 != 0)
@@ -14937,6 +14981,527 @@ exit 0
           _app4.handle_prompt(ord("n")) is False
           and _app4.draft == {("site", "range_start"): "1"},
           repr(_app4.draft))
+
+    # ── 39. 服务端口控制连接与自动迁移 ────────────────────────────────────
+    section("39. 服务端口控制连接与自动迁移")
+    import sqlite3 as _sq39
+    import ssl as _ssl39
+    _sec39 = os.path.join(tmpdir, "sec39")
+    os.makedirs(_sec39, exist_ok=True)
+
+    # 版本 1 的库迁移到版本 2：留备份、活跃会话建租约、旧排队会话进避让。
+    _mdb = os.path.join(_sec39, "claims.db")
+    _mc = _sq39.connect(_mdb)
+    _mc.executescript("""
+CREATE TABLE sessions (
+ session_id TEXT PRIMARY KEY, uid INTEGER NOT NULL, user TEXT NOT NULL,
+ partition TEXT NOT NULL DEFAULT '', account TEXT NOT NULL,
+ cpus INTEGER NOT NULL DEFAULT 1, mem TEXT NOT NULL DEFAULT '2G', gres TEXT,
+ requested_time TEXT NOT NULL, job_id INTEGER, state TEXT NOT NULL, node TEXT,
+ node_ip TEXT, service_port INTEGER, candidates TEXT NOT NULL,
+ auth_mode TEXT NOT NULL DEFAULT 'password', service_kind TEXT,
+ service_plugin TEXT, created_at INTEGER NOT NULL, submitted_at INTEGER,
+ enrolled_at INTEGER, ended_at INTEGER, last_hb_socket INTEGER, keeper TEXT,
+ file_inode INTEGER, file_ctime INTEGER, job_started_at INTEGER,
+ renew_count INTEGER NOT NULL DEFAULT 0, renew_last_at INTEGER,
+ trust TEXT NOT NULL DEFAULT 'owned', note TEXT, final_state TEXT);
+CREATE UNIQUE INDEX idx_sessions_port_active ON sessions(node_ip, service_port)
+ WHERE service_port IS NOT NULL AND state IN ('enrolled','suspect','orphaned','releasing');
+CREATE TABLE rejects (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL,
+ at INTEGER NOT NULL, reason TEXT NOT NULL);
+CREATE INDEX idx_rejects_uid ON rejects(uid, at);
+INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
+ node,node_ip,service_port,candidates,created_at)
+ VALUES ('m-act',1,'u','a','1:00:00',10,'enrolled','n1','192.0.2.11',55001,
+         '55001,55002',100);
+INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
+ candidates,created_at)
+ VALUES ('m-que',1,'u','a','1:00:00',11,'submitted','55003,55004',100);
+INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
+ ended_at,candidates,created_at)
+ VALUES ('m-term',1,'u','a','1:00:00',12,'released',200,'55005',100);
+""")
+    _mc.commit()
+    _mc.close()
+    _mst = mod.Store(_mdb)
+    _mrow = _mst.conn.execute(
+        "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    check("版本 1 的库自动迁移到版本 2",
+          _mrow is not None and _mrow[0] == "2", repr(_mrow))
+    _mlease = _mst.lease_for_slot("m-act", 0)
+    check("迁移给活跃旧会话生成 in_use 租约",
+          _mlease is not None and _mlease["state"] == "in_use"
+          and _mlease["port"] == 55001, repr(_mlease))
+    check("迁移保留旧排队会话候选并进入全局避让",
+          _mst.get("m-que")["legacy_candidates"] == "55003,55004"
+          and {55003, 55004} <= _mst.legacy_avoid_ports(),
+          repr(_mst.legacy_avoid_ports()))
+    check("终态旧会话不生成租约",
+          _mst.get("m-term")["legacy_candidates"] is None
+          and _mst.lease_for_slot("m-term", 0) is None)
+    _mback = [x for x in os.listdir(_sec39)
+              if x.startswith("claims.db.pre-v2-")]
+    check("迁移前留下 0600 的数据库备份",
+          len(_mback) == 1
+          and (os.stat(os.path.join(_sec39, _mback[0])).st_mode & 0o777)
+          == 0o600, repr(_mback))
+    _mst.close()
+
+    # 登记超时从作业开始运行算起，不从提交时刻算起。
+    _rst = _mkd(startup_grace_seconds=0)
+
+    class _SlurmRunNow(object):
+        JOB_OK = mod.Slurm.JOB_OK
+        JOB_MISSING = mod.Slurm.JOB_MISSING
+        JOB_UNKNOWN = mod.Slurm.JOB_UNKNOWN
+
+        def __init__(self):
+            self.jstate = "RUNNING"
+
+        def job_state(self, jid):
+            return (self.JOB_OK, {"JobState": self.jstate,
+                                  "NodeList": "node01"})
+
+        def job_states(self, jids):
+            return {int(j): self.job_state(j) for j in jids}
+
+        def expand_node(self, _n):
+            return "node01"
+
+        def node_ip(self, _n):
+            return "192.0.2.11"
+
+        def cancel(self, *_a, **_k):
+            return True
+
+    _rst.slurm = _SlurmRunNow()
+    _rtev = []
+    _rst.audit = lambda e, **kw: _rtev.append(dict(kw, event=e))
+    _run_real_now39 = mod.now_ts
+    _run_clock39 = [1700600000]
+    mod.now_ts = lambda: _run_clock39[0]
+    _rst.store.insert(
+        session_id="s39t", uid=UID, user="u", partition="p",
+        account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+        job_id=3950, state=mod.ST_SUBMITTED,
+        created_at=_run_clock39[0] - 3600,
+        submitted_at=_run_clock39[0] - 3600,
+        token_hash=hashlib.sha256(b"x" * 64).hexdigest(),
+        job_restart=0, legacy_candidates=None, auth_mode="password",
+        service_kind="web-demo",
+        service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+    _rst.phase_running()
+    check("长排队超过 enroll_ttl 的作业刚开始运行不会被立即判登记超时",
+          _rst.store.get("s39t")["state"] == mod.ST_SUBMITTED
+          and not any(e["event"] == "expired" for e in _rtev),
+          "%s %s" % (_rst.store.get("s39t")["state"], _rtev))
+    _run_clock39[0] += mod.ENROLL_TTL + 1
+    _rst.slurm.jstate = "PENDING"
+    _rst.phase_running()
+    _rst.slurm.jstate = "RUNNING"
+    _rst.phase_running()
+    check("离开 RUNNING 后重新计时，恢复运行的第一轮不按旧起点判超时",
+          _rst.store.get("s39t")["state"] == mod.ST_SUBMITTED
+          and not any(e["event"] == "expired" for e in _rtev),
+          "%s %s" % (_rst.store.get("s39t")["state"], _rtev))
+    _run_clock39[0] += mod.ENROLL_TTL + 1
+    _rst.phase_running()
+    _rexp = [e for e in _rtev if e["event"] == "expired"]
+    check("恢复运行后超过 enroll_ttl 仍未登记，才进入 releasing",
+          _rst.store.get("s39t")["state"] == mod.ST_RELEASING
+          and len(_rexp) == 1
+          and _rexp[0].get("reason") == "enroll_timeout"
+          and _rexp[0].get("seconds") == mod.ENROLL_TTL + 1,
+          "%s %s" % (_rst.store.get("s39t")["state"], _rexp))
+    mod.now_ts = _run_real_now39
+    _rst.store.close()
+
+    # 引导信息注入：放在 #SBATCH 之后，不导出，模板与成品脚本保持静态。
+    _tpl_text = io.open(os.path.join(HERE, "run.sbatch"),
+                        encoding="utf-8").read()
+    _injected = mod.inject_job_bootstrap(_tpl_text, "QUJD")
+    _bs_lines = [ln for ln in _injected.splitlines()
+                 if ln.startswith("SLURMATE_JOB_BOOTSTRAP=")]
+    _sbatch_last = max(i for i, ln in enumerate(_injected.splitlines())
+                       if ln.startswith("#SBATCH"))
+    _boot_idx = next((i for i, ln in enumerate(_injected.splitlines())
+                      if ln.strip().startswith("SLURMATE_JOB_BOOTSTRAP=")),
+                     -1)
+    check("引导信息注入在 #SBATCH 指令之后且不导出",
+          _bs_lines == ["SLURMATE_JOB_BOOTSTRAP='QUJD'"]
+          and _boot_idx > _sbatch_last,
+          repr(_bs_lines))
+
+    # 真的起一个 TLS 控制监听与一个作业侧辅助进程，跑通申请与登记。
+    _cert = _ssl39 is not None
+    _ocfg = make_config(mod, _sec39)
+    os.makedirs(os.path.join(_sec39, "state"), exist_ok=True)
+    os.makedirs(os.path.join(_sec39, "log"), exist_ok=True)
+    _tlsdir = os.path.join(_sec39, "tls")
+    os.makedirs(_tlsdir, exist_ok=True)
+    _ca = os.path.join(_tlsdir, "ca.crt")
+    _cakey = os.path.join(_tlsdir, "ca.key")
+    _srvkey = os.path.join(_tlsdir, "srv.key")
+    _srv = os.path.join(_tlsdir, "srv.crt")
+    _ocfg.job_listener_bind = "127.0.0.1"
+    _ocfg.job_listener_port = free_port(20000, 30000)
+    _ocfg.job_tls_ca = _ca
+    _ocfg.job_tls_cert = _srv
+    _ocfg.job_tls_key = _srvkey
+    _ocfg.job_endpoints = [("127.0.0.1", _ocfg.job_listener_port)]
+    _oe = openssl_bin()
+    _tls_ok = False
+    if _oe:
+        _tcsr = os.path.join(_tlsdir, "srv.csr")
+        _text = os.path.join(_tlsdir, "san.ext")
+        with open(_text, "w", encoding="utf-8") as _f:
+            _f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        _cmds = [
+            [_oe, "genrsa", "-out", _cakey, "2048"],
+            [_oe, "req", "-x509", "-new", "-key", _cakey, "-sha256",
+             "-days", "30", "-subj", "/CN=TestCA", "-out", _ca],
+            [_oe, "genrsa", "-out", _srvkey, "2048"],
+            [_oe, "req", "-new", "-key", _srvkey, "-subj", "/CN=localhost",
+             "-out", _tcsr],
+            [_oe, "x509", "-req", "-in", _tcsr, "-CA", _ca, "-CAkey", _cakey,
+             "-CAcreateserial", "-days", "30", "-sha256", "-extfile", _text,
+             "-out", _srv],
+        ]
+        _tls_ok = all(subprocess.run(c, capture_output=True).returncode == 0
+                      for c in _cmds)
+    if not _tls_ok:
+        check("本机没有可用 openssl，跳过控制连接端到端用例", True)
+    else:
+        _od = mod.Sessiond(_ocfg)
+
+        class _Slurm39(object):
+            JOB_OK = mod.Slurm.JOB_OK
+            JOB_MISSING = mod.Slurm.JOB_MISSING
+            JOB_UNKNOWN = mod.Slurm.JOB_UNKNOWN
+
+            def job_state(self, jid):
+                return (self.JOB_OK, {
+                    "JobState": "RUNNING", "NodeList": "node01",
+                    "Partition": "p", "TimeLimit": "1:00:00",
+                    "EndTime": "2026-12-17T00:00:00",
+                    "UserId": "%d(u)" % UID, "Account": "acct"})
+
+            def expand_node(self, _n):
+                return "node01"
+
+            def node_ip(self, _n):
+                return "192.0.2.11"
+
+            def job_states(self, ids):
+                return {i: self.job_state(i) for i in ids}
+
+            def cancel(self, *a, **k):
+                return True
+
+        class _Nft39(object):
+            def __init__(self):
+                self.rules = {}
+
+            def add_session_rule(self, node_ip, port, uid, job_id,
+                                 plugin=None):
+                c = mod.Nft.comment_for(uid, job_id, port, plugin)
+                self.rules[c] = 1
+                return True, c
+
+            def del_by_comment(self, c):
+                self.rules.pop(c, None)
+                return True
+
+            def session_rules(self):
+                return dict(self.rules)
+
+            def ensure(self):
+                return True
+
+        _od.slurm = _Slurm39()
+        _od.nft = _Nft39()
+        _od.setup_job_listener()
+        _tok = "b" * 64
+        _now39 = mod.now_ts()
+        _od.store.insert(
+            session_id="s39", uid=UID, user="u", partition="p",
+            account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+            job_id=3939, state=mod.ST_SUBMITTED, created_at=_now39,
+            submitted_at=_now39,
+            token_hash=hashlib.sha256(_tok.encode()).hexdigest(),
+            job_restart=0, legacy_candidates=None, auth_mode="password",
+            service_kind="web-demo",
+            service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+        _res39 = []
+
+        def _client39():
+            try:
+                _c = _ssl39.SSLContext(_ssl39.PROTOCOL_TLS_CLIENT)
+                _c.load_verify_locations(cafile=_ca)
+                _s0 = socket.create_connection(
+                    ("127.0.0.1", _ocfg.job_listener_port), timeout=5)
+                _ss = _c.wrap_socket(_s0, server_hostname="127.0.0.1")
+                _ff = _ss.makefile("rwb", buffering=0)
+
+                def _rq(obj):
+                    _ff.write((json.dumps(obj) + "\n").encode())
+                    return json.loads(_ff.readline().decode())
+
+                _res39.append(("hello", _rq({
+                    "type": "hello", "id": 0, "v": 1, "token": _tok,
+                    "session_id": "s39", "job_id": 3939, "restart": 0,
+                    "node": "node01", "node_ip": "192.0.2.11",
+                    "caps": ["service_ports/1"]})))
+                _res39.append(("need", _rq({
+                    "type": "port_need", "id": 1, "count": 1})))
+                _g = _rq({"type": "port_acquire", "id": 2, "slot": 0})
+                _res39.append(("grant", _g))
+                _res39.append(("busy", _rq({
+                    "type": "port_result", "id": 3, "slot": 0,
+                    "port": _g["port"], "ok": False, "reason": "busy"})))
+                _g2 = _res39[-1][1]
+                _port2 = _g2.get("port", 0)
+                _res39.append(("ok", _rq({
+                    "type": "port_result", "id": 4, "slot": 0,
+                    "port": _port2, "ok": True})))
+                _res39.append(("reg", _rq({
+                    "type": "session_register", "id": 5,
+                    "node": "node01", "node_ip": "192.0.2.11",
+                    "partition": "p",
+                    "service_ports": [{"slot": 0, "port": _port2}],
+                    "auth_mode": "password", "auth_password": "pw",
+                    "service_pid": 999, "job_started_at": _now39})))
+                _ss.close()
+            except Exception as _e:                          # noqa: BLE001
+                _res39.append(("ERR", repr(_e)))
+
+        _th39 = threading.Thread(target=_client39)
+        _th39.start()
+        _end39 = time.time() + 10
+        while time.time() < _end39 and _th39.is_alive():
+            _ev = _od.selector.select(0.05)
+            if _ev:
+                _od.handle_events(_ev)
+        _th39.join(2)
+        _end39c = time.time() + 2
+        while time.time() < _end39c and _od.job_conns():
+            _evc = _od.selector.select(0.05)
+            if _evc:
+                _od.handle_events(_evc)
+        _leaked39 = len(_od.job_conns())
+        _leakedmap39 = dict(_od.job_conn_by_session)
+        for _jc in list(_od.job_conns()):
+            _od.drop_job_conn(_jc, "test")
+        check("控制连接对端关闭后自动清理，不泄漏连接名额",
+              _leaked39 == 0 and not _leakedmap39,
+              "连接=%d 映射=%s" % (_leaked39, sorted(_leakedmap39)))
+        _map39 = dict(x for x in _res39 if x[0] != "ERR")
+        check("TLS 控制连接完成握手、申请、换号、确认与登记",
+              _map39.get("hello", {}).get("type") == "hello_ok"
+              and _map39.get("need", {}).get("type") == "port_need_ok"
+              and _map39.get("grant", {}).get("type") == "port_grant"
+              and _map39.get("busy", {}).get("type") == "port_grant"
+              and _map39.get("busy", {}).get("attempt") == 2
+              and _map39.get("ok", {}).get("type") == "port_result_ok"
+              and _map39.get("reg", {}).get("type") == "session_registered"
+              and _od.store.get("s39")["state"] == mod.ST_ENROLLED
+              and _od.store.lease_for_slot("s39", 0)["state"] == "in_use",
+              repr(_res39))
+
+        # 作业侧辅助进程：从模板里抽出那段 Python，真的跑一遍申请与登记。
+        _rs = io.open(os.path.join(HERE, "run.sbatch"),
+                      encoding="utf-8").read()
+        _hstart = _rs.index("<<'PYCTL'\n") + len("<<'PYCTL'\n")
+        _hend = _rs.index("\nPYCTL\n", _hstart)
+        _hsrc = _rs[_hstart:_hend]
+        _hcompile = compile(_hsrc, "jobctl.py", "exec")
+        _hpath = os.path.join(_sec39, "jobctl.py")
+        with open(_hpath, "w", encoding="utf-8") as _hf:
+            _hf.write(_hsrc)
+        _tokh = "c" * 64
+        _od.store.insert(
+            session_id="s39h", uid=UID, user="u", partition="p",
+            account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+            job_id=3940, state=mod.ST_SUBMITTED, created_at=_now39,
+            submitted_at=_now39,
+            token_hash=hashlib.sha256(_tokh.encode()).hexdigest(),
+            job_restart=0, legacy_candidates=None, auth_mode="password",
+            service_kind="web-demo",
+            service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+        _hres = []
+
+        def _hclient():
+            import subprocess as _sp39
+            _booth = base64.b64encode(json.dumps({
+                "v": 1, "endpoints": [["127.0.0.1", _ocfg.job_listener_port]],
+                "ca": io.open(_ca, encoding="utf-8").read(), "token": _tokh,
+                "connect_timeout": 5, "handshake_timeout": 5,
+                "start_timeout": 30, "ping_interval": 5,
+                "idle_timeout": 30}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            _envh = dict(os.environ)
+            _envh.update({
+                "SLURMATE_JOB_BOOTSTRAP": _booth,
+                "SLURMATE_JOB_NODE": "node01",
+                "SLURMATE_JOB_NODE_IP": "192.0.2.11",
+                "SLURMATE_SESSION_ID": "s39h",
+                "SLURM_JOB_ID": "3940",
+                "SLURM_RESTART_NUMBER": "0",
+            })
+            _hp = _sp39.Popen([sys.executable, "-u", _hpath],
+                              stdin=_sp39.PIPE, stdout=_sp39.PIPE,
+                              stderr=_sp39.PIPE, text=True, env=_envh)
+            try:
+                _hp.stdin.write('{"op":"acquire"}\n')
+                _hp.stdin.flush()
+                _la = json.loads(_hp.stdout.readline())
+                _hres.append(("acq", _la))
+                _hp.stdin.write(json.dumps({
+                    "op": "register", "node": "node01",
+                    "node_ip": "192.0.2.11", "partition": "p",
+                    "service_port": _la.get("port", 0),
+                    "auth_mode": "password", "auth_password": "pw",
+                    "service_pid": 1001, "job_started_at": _now39}) + "\n")
+                _hp.stdin.flush()
+                _lr = json.loads(_hp.stdout.readline())
+                _hres.append(("reg", _lr))
+            except Exception as _e:                          # noqa: BLE001
+                _hres.append(("ERR", repr(_e) + _hp.stderr.read()[:200]))
+            finally:
+                _hp.terminate()
+                try:
+                    _hp.wait(timeout=5)
+                except Exception:                            # noqa: BLE001
+                    _hp.kill()
+
+        _thh = threading.Thread(target=_hclient)
+        _thh.start()
+        _endh = time.time() + 15
+        while time.time() < _endh and _thh.is_alive():
+            _evh = _od.selector.select(0.05)
+            if _evh:
+                _od.handle_events(_evh)
+        for _jc in list(_od.job_conns()):
+            if _jc.closing or _jc.session_id == "s39h":
+                _od.drop_job_conn(_jc, "test")
+        _thh.join(2)
+        _hmap = dict(_hres)
+        check("作业侧 Python 辅助进程可从模板抽出、编译并完成申请与登记",
+              _hcompile is not None
+              and _hmap.get("acq", {}).get("ok") is True
+              and _hmap.get("acq", {}).get("port", 0) >= 1
+              and _hmap.get("reg", {}).get("ok") is True
+              and _od.store.get("s39h")["state"] == mod.ST_ENROLLED,
+              repr(_hres))
+
+        # 整份 run.sbatch 的新流程：注入引导信息、起辅助进程、起服务、登记。
+        _tokb = "e" * 64
+        _od.store.insert(
+            session_id="s39b", uid=UID, user="u", partition="p",
+            account="acct", cpus=1, mem="1G", requested_time="1:00:00",
+            job_id=3941, state=mod.ST_SUBMITTED, created_at=_now39,
+            submitted_at=_now39,
+            token_hash=hashlib.sha256(_tokb.encode()).hexdigest(),
+            job_restart=0, legacy_candidates=None, auth_mode="none",
+            service_kind="thing",
+            service_plugin="01M2JKHTZGKJBFQQTWYXMQMF2V@1.0.1")
+        _bootb = base64.b64encode(json.dumps({
+            "v": 1, "endpoints": [["127.0.0.1", _ocfg.job_listener_port]],
+            "ca": io.open(_ca, encoding="utf-8").read(), "token": _tokb,
+            "connect_timeout": 5, "handshake_timeout": 5,
+            "start_timeout": 30, "ping_interval": 5,
+            "idle_timeout": 30}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        _lines = []
+        for _ln in _rs.splitlines(True):
+            if _ln.strip() == "# @@SLURMATE_PLUGIN_BLOCKS@@":
+                _lines.append(
+                    "\nstart_thing() { ( sleep 30 ) & SVC_PID=$!; "
+                    "log \"fake service on $1\"; return 0; }\n")
+            elif _ln.strip() == "# @@SLURMATE_JOB_BOOTSTRAP@@":
+                _lines.append("SLURMATE_JOB_BOOTSTRAP='%s'\n" % _bootb)
+            else:
+                _lines.append(_ln)
+        _bsh = os.path.join(_sec39, "job.sbatch")
+        with open(_bsh, "w", encoding="utf-8") as _f:
+            _f.write("".join(_lines))
+        _bhome = os.path.join(_sec39, "bhome")
+        os.makedirs(_bhome, exist_ok=True)
+        _bbin = os.path.join(_sec39, "bbin")
+        os.makedirs(_bbin, exist_ok=True)
+        write_stub(os.path.join(_bbin, "scontrol"),
+                   'echo "NodeName=node01 NodeAddr=192.0.2.11 State=IDLE"\n')
+        write_stub(os.path.join(_bbin, "squeue"), 'echo 3941\n')
+        _benv = dict(os.environ)
+        _benv.update({
+            "PATH": _bbin + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": _bhome, "SLURM_JOB_ID": "3941",
+            "SLURMD_NODENAME": "node01", "SLURMATE_SESSION_ID": "s39b",
+            "SLURMATE_SERVICE_KIND": "thing", "SLURMATE_AUTH_MODE": "none",
+            "SLURMATE_SESS_DIR": os.path.join(_bhome, ".slurmate", "sessions"),
+            "SLURMATE_LOG_DIR": os.path.join(_bhome, ".slurmate", "logs"),
+            "SLURMATE_PARTITION": "p", "SLURMATE_JOB_START_TIMEOUT": "30",
+        })
+        _bres = []
+        _bdone = [False]
+
+        def _bclient():
+            _bp = subprocess.Popen(["bash", _bsh], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=_benv)
+            _ld = os.path.join(_bhome, ".slurmate", "logs")
+            _ready = False
+            _end = time.time() + 25
+            while time.time() < _end:
+                _txt = ""
+                if os.path.isdir(_ld):
+                    for _fn in os.listdir(_ld):
+                        try:
+                            _txt += open(os.path.join(_ld, _fn),
+                                         encoding="utf-8").read()
+                        except OSError:
+                            pass
+                if "会话就绪" in _txt:
+                    _ready = True
+                    break
+                if _bp.poll() is not None:
+                    break
+                time.sleep(0.2)
+            if _bp.poll() is None:
+                _bp.send_signal(_sig.SIGTERM)
+            try:
+                _bp.communicate(timeout=10)
+            except Exception:                                # noqa: BLE001
+                _bp.kill()
+                _bp.communicate()
+            _bres.append(_ready)
+            _bdone[0] = True
+
+        _bth = threading.Thread(target=_bclient)
+        _bth.start()
+        _bend = time.time() + 35
+        while time.time() < _bend and not _bdone[0]:
+            _bev = _od.selector.select(0.05)
+            if _bev:
+                _od.handle_events(_bev)
+            for _jc in list(_od.job_conns()):
+                if _jc.closing:
+                    _od.drop_job_conn(_jc, "test")
+        for _jc in list(_od.job_conns()):
+            if _jc.closing or _jc.session_id == "s39b":
+                _od.drop_job_conn(_jc, "test")
+        _bth.join(2)
+        _blog = ""
+        _bld = os.path.join(_bhome, ".slurmate", "logs")
+        if os.path.isdir(_bld):
+            for _fn in sorted(os.listdir(_bld)):
+                _blog += open(os.path.join(_bld, _fn), encoding="utf-8").read()
+        check("整份 run.sbatch 走通新流程并登记为 enrolled",
+              _bres == [True]
+              and "已获得服务端口" in _blog
+              and "会话登记完成" in _blog
+              and _od.store.get("s39b")["state"] == mod.ST_ENROLLED
+              and _od.store.lease_for_slot("s39b", 0)["state"] == "in_use",
+              "ready=%r state=%r log=%s"
+              % (_bres, _od.store.get("s39b")["state"], _blog[-400:]))
+        _od.shutdown()
 
     # ── 汇总前的核账：源码里有几节，就真的跑了几节 ──────────────────────
     #

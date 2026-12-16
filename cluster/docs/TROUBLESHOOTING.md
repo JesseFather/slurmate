@@ -448,22 +448,24 @@ journalctl -u slurmate-sessiond | grep -A 30 'RPC .* 处理异常'
 
 ## 八、其他常见故障
 
-### 提交报「端口池暂时没有可用端口」（code 5 / `no_port`）
+### 作业申请服务端口时报「节点暂时没有空闲服务端口」（`no_port`）
 
-端口池被活跃会话的整个候选集占满了。记住 `active_ports()` 把每个会话的
-`candidates_per_session` 个候选全部算作占用（`cluster/slurmate-sessiond`），
-所以粗略下限是 `池大小 >= 并发会话数 × candidates_per_session`。
+服务端口按 `(node_ip, port)` 逐节点记账，只有作业落到节点之后才分配。某台节点
+的号段（`range_start` / `range_end`）里没有可用的号时，控制连接返回 `no_port`，
+作业启动阶段以退出码 22 失败。
 
 ```bash
 slurmate doctor                      # 看 port_range
-# 看有多少端口真被占着
+# 看有哪些活跃规则；数据库里的租约表才是权威
 nft list chain inet slurmate output
 ```
 
-处置：调大 `range_start/range_end`，或调小 `candidates_per_session`，或先收掉
-一些陈旧会话。主配置没有段头 —— `range_start` 与 `range_end` 是顶格的键，写成
-`[ports]` 会让守护进程整份拒绝。这两个键可以热改，`slurmate service reload` 即可，
-不需要重跑安装器。
+处置：调大 `range_start/range_end`，或先收掉一些陈旧会话。主配置没有段头 ——
+`range_start` 与 `range_end` 是顶格的键，写成 `[ports]` 会让守护进程整份拒绝。
+这两个键可以热改，`slurmate service reload` 即可，不需要重跑安装器。
+
+旧排队会话迁移来的候选端口会在该会话进入终态前全局避让；这段时间里新流程不会
+分配这些号。
 
 ### 作业起来了但立刻失败，会话变 `expired` / `rejected`
 

@@ -28,7 +28,7 @@
 ## 〇、主文件的形态
 
 ```ini
-range_start  = 55001
+range_start  = 61000
 ...
 
 default_plugin = <短名>          # 提交时不带 service_kind 用哪个（可留空）
@@ -64,7 +64,7 @@ default_plugin = <短名>          # 提交时不带 service_kind 用哪个（�
 
 ---
 
-## 一、站点通用键。一共 21 个。
+## 一、站点通用键。一共 37 个。
 
 这是 v0.2 的收缩，v0.3 又把它推进了一步：能从 Slurm 查到的，一律不再写一份；
 只属于某个插件的，搬进那个插件的块。
@@ -88,9 +88,25 @@ default_plugin = <短名>          # 提交时不带 service_kind 用哪个（�
 
 | 键 | 类型 | 默认值 | 说明与后果 |
 |---|---|---|---|
-| `range_start` / `range_end` | 整数 | `55001` / `55999` | 服务端口池 |
+| `range_start` / `range_end` | 整数 | `61000` / `65530` | 每节点服务端口号段 |
 | `reserved_ranges` | `起-止,起-止` | 空（无） | 要避让的其他区间。见下方专节 |
-| `candidates_per_session` | 整数 | `6` | 每次提交分配的候选端口数。作业逐个试，被同节点其他作业占用就试下一个 |
+| `candidates_per_session` | 整数 | `6` | 过渡期弃用，解析时警告，不再决定分配 |
+| `max_service_ports_per_session` | 正整数 | `10` | 单会话服务端口上限，多端口阶段生效 |
+| `port_attempts` | 正整数 | `6` | 单槽位换号尝试上限 |
+| `port_conflict_cooldown` | 正整数 | `300` | 冲突号冷却秒数 |
+| `port_assign_timeout` | 正整数 | `60` | `assigned` 租约超时秒数 |
+| `job_listener_bind` | 地址 | `0.0.0.0` | 控制连接监听地址 |
+| `job_listener_port` | 端口 | `6850` | 控制连接监听端口 |
+| `job_endpoints` | 列表 | 空 | 作业按顺序尝试的端点，`host:port` 逗号分隔；空时用本机 FQDN 与监听端口 |
+| `job_tls_cert` | 路径 | `/etc/slurmate/tls/job-service.crt` | 服务端证书 |
+| `job_tls_key` | 路径 | `/etc/slurmate/tls/job-service.key` | 服务端私钥 |
+| `job_tls_ca` | 路径 | `/etc/slurmate/tls/job-service-ca.crt` | 站点 CA |
+| `job_connect_timeout` | 正整数 | `10` | 单个端点连接超时秒数 |
+| `job_handshake_timeout` | 正整数 | `10` | TLS 握手超时秒数 |
+| `job_start_timeout` | 正整数 | `120` | 从连接开始到登记完成的整体时限秒数 |
+| `job_ping_interval` | 正整数 | `30` | 保活间隔秒数 |
+| `job_idle_timeout` | 正整数 | `180` | 空闲断开秒数 |
+| `job_max_connections` | 正整数 | `4096` | 控制连接总数上限 |
 | `sbatch` / `scancel` / `squeue` / `scontrol` / `sacctmgr` | 路径 | 空 = 自动查找 | 见下方专节 |
 | `sinfo` / `sshare` / `sacct` | 路径 | 空 = 自动查找 | 只被客户端那一块「站点状态」与「最近作业」用。见下方专节 |
 | `default_plugin` | 短名 | **空**（无默认值） | 提交时不带 `service_kind` 用哪个插件。**留空 = 必填**，见〈一之二〉 |
@@ -453,11 +469,9 @@ IP 进来，就能让守护进程去丢别人的包。它被限制在那个用�
 `scancel`、`sbatch` 会全部失败。状态、日志、运行时那三个目录不用列：
 `StateDirectory=`、`LogsDirectory=`、`RuntimeDirectory=` 自己带 `BindPaths=`。
 
-代价：释放会话时那一次删会话文件（`remove_session_file()`）在只读挂载上必然
-失败（`unlink` 回 `EROFS`），而那次失败是静默的。
-
-所以残留不靠它兜：`run.sbatch` 的 `sweep_stale_sessions()` 在下一次作业把会话
-起好之后清扫一遍（判据是 Slurm 的队列，不是时间）。
+控制器不再删除用户家目录中的会话文件：它只读作业日志与旧会话文件。过期会话
+文件由 `run.sbatch` 的 `sweep_stale_sessions()` 在下一次作业把会话起好之后清扫
+一遍（判据是 Slurm 的队列，不是时间）。
 
 它排在「会话就绪」之后，不挡新会话的启动。窗口是「从会话结束到这个人下一次
 作业起来」，作业被硬杀时留下的那一份也落在这一次清扫里。
@@ -473,9 +487,8 @@ IP 进来，就能让守护进程去丢别人的包。它被限制在那个用�
 
 | 键 | 说明 |
 |---|---|
-| `range_start` / `range_end` | 服务端口池。唯一的要求是：与集群上**其他端口管理系统**的区间完全不交 |
+| `range_start` / `range_end` | 每节点服务端口号段。唯一的要求是：与集群上**其他端口管理系统**的区间完全不交 |
 | `reserved_ranges` | 要避让的其他区间，格式 `起-止,起-止`，留空表示没有 |
-| `candidates_per_session` | 每次提交分配的候选端口数 |
 
 ### 为什么端口池必须与其他区间不交
 
@@ -496,14 +509,9 @@ nftables 对同 hook、同 priority 的跨表求值顺序没有保证。两个�
 
 ### 端口池要留多大
 
-`active_ports()` 把每个活跃会话的整个候选集都算作已占用。所以粗略的下限是：
-
-```
-(池大小) >= (预期并发会话数) × candidates_per_session
-```
-
-不够分配时 `allocate_candidates()` 返回空列表，`op_submit` 返回 code 5 `no_port`，
-客户端会退避后重试。
+服务端口按 `(节点, 端口)` 分别记账，不同节点可以使用同一个端口号。端口在作业落到
+节点之后才分配，排队中的会话不占号。号段内暂时没有空闲端口时，作业在启动时限内
+重试或失败。
 
 ## 插件自己声明的那些取值受限的键
 
@@ -739,8 +747,8 @@ Slurm 分区名大小写敏感，而 association 里的 `Partition` 字段由管
 
 ### 会话停在 `submitted` 的两个超时
 
-一条会话从 `sbatch` 返回 job_id 起，到作业写出会话文件、被守护进程登记为止，
-一直停在 `submitted`。这个状态会占着一个候选端口和用户的一个会话名额
+一条会话从 `sbatch` 返回 job_id 起，到作业登记完成为止，一直停在 `submitted`。
+这个状态会占着用户的一个会话名额
 （`OCCUPYING_STATES` 含它），所以它必须有上限 —— 否则 `max_sessions_per_user`
 缺省为 1 的站点上，那个用户再也开不了新会话，而界面上只有一条「排队中」。
 
@@ -973,9 +981,9 @@ sudo slurmate service reload
 
 | 档 | 判据 | 有哪些 |
 |---|---|---|
-| **随时可热** | 只影响"从这一刻之后新发生的事" | `default_plugin`、`candidates_per_session`、`max_sessions_per_user`、`max_connections_per_user` |
+| **随时可热** | 只影响"从这一刻之后新发生的事" | `default_plugin`、`candidates_per_session`、`max_service_ports_per_session`、`job_connect_timeout`、`job_handshake_timeout`、`job_start_timeout`、`job_ping_interval`、`job_idle_timeout`、`job_max_connections`、`max_sessions_per_user`、`max_connections_per_user` |
 | **可热，但会说一句** | 会动到**已经建立**的东西 | `max_rpc_per_second`（调低之后已在跑的会话的下一次心跳可能被拒）、`range_start` / `range_end` / `reserved_ranges`（已经在跑的会话，端口可能落在**新区间之外** —— **不拦**，让它跑完）、8 个 Slurm 命令路径（**下一次** fork 用的就是新的那一个）、`renew_increment` / `renew_threshold` / `renew_max_total`（作用在已建立的会话上）、`log_keep_days` / `log_dir_max_bytes`（改小之后此后提交的作业会删别人的日志） |
-| **必须重启** | 不是"运行期的事实" | （这一档现在是空的。它同时是表外键的兜底：`_changed_keys_by_class()` 把没分类的键**默认**归到这里） |
+| **必须重启** | 不是"运行期的事实" | `job_listener_bind`、`job_listener_port`、`job_endpoints`、`job_tls_cert`、`job_tls_key`、`job_tls_ca`。这一档同时是表外键的兜底：`_changed_keys_by_class()` 把没分类的键**默认**归到这里 |
 
 第二档那几种改完会被接受，但日志里会各说一句、并记进审计的 `notes` —— 否则
 "改完之后某个已经在跑的会话出了怪事"与这次改动之间的关系，没有任何地方连得上。
