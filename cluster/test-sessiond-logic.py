@@ -14703,6 +14703,9 @@ exit 0
           _gmap["renew_increment"]["raw"] is None
           and _gmap["renew_increment"]["value"] == "01:00:00",
           repr(_gmap["renew_increment"]))
+    check("作业端点列表摊开成逗号串，空时是空串而不是 []",
+          _gmap["job_endpoints"]["value"] == "",
+          repr(_gmap["job_endpoints"]))
 
     # 纯函数：三种位置各改一次，行尾注释与其余行原样留着。
     _edit_path = os.path.join(_confdir, "edits.conf")
@@ -14828,6 +14831,31 @@ exit 0
     check("设置页列出了全部站点键（分组行不算可编辑项）",
           len(_items) == len(mod.GLOBAL_KEYS),
           "%d / %d" % (len(_items), len(mod.GLOBAL_KEYS)))
+    _missing_labels = []
+    for _k in sorted(mod.GLOBAL_KEYS):
+        _label, _hint = _tui.site_label(_k)
+        if not _label or not _hint or (
+                _k not in _tui.SLURM_BINS and _label == _k):
+            _missing_labels.append(_k)
+    check("每个站点键都有标签与一句说明", not _missing_labels,
+          str(_missing_labels))
+    _groups = [r[1] for r in _rows if r[0] == "group"]
+    _group_at = [i for i, r in enumerate(_rows) if r[0] == "group"]
+    check("站点设置按用途分组，并在每组前放分隔行",
+          _rows[0][0] == "group"
+          and all(i > 0 and _rows[i - 1][0] == "sep" for i in _group_at[1:])
+          and "服务端口" in _groups and "作业控制连接" in _groups
+          and "其他" not in _groups, str(_groups))
+    _cols = _tui.config_columns(["单会话端口数",
+                                 "max_service_ports_per_session"], 30)
+    _line = _tui.config_line("max_service_ports_per_session", "10",
+                             "缺省", *_cols)
+    check("配置行截断之后名字与值之间仍有空列，不贴在一起",
+          _tui.dwidth(_line) <= 30 and "…  10" in _line
+          and _line.endswith("缺省"), repr(_line))
+    _line2 = _tui.config_line("abcdefghij", "10", "", 10, 6)
+    check("名字正好占满列宽时也留出分隔列",
+          _line2.startswith("abcdefghij  10"), repr(_line2))
     _first = _rows.index(_items[0])
     _second = _rows.index(_items[1])
     _app.setting_sel = _first
