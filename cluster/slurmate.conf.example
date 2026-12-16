@@ -1,7 +1,27 @@
-range_start = 55001
-range_end = 55999
+range_start = 61000
+range_end = 65530
 reserved_ranges =
-candidates_per_session = 6
+
+# 过渡期旧键，解析时给出警告，不再决定分配。
+# candidates_per_session = 6
+
+max_service_ports_per_session = 10
+port_attempts = 6
+port_conflict_cooldown = 300
+port_assign_timeout = 60
+
+job_listener_bind = 0.0.0.0
+job_listener_port = 6850
+job_endpoints =
+job_tls_cert = /etc/slurmate/tls/job-service.crt
+job_tls_key = /etc/slurmate/tls/job-service.key
+job_tls_ca = /etc/slurmate/tls/job-service-ca.crt
+job_connect_timeout = 10
+job_handshake_timeout = 10
+job_start_timeout = 120
+job_ping_interval = 30
+job_idle_timeout = 180
+job_max_connections = 4096
 
 sbatch =
 scancel =

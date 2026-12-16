@@ -91,13 +91,16 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --no-requeue
+# @@SLURMATE_JOB_BOOTSTRAP@@
 
 set -uo pipefail
 umask 077
 
 # ─── 0. 参数 ────────────────────────────────────────────────────────────────
 : "${SLURMATE_SESSION_ID:?缺少 SLURMATE_SESSION_ID}"
-: "${SLURMATE_CANDIDATES:?缺少 SLURMATE_CANDIDATES}"
+if [[ -z "${SLURMATE_JOB_BOOTSTRAP:-}" ]]; then
+    : "${SLURMATE_CANDIDATES:?缺少 SLURMATE_CANDIDATES}"
+fi
 # 这个作业提供哪种服务。由守护进程在提交时定，取值必须是本站装了作业侧实现的
 # 插件短名之一。这里没有缺省值 —— 一个缺省值就是"某个插件比较特殊"的另一种写法。
 : "${SLURMATE_SERVICE_KIND:?缺少 SLURMATE_SERVICE_KIND}"
@@ -125,8 +128,8 @@ SLURMATE_GRES="${SLURMATE_GRES:-}"
 SLURMATE_PASSWORD_BYTES="${SLURMATE_PASSWORD_BYTES:-12}"
 SLURMATE_SESS_DIR="${SLURMATE_SESS_DIR:-$HOME/.slurmate/sessions}"
 SLURMATE_LOG_DIR="${SLURMATE_LOG_DIR:-$HOME/.slurmate/logs}"
-SLURMATE_PORT_MIN="${SLURMATE_PORT_MIN:-55001}"
-SLURMATE_PORT_MAX="${SLURMATE_PORT_MAX:-55999}"
+SLURMATE_PORT_MIN="${SLURMATE_PORT_MIN:-61000}"
+SLURMATE_PORT_MAX="${SLURMATE_PORT_MAX:-65534}"
 # 客户端的公钥（一行 OpenSSH 格式）。宿主不认识它的含义 —— 需要公钥的插件在
 # 自己的清单里声明 `contributes.submitPubkey`，作业侧由那个插件自己读这个变量。
 # 不需要公钥的插件下它是空串。
@@ -521,6 +524,649 @@ plugin_names() {
     printf '%s' "${out# }"
 }
 
+# ─── 4c. 控制连接辅助进程（新流程）─────────────────────────────────────────
+#
+# 引导信息存在一个不导出的 shell 变量里；只传给辅助进程的环境，插件服务不继承。
+# 辅助进程写在本作业的私有临时目录里，不写用户家目录。
+JOBCTL_HELPER_PID=""
+USE_CONTROL=0
+if [[ -n "${SLURMATE_JOB_BOOTSTRAP:-}" ]]; then
+    USE_CONTROL=1
+fi
+
+json_field_str() {
+    local json="$1" key="$2"
+    printf '%s' "$json" | sed -n 's/.*"'"$key"'":"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+json_field_int() {
+    local json="$1" key="$2"
+    printf '%s' "$json" | sed -n 's/.*"'"$key"'":\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+json_is_ok() {
+    [[ "$1" == *'"ok":true'* ]]
+}
+
+control_failure_exit() {
+    local stage="$1" resp="$2" rc=28
+    log_err "控制流程失败（stage=$stage）：$resp"
+    case "$stage" in
+        port) rc=22 ;;
+        register) rc=29 ;;
+        *) rc=28 ;;
+    esac
+    write_session "failed" "$rc" || true
+    exit "$rc"
+}
+
+ctl_start_helper() {
+    local py
+    py="$(command -v python3 2>/dev/null || true)"
+    if [[ -z "$py" ]]; then
+        log_err "计算节点上没有可执行的 python3，无法建立服务端口控制连接"
+        write_session "failed" 30 || true
+        exit 30
+    fi
+    if [[ -z "$LOCAL_LOG_DIR" || ! -d "$LOCAL_LOG_DIR" ]]; then
+        log_err "无法创建作业本地临时目录，无法启动控制连接辅助进程"
+        write_session "failed" 30 || true
+        exit 30
+    fi
+    cat > "$LOCAL_LOG_DIR/jobctl.py" <<'PYCTL'
+import base64
+import json
+import os
+import socket
+import ssl
+import sys
+import time
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False,
+                                separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def elog(text):
+    sys.stderr.write("jobctl: %s\n" % text)
+    sys.stderr.flush()
+
+
+class Fatal(Exception):
+    def __init__(self, stage, code, detail):
+        Exception.__init__(self, detail)
+        self.stage = stage
+        self.code = code
+        self.detail = detail
+
+
+class Retry(Exception):
+    def __init__(self, code, detail):
+        Exception.__init__(self, detail)
+        self.code = code
+        self.detail = detail
+
+
+class Superseded(Exception):
+    pass
+
+
+BOOT = os.environ.pop("SLURMATE_JOB_BOOTSTRAP", "")
+try:
+    payload = json.loads(base64.b64decode(BOOT).decode("utf-8"))
+except Exception as exc:
+    emit({"ok": False, "stage": "connect", "code": "bad_bootstrap",
+          "detail": "引导信息解析失败: %s" % exc})
+    sys.exit(0)
+
+TOKEN = payload.get("token", "")
+ENDPOINTS = payload.get("endpoints") or []
+CA_PEM = payload.get("ca", "")
+CONNECT_TIMEOUT = float(payload.get("connect_timeout", 10))
+HANDSHAKE_TIMEOUT = float(payload.get("handshake_timeout", 10))
+START_TIMEOUT = float(payload.get("start_timeout", 120))
+PING_INTERVAL = float(payload.get("ping_interval", 30))
+IDLE_TIMEOUT = float(payload.get("idle_timeout", 180))
+SESSION_ID = os.environ.get("SLURMATE_SESSION_ID", "")
+JOB_ID = int(os.environ.get("SLURM_JOB_ID", "0") or 0)
+RESTART = int(os.environ.get("SLURM_RESTART_NUMBER", "0") or 0)
+NODE = os.environ.get("SLURMATE_JOB_NODE", "") or (
+    os.environ.get("SLURMD_NODENAME", "") or socket.gethostname().split(".")[0])
+NODE_IP = os.environ.get("SLURMATE_JOB_NODE_IP", "")
+
+
+class Client(object):
+    def __init__(self):
+        self.sock = None
+        self.inbuf = b""
+        self.next_id = 1
+        self.deadline = time.monotonic() + START_TIMEOUT
+        self.register_payload = None
+
+    def remaining(self):
+        return self.deadline - time.monotonic()
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self.inbuf = b""
+
+    def _connect_tls(self, host, port):
+        raw = socket.create_connection((host, int(port)),
+                                       timeout=max(1.0, CONNECT_TIMEOUT))
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.load_verify_locations(cadata=CA_PEM)
+            raw.settimeout(max(1.0, HANDSHAKE_TIMEOUT))
+            sock = ctx.wrap_socket(raw, server_hostname=host)
+            sock.settimeout(None)
+            return sock
+        except Exception:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
+
+    def send(self, msg):
+        data = (json.dumps(msg, ensure_ascii=False,
+                           separators=(",", ":")) + "\n").encode("utf-8")
+        self.sock.sendall(data)
+
+    def read_msg(self, deadline):
+        while True:
+            if b"\n" in self.inbuf:
+                line, self.inbuf = self.inbuf.split(b"\n", 1)
+                line = line.strip()
+                if not line:
+                    continue
+                return json.loads(line.decode("utf-8"))
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("read timeout")
+            self.sock.settimeout(rem)
+            try:
+                data = self.sock.recv(65536)
+            except socket.timeout:
+                raise
+            except ssl.SSLError as exc:
+                if "timed out" in str(exc).lower():
+                    raise socket.timeout("read timeout")
+                raise
+            if not data:
+                raise ConnectionError("connection closed")
+            self.inbuf += data
+
+    def request(self, msg, wait_timeout):
+        rid = self.next_id
+        self.next_id += 1
+        body = dict(msg)
+        body["id"] = rid
+        self.send(body)
+        deadline = time.monotonic() + max(1.0, wait_timeout)
+        while True:
+            resp = self.read_msg(deadline)
+            rtype = resp.get("type")
+            if rtype == "event":
+                if resp.get("event") == "superseded":
+                    raise Superseded()
+                continue
+            if rtype == "ping":
+                self.send({"type": "pong", "id": resp.get("id")})
+                continue
+            if resp.get("id") == rid:
+                return resp
+
+    def connect(self):
+        self.close()
+        last = None
+        for ep in ENDPOINTS:
+            if not isinstance(ep, (list, tuple)) or len(ep) != 2:
+                continue
+            host, port = ep[0], ep[1]
+            try:
+                self.sock = self._connect_tls(host, port)
+                self.inbuf = b""
+                self.send({"type": "hello", "id": 0, "v": 1, "token": TOKEN,
+                           "session_id": SESSION_ID, "job_id": JOB_ID,
+                           "restart": RESTART, "node": NODE,
+                           "node_ip": NODE_IP,
+                           "caps": ["service_ports/1"]})
+                resp = self.read_msg(time.monotonic() + HANDSHAKE_TIMEOUT)
+                if resp.get("type") == "hello_ok":
+                    self.next_id = 1
+                    return ("ok", "", "")
+                if resp.get("type") == "error":
+                    code = resp.get("code", "internal")
+                    detail = resp.get("detail", "")
+                    self.close()
+                    if code in ("internal", "unavailable"):
+                        return ("retry", code, detail)
+                    if code in ("bad_version", "auth_failed", "node_mismatch",
+                                "job_not_running"):
+                        return ("fatal", code, detail)
+                    return ("retry", code, detail)
+                self.close()
+                return ("retry", "bad_response", "握手应答不合法")
+            except (OSError, ssl.SSLError, socket.timeout, ValueError) as exc:
+                self.close()
+                last = (host, port, str(exc))
+        detail = "没有可用端点"
+        if last:
+            detail = "端点 %s:%s 连接失败: %s" % last
+        return ("fatal", "connect_failed", detail)
+
+    def ensure(self):
+        if self.sock is not None:
+            return
+        kind, code, detail = self.connect()
+        if kind == "retry":
+            raise Retry(code, detail)
+        if kind == "fatal":
+            raise Fatal("connect", code, detail)
+
+    def error_result(self, resp, stage):
+        code = resp.get("code", "internal")
+        detail = resp.get("detail", "")
+        if code in ("internal", "unavailable"):
+            raise Retry(code, detail)
+        if code == "lease_expired" and stage == "port":
+            raise Retry(code, detail)
+        if code in ("auth_failed", "bad_version"):
+            raise Fatal("connect", code, detail)
+        if code in ("job_not_running", "node_mismatch"):
+            raise Fatal(stage, code, detail)
+        return {"ok": False, "stage": stage, "code": code, "detail": detail}
+
+    def port_free(self, port):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("0.0.0.0", int(port)))
+        except OSError:
+            return False
+        finally:
+            sock.close()
+        return True
+
+    def _wait_timeout(self):
+        rem = self.remaining()
+        if rem <= 0:
+            raise socket.timeout("start deadline")
+        return max(1.0, min(10.0, rem))
+
+    def confirm_grant(self, port, attempt, stage):
+        while True:
+            if self.remaining() <= 0:
+                return {"ok": False, "stage": stage, "code": "timeout",
+                        "detail": "启动时限已到"}
+            if self.port_free(port):
+                resp = self.request({"type": "port_result", "slot": 0,
+                                     "port": int(port), "ok": True},
+                                    self._wait_timeout())
+                if resp.get("type") == "port_result_ok":
+                    return {"ok": True, "port": int(port),
+                            "attempt": int(attempt)}
+                if resp.get("type") == "error":
+                    return self.error_result(resp, stage)
+                return {"ok": False, "stage": stage, "code": "bad_response",
+                        "detail": "端口确认应答不合法"}
+            resp = self.request({"type": "port_result", "slot": 0,
+                                 "port": int(port), "ok": False,
+                                 "reason": "busy"}, self._wait_timeout())
+            if resp.get("type") == "port_grant":
+                port = int(resp.get("port", 0))
+                attempt = int(resp.get("attempt", 1))
+                continue
+            if resp.get("type") == "port_failed":
+                return {"ok": False, "stage": stage,
+                        "code": resp.get("code", "no_port"),
+                        "detail": resp.get("detail", "")}
+            if resp.get("type") == "error":
+                return self.error_result(resp, stage)
+            return {"ok": False, "stage": stage, "code": "bad_response",
+                    "detail": "被占报告应答不合法"}
+
+    def acquire_loop(self):
+        while True:
+            if self.remaining() <= 0:
+                return {"ok": False, "stage": "port", "code": "timeout",
+                        "detail": "启动时限已到"}
+            try:
+                self.ensure()
+                resp = self.request({"type": "port_need", "count": 1},
+                                    self._wait_timeout())
+                if resp.get("type") == "error":
+                    return self.error_result(resp, "port")
+                if resp.get("type") != "port_need_ok":
+                    return {"ok": False, "stage": "port",
+                            "code": "bad_response", "detail": "端口申报应答不合法"}
+                resp = self.request({"type": "port_acquire", "slot": 0},
+                                    self._wait_timeout())
+                if resp.get("type") == "port_grant":
+                    return self.confirm_grant(int(resp.get("port", 0)),
+                                              int(resp.get("attempt", 1)),
+                                              "port")
+                if resp.get("type") == "port_failed":
+                    return {"ok": False, "stage": "port",
+                            "code": resp.get("code", "no_port"),
+                            "detail": resp.get("detail", "")}
+                if resp.get("type") == "error":
+                    return self.error_result(resp, "port")
+                return {"ok": False, "stage": "port",
+                        "code": "bad_response", "detail": "端口申请应答不合法"}
+            except Retry:
+                self.close()
+                time.sleep(0.5)
+            except Fatal as exc:
+                return {"ok": False, "stage": exc.stage, "code": exc.code,
+                        "detail": exc.detail}
+            except Superseded:
+                self.close()
+                return {"ok": False, "stage": "connect", "code": "superseded",
+                        "detail": "连接被新连接顶替"}
+            except (OSError, ssl.SSLError, socket.timeout, ValueError,
+                    ConnectionError) as exc:
+                self.close()
+                if self.remaining() <= 0:
+                    return {"ok": False, "stage": "port", "code": "timeout",
+                            "detail": "启动时限已到: %s" % exc}
+                time.sleep(0.5)
+
+    def start_failed(self, port):
+        while True:
+            if self.remaining() <= 0:
+                return {"ok": False, "stage": "port", "code": "timeout",
+                        "detail": "启动时限已到"}
+            try:
+                self.ensure()
+                resp = self.request({"type": "port_result", "slot": 0,
+                                     "port": int(port), "ok": False,
+                                     "reason": "start_failed"},
+                                    self._wait_timeout())
+                if resp.get("type") == "port_grant":
+                    return self.confirm_grant(int(resp.get("port", 0)),
+                                              int(resp.get("attempt", 1)),
+                                              "port")
+                if resp.get("type") == "port_failed":
+                    return {"ok": False, "stage": "port",
+                            "code": resp.get("code", "no_port"),
+                            "detail": resp.get("detail", "")}
+                if resp.get("type") == "error":
+                    return self.error_result(resp, "port")
+                return {"ok": False, "stage": "port",
+                        "code": "bad_response", "detail": "启动失败报告应答不合法"}
+            except Retry as exc:
+                self.close()
+                if exc.code == "lease_expired":
+                    return self.acquire_loop()
+                time.sleep(0.5)
+            except Fatal as exc:
+                return {"ok": False, "stage": exc.stage, "code": exc.code,
+                        "detail": exc.detail}
+            except Superseded:
+                self.close()
+                return {"ok": False, "stage": "connect", "code": "superseded",
+                        "detail": "连接被新连接顶替"}
+            except (OSError, ssl.SSLError, socket.timeout, ValueError,
+                    ConnectionError):
+                self.close()
+                time.sleep(0.5)
+                return self.acquire_loop()
+
+    def register_req(self, data):
+        req = {"type": "session_register",
+               "node": data.get("node", ""),
+               "node_ip": data.get("node_ip", ""),
+               "partition": data.get("partition", ""),
+               "service_ports": [{"slot": 0,
+                                  "port": int(data.get("service_port", 0))}],
+               "auth_mode": data.get("auth_mode", "none"),
+               "service_pid": int(data.get("service_pid", 0)),
+               "job_started_at": int(data.get("job_started_at", 0))}
+        if data.get("auth_password"):
+            req["auth_password"] = data.get("auth_password")
+        if data.get("ssh_host_key"):
+            req["ssh_host_key"] = data.get("ssh_host_key")
+        return req
+
+    def register(self, data):
+        self.register_payload = data
+        while True:
+            if self.remaining() <= 0:
+                return {"ok": False, "stage": "register", "code": "timeout",
+                        "detail": "启动时限已到"}
+            try:
+                self.ensure()
+                resp = self.request(self.register_req(data),
+                                    self._wait_timeout())
+                if resp.get("type") == "session_registered":
+                    return {"ok": True}
+                if resp.get("type") == "error":
+                    return self.error_result(resp, "register")
+                return {"ok": False, "stage": "register",
+                        "code": "bad_response", "detail": "登记应答不合法"}
+            except Retry:
+                self.close()
+                time.sleep(0.5)
+            except Fatal as exc:
+                return {"ok": False, "stage": exc.stage, "code": exc.code,
+                        "detail": exc.detail}
+            except Superseded:
+                self.close()
+                return {"ok": False, "stage": "connect",
+                        "code": "superseded", "detail": "连接被新连接顶替"}
+            except (OSError, ssl.SSLError, socket.timeout, ValueError,
+                    ConnectionError):
+                self.close()
+                time.sleep(0.5)
+
+    def keepalive(self):
+        data = self.register_payload
+        next_ping = time.monotonic() + PING_INTERVAL
+        while True:
+            try:
+                if self.sock is None:
+                    kind, code, detail = self.connect()
+                    if kind != "ok":
+                        if code in ("auth_failed", "bad_version",
+                                    "node_mismatch", "job_not_running"):
+                            return
+                        time.sleep(min(5.0, 1.0))
+                        continue
+                    resp = self.request(self.register_req(data),
+                                        HANDSHAKE_TIMEOUT)
+                    if resp.get("type") == "error":
+                        code = resp.get("code")
+                        if code in ("auth_failed", "register_rejected",
+                                    "job_not_running"):
+                            return
+                        self.close()
+                        time.sleep(min(5.0, 1.0))
+                        continue
+                    if resp.get("type") != "session_registered":
+                        self.close()
+                        time.sleep(min(5.0, 1.0))
+                        continue
+                    next_ping = time.monotonic() + PING_INTERVAL
+                now = time.monotonic()
+                if now >= next_ping:
+                    resp = self.request({"type": "ping"},
+                                        max(1.0, min(PING_INTERVAL, 10.0)))
+                    if resp.get("type") == "error":
+                        code = resp.get("code")
+                        if code in ("auth_failed", "bad_version",
+                                    "job_not_running", "unknown_session"):
+                            return
+                        self.close()
+                    next_ping = time.monotonic() + PING_INTERVAL
+                else:
+                    wait = min(next_ping - now, 10.0)
+                    msg = self.read_msg(time.monotonic() + max(0.1, wait))
+                    if msg.get("type") == "event" and \
+                            msg.get("event") == "superseded":
+                        return
+                    if msg.get("type") == "ping":
+                        self.send({"type": "pong", "id": msg.get("id")})
+            except Superseded:
+                return
+            except (OSError, ssl.SSLError, socket.timeout, ValueError,
+                    ConnectionError):
+                self.close()
+                time.sleep(min(5.0, 1.0))
+
+
+def main():
+    client = Client()
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            cmd = json.loads(line)
+        except Exception:
+            emit({"ok": False, "stage": "connect", "code": "bad_request",
+                  "detail": "辅助进程收到非法命令"})
+            continue
+        op = cmd.get("op")
+        if op == "acquire":
+            emit(client.acquire_loop())
+        elif op == "start_failed":
+            emit(client.start_failed(int(cmd.get("port", 0))))
+        elif op == "register":
+            res = client.register(cmd)
+            emit(res)
+            if res.get("ok"):
+                client.keepalive()
+                return
+        else:
+            emit({"ok": False, "stage": "connect", "code": "bad_request",
+                  "detail": "不认识的命令"})
+
+
+main()
+PYCTL
+    chmod 700 "$LOCAL_LOG_DIR/jobctl.py" 2>/dev/null || true
+    local boot="$SLURMATE_JOB_BOOTSTRAP"
+    unset SLURMATE_JOB_BOOTSTRAP
+    coproc SLURMATE_JOBCTL {
+        SLURMATE_JOB_BOOTSTRAP="$boot" \
+        SLURMATE_JOB_NODE="$NODE" \
+        SLURMATE_JOB_NODE_IP="$NODE_IP" \
+        exec "$py" -u "$LOCAL_LOG_DIR/jobctl.py"
+    }
+    JOBCTL_HELPER_PID="${SLURMATE_JOBCTL_PID:-}"
+    unset boot
+}
+
+ctl_call() {
+    local req="$1" resp="" t="${SLURMATE_JOB_START_TIMEOUT:-120}"
+    (( t = t + 15 )) || t=135
+    printf '%s\n' "$req" >&"${SLURMATE_JOBCTL[1]}" || return 1
+    IFS= read -r -t "$t" resp <&"${SLURMATE_JOBCTL[0]}" || return 1
+    printf '%s' "$resp"
+}
+
+verify_started_service() {
+    local _bad
+    if [[ -z "$SVC_PID" ]]; then
+        log_err "插件报告启动成功，却没有写 \$SVC_PID。"
+        log_err "  契约要求在 start_<短名> 成功时把服务进程的 pid 写进它"
+        log_err "  （作业侧心跳的存活门、cleanup 与主流程最后的 wait"
+        log_err "  三处都读它）。这个会话不会继续。"
+        write_session "failed" 27 || true
+        exit 27
+    fi
+    if ! _bad="$(svc_stream_ok "$SVC_PID")"; then
+        log_err "服务进程的 fd ${_bad} 被重定向到了 $(readlink "/proc/$SVC_PID/fd/$_bad" 2>/dev/null || echo '?')，"
+        log_err "  而作业自己的 fd ${_bad} 指向 $(readlink "/proc/$$/fd/$_bad" 2>/dev/null || echo '?')。"
+        log_err "  契约要求 start_<短名> 起的服务继承宿主的 stdout/stderr，那两条流"
+        log_err "  就是作业日志（.out / .err）。这个插件把服务的输出重定向到别处去了，"
+        log_err "  于是作业日志里永远不会出现那个服务的输出。拒绝启动。"
+        kill -TERM "$SVC_PID" 2>/dev/null || true
+        sleep 1
+        kill -0 "$SVC_PID" 2>/dev/null && kill -KILL "$SVC_PID" 2>/dev/null || true
+        SVC_PID=""
+        write_session "failed" 25 || true
+        exit 25
+    fi
+    return 0
+}
+
+run_control_flow() {
+    local resp stage port attempt reg hk
+    ctl_start_helper
+    resp="$(ctl_call '{"op":"acquire"}')" || {
+        log_err "控制连接辅助进程没有响应"
+        write_session "failed" 28 || true
+        exit 28
+    }
+    stage="$(json_field_str "$resp" stage)"
+    if ! json_is_ok "$resp"; then
+        control_failure_exit "${stage:-connect}" "$resp"
+    fi
+    port="$(json_field_int "$resp" port)"
+    attempt="$(json_field_int "$resp" attempt)"
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        log_err "控制器返回的端口不合法：$resp"
+        write_session "failed" 22 || true
+        exit 22
+    fi
+    SVC_PORT="$port"
+    log "已获得服务端口 $SVC_PORT（第 ${attempt:-1} 次尝试）"
+    while true; do
+        if host_start_service "$SVC_PORT"; then
+            verify_started_service
+            break
+        fi
+        log "插件在端口 $SVC_PORT 上启动失败，向控制器换号"
+        resp="$(ctl_call "{\"op\":\"start_failed\",\"port\":$SVC_PORT}")" || {
+            log_err "控制连接辅助进程没有响应"
+            write_session "failed" 28 || true
+            exit 28
+        }
+        stage="$(json_field_str "$resp" stage)"
+        if ! json_is_ok "$resp"; then
+            control_failure_exit "${stage:-port}" "$resp"
+        fi
+        port="$(json_field_int "$resp" port)"
+        attempt="$(json_field_int "$resp" attempt)"
+        if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+            log_err "控制器换号结果不合法：$resp"
+            write_session "failed" 22 || true
+            exit 22
+        fi
+        SVC_PORT="$port"
+        log "改用服务端口 $SVC_PORT（第 ${attempt:-1} 次尝试）"
+    done
+    hk="${PLUGIN_SESSION_FIELDS[ssh_host_key]:-}"
+    reg="$(printf '{"op":"register","node":"%s","node_ip":"%s","partition":"%s","service_port":%s,"auth_mode":"%s","auth_password":"%s","ssh_host_key":"%s","service_pid":%s,"job_started_at":%s}' \
+        "$(json_escape "$NODE")" "$(json_escape "$NODE_IP")" \
+        "$(json_escape "$SESSION_PARTITION")" "$SVC_PORT" \
+        "$(json_escape "$AUTH_MODE")" "$(json_escape "$AUTH_PASSWORD")" \
+        "$(json_escape "$hk")" "$SVC_PID" "$STARTED_AT")"
+    resp="$(ctl_call "$reg")" || {
+        log_err "控制连接辅助进程没有响应"
+        write_session "failed" 29 || true
+        exit 29
+    }
+    stage="$(json_field_str "$resp" stage)"
+    if ! json_is_ok "$resp"; then
+        control_failure_exit "${stage:-register}" "$resp"
+    fi
+    log "会话登记完成"
+}
+
 # @@SLURMATE_PLUGIN_BLOCKS@@
 
 pick_port_and_start() {
@@ -598,6 +1244,9 @@ cleanup() {
     if [[ -n "$HOUSEKEEPING_PID" ]]; then
         kill "$HOUSEKEEPING_PID" 2>/dev/null || true
     fi
+    if [[ -n "${JOBCTL_HELPER_PID:-}" ]]; then
+        kill "$JOBCTL_HELPER_PID" 2>/dev/null || true
+    fi
     if [[ -n "$SVC_PID" ]] && kill -0 "$SVC_PID" 2>/dev/null; then
         kill -TERM "$SVC_PID" 2>/dev/null || true
         sleep 2
@@ -649,7 +1298,11 @@ trap 'log_err "收到 SIGUSR1：作业即将到期"; [[ -n "$SVC_PORT" ]] && wri
 log "启动 session=$SLURMATE_SESSION_ID job=$JOB_ID node=$NODE" \
     "partition=${SESSION_PARTITION:-（Slurm 默认）} cpus=$SLURMATE_CPUS mem=${SLURMATE_MEM:-?} gres=${SLURMATE_GRES:-（不占）}" \
     "service=$SLURMATE_SERVICE_KIND"
-log "候选端口: $SLURMATE_CANDIDATES"
+if (( USE_CONTROL )); then
+    log "服务端口由控制器在作业运行节点上分配"
+else
+    log "候选端口: $SLURMATE_CANDIDATES"
+fi
 
 NODE_IP="$(detect_node_ip)" || {
     log_err "无法确定节点 IPv4，退出（ACL 依赖字面 IP，宁可不启动）"
@@ -746,10 +1399,14 @@ AUTH_MODE="$SLURMATE_AUTH_MODE"
 
 write_session "starting" null || log_err "写会话文件失败（NFS 不可写？）"
 
-if ! pick_port_and_start; then
-    log_err "所有候选端口都失败了，退出"
-    write_session "failed" 22 || true
-    exit 22
+if (( USE_CONTROL )); then
+    run_control_flow
+else
+    if ! pick_port_and_start; then
+        log_err "所有候选端口都失败了，退出"
+        write_session "failed" 22 || true
+        exit 22
+    fi
 fi
 
 write_session "running" null || log_err "写会话文件失败"

@@ -78,9 +78,8 @@ ProtectHome=read-only
 #   RuntimeDirectory= 自己带 BindPaths=，那几个目录始终可写。
 ReadWritePaths=/run/munge
 
-# 只读带来的一个代价，要一并知道：释放会话时那一次删会话文件
-#   （remove_session_file()）在本单元下必然失败（只读挂载上 unlink 回 EROFS），
-#   而那次失败是静默的。残留由下一次作业开头那一次清扫兜住（run.sbatch 的
+# 控制器只读用户家目录中的作业日志与旧会话文件，不创建、不写入、不删除
+#   家目录中的文件。过期会话文件由作业侧清理（run.sbatch 的
 #   sweep_stale_sessions()），窗口是"从会话结束到这个人下一次交作业"。
 # 不能改成"由作业在退出时删"：会话文件里写着墓碑（state 与 exit_code），本进程
 #   正是读它才知道那个会话结束了 —— 作业跑起来就失败、一次都没登记上的那些

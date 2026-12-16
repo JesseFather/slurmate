@@ -196,8 +196,8 @@ sshd -T | grep -iE '^(allowtcpforwarding|permitopen|pubkeyauthentication|passwor
 
 | 命令 | 用在哪 | 缺失后的表现 |
 |---|---|---|
-| `python3` | `cluster/run.sbatch` 的 `port_free()` 真正 bind 一次确认端口空闲 | 少一道校验，`ss` 看不到的占用会被漏掉 |
-| `ss` | 同上，端口占用快查 | 退化为只靠 bind 探测（若 `python3` 也缺失，`port_free` 恒返回"空闲"） |
+| `python3`（含标准库 `ssl`） | 控制连接辅助进程（TLS 握手、服务端口申请与登记）与端口探测 | **新流程必需**；缺失时作业以退出码 30 结束并在日志里说明 |
+| `ss` | 旧候选端口流程的端口占用快查 | 退化为只靠 bind 探测 |
 | `mktemp` | 建**私有**的节点本地日志目录（`0700`） | 没有可用的私有目录，插件预检失败 → 作业以 24 结束 |
 | `date` | `log()` 的时间戳 | — |
 | `/dev/urandom` 或 `openssl` | 生成会话口令 | **两者都拿不到时作业明确拒绝启动（`exit 23`）**，不会静默降级成 `auth=none` —— 静默降级恰好会移除唯一的实质保护 |
@@ -240,6 +240,21 @@ sshd -T | grep -iE '^(allowtcpforwarding|permitopen|pubkeyauthentication|passwor
 两者的 active/enabled 状态；它也会检查 `/etc/nftables.conf`（RHEL 9 上是
 `/etc/sysconfig/nftables.conf`）里有没有 `flush ruleset`。有的话见
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 的「nft 规则消失」。
+
+### 7b. 作业控制连接的端口与证书
+
+控制器在登录节点上监听 `job_listener_port`（缺省 6850/TCP），计算节点上的作业用
+TLS 连回来申请服务端口。防火墙要放通计算节点到登录节点的这个端口。控制连接不要求
+客户端证书，认证用每会话令牌。
+
+安装器在 `/etc/slurmate/tls/` 生成站点自包含的私有 CA 与服务器证书（私钥 0600，
+目录 0700），不写入系统信任库。作业只信任提交时注入的站点 CA。卸载站点时该目录
+一并删除。
+
+升级后要运行 `sudo slurmate plugin sync` 重新编织各插件的作业脚本，使它们带上
+引导信息注入点。
+
+计算节点需要可执行的 `python3` 与标准库 `ssl`，缺失时作业以退出码 30 结束。
 
 ### 8. python3 ≥ 3.9
 
