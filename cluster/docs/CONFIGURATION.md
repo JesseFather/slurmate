@@ -1024,6 +1024,11 @@ sudo slurmate service reload
 socket/状态/数据库路径的改动要 `service restart`；代码常量与 systemd 单元要重新
 部署。
 
+`job_tls_cert` / `job_tls_key` / `job_tls_ca` 改路径仍要重启；同一路径下换证书
+文件由 `sudo slurmate service rotate-cert` 与 `rotate-ca prepare|finalize`
+完成，守护进程热重载 TLS 上下文，不断已有连接。证书到期时间在 `--check` 与
+守护进程状态里给出。
+
 `service start|restart|reload` 都会先对齐派生物，对齐失败就停在那里。
 `--config` 与守护进程启动时读的那一份不同时，`reload`/`restart` 会拒绝：
 自检与真正重载的必须是同一个文件。

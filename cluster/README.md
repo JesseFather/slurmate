@@ -44,6 +44,8 @@ systemd 单元、只读自检脚本与这几份文档。
 | `slurmate service stop` | 关机式：取消本站全部会话 → 停服务 → 删 nft 表 |
 | `slurmate service restart` | 自检 → 排空 → 对齐派生物 → 重启 → 等它就绪并核对配置 |
 | `slurmate service reload` | 自检 → 对齐派生物 → 热重载 → 等守护进程报出接受还是拒绝 |
+| `slurmate service rotate-cert` | 用当前站点 CA 重签服务器证书并热重载，不断已有连接 |
+| `slurmate service rotate-ca prepare` / `finalize` | 两阶段轮换站点 CA；准备工作完成后等旧会话结束再切换 |
 
 `stop` 与 `restart` 不是一回事。`restart` 只换守护进程，作业、会话与 nft
 规则都不动。`stop` 会先取消本站提交的 Slurm 作业（用户自己的作业不动），

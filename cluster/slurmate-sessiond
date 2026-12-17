@@ -41,6 +41,7 @@ bash 无法 getsockopt(SO_PEERCRED)（身份认证的唯一可信来源），且
 """
 
 import argparse
+import calendar
 import contextlib
 import errno
 import base64
@@ -6780,6 +6781,43 @@ def _table_columns(conn, table):
         return frozenset()
 
 
+def make_job_ssl_context(cert_path, key_path):
+    """按给定证书/私钥建一份服务端 TLS 上下文。
+
+    启动与热重载共用这一处：两处各写一遍的话，启动时的 TLS 下限与重载时
+      可能漂开，而症状是"重载之后新连接用的协议版本与启动时不同"。
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert_path, key_path)
+    return ctx
+
+
+def tls_cert_not_after(path):
+    """证书的 notAfter（epoch 秒）；读不到或解析不了返回 None。"""
+    try:
+        info = ssl._ssl._test_decode_cert(path)
+        return calendar.timegm(time.strptime(
+            info["notAfter"], "%b %d %H:%M:%S %Y %Z"))
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def tls_ca_cert_count(path):
+    """CA 文件里有几份 PEM 证书；读不到返回 None。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    return text.count("-----BEGIN CERTIFICATE-----")
+
+
+def tls_ca_base(ca_path):
+    """CA 文件去掉 .crt 之后的基名；待轮换文件按它命名。"""
+    return ca_path[:-4] if ca_path.endswith(".crt") else ca_path
+
+
 def _backup_db(conn, path, target_version):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     base = "%s.pre-v%d-%s" % (path, target_version, stamp)
@@ -9486,9 +9524,8 @@ class Sessiond(object):
     def setup_job_listener(self):
         """建立作业控制连接的 TLS 监听。证书缺失或监听失败时拒绝启动。"""
         try:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(self.cfg.job_tls_cert, self.cfg.job_tls_key)
+            ctx = make_job_ssl_context(self.cfg.job_tls_cert,
+                                       self.cfg.job_tls_key)
             self.job_ssl_context = ctx
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -9692,7 +9729,18 @@ class Sessiond(object):
                                "cold_keys": list(cold)}
 
         notes = changed_notice_keys(self.cfg, new)
-        self._adopt_config(new)
+        # 证书路径没变、文件内容换了也要重新加载（轮换命令就是这条路）。
+        #   只有真正起过监听（job_ssl_context 非空）才加载：直接构造的用例
+        #   没有监听，也不该因为它没准备证书文件而被拒。
+        ctx = None
+        if self.job_ssl_context is not None:
+            try:
+                ctx = make_job_ssl_context(new.job_tls_cert, new.job_tls_key)
+            except (OSError, ssl.SSLError) as e:
+                log.error("热重载失败：控制连接证书加载失败（旧证书继续服务）：%s", e)
+                return False, [], {"error": "控制连接证书加载失败：%s" % e,
+                                   "cold_keys": []}
+        self._adopt_config(new, job_ssl_context=ctx)
         return True, notes, {"error": None, "cold_keys": []}
 
     def _config_holders(self):
@@ -9706,13 +9754,17 @@ class Sessiond(object):
         return ([v for v in vars(self).values() if hasattr(v, "cfg")]
                 + list(self.conns()) + list(self.job_conns()))
 
-    def _adopt_config(self, new):
+    def _adopt_config(self, new, job_ssl_context=None):
         """把新配置装上去。只在全过之后调（见 `reload_config`）。
 
         配置对象是按引用传给各个部件的（构造时 `self.cfg = cfg`），所以
           只换 `Sessiond.cfg` 的话，别处会继续拿着旧的那一份。
+        `job_ssl_context` 非空时同步换掉控制连接的 TLS 上下文：已经建立的
+          连接各自拿着旧的 SSLObject 继续跑，只有之后的新握手用新的。
         """
         old = self.cfg
+        if job_ssl_context is not None:
+            self.job_ssl_context = job_ssl_context
         self.cfg = new
         for obj in self._config_holders():
             obj.cfg = new
@@ -12159,6 +12211,12 @@ class Sessiond(object):
             },
             "port_range": [self.cfg.port_start, self.cfg.port_end],
             "nft_table": self.nft.session_rules() is not None,
+            "tls": {
+                "cert_not_after": tls_cert_not_after(self.cfg.job_tls_cert),
+                "ca_count": tls_ca_cert_count(self.cfg.job_tls_ca),
+                "ca_rotation_pending": os.path.exists(
+                    tls_ca_base(self.cfg.job_tls_ca) + ".next.since"),
+            },
             "draining": {
                 "until": int(self.drain_until) if now < self.drain_until else 0,
             },
@@ -14208,6 +14266,14 @@ def main():
             print("  提示: %s" % _w)
         print("  控制连接      : %s:%d（TLS）"
               % (cfg.job_listener_bind, cfg.job_listener_port))
+        _cna = tls_cert_not_after(cfg.job_tls_cert)
+        if _cna is None:
+            print("  控制证书      : 【读取失败】%s" % cfg.job_tls_cert)
+        else:
+            _left = _cna - now_ts()
+            print("  控制证书      : 有效期至 %s（剩余 %d 天）"
+                  % (time.strftime("%Y-%m-%d %H:%M:%S",
+                                   time.localtime(_cna)), _left // 86400))
         print("  socket        : %s" % cfg.socket_path)
         print("  数据库        : %s" % cfg.db_path)
         print("  作业脚本目录  : %s" % cfg.jobs_dir)

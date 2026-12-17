@@ -53,6 +53,22 @@
 **判据**：`client/test/boot.test.mjs` 一条 —— 看护者为空时重连不接回、不发心跳、
 `last_hb_at` 不被推动；`docs/PROTOCOL.md` 与 `client/README.md` 同步删掉只保活的描述。
 
+### Added — 控制连接证书热轮换与站点 CA 两阶段轮换
+
+`sudo slurmate service rotate-cert` 用当前站点 CA 重签服务器证书与私钥，原子
+替换后热重载守护进程的 TLS 上下文；不重启，已建立的控制连接不受影响，新握手
+使用新证书。证书到期时间在 `--check` 与守护进程状态里给出。
+
+CA 轮换分两阶段：`service rotate-ca prepare` 生成新 CA 放入待轮换文件，并把
+新 CA 加入 `job_tls_ca` 信任包；新提交的作业同时信任旧 CA 与新 CA，服务器证书
+仍由旧 CA 签发。过渡期前开始的占用中会话全部结束后，`service rotate-ca
+finalize` 用新 CA 重签服务器证书、把信任包换成新 CA 并热重载；仍有这类会话时
+拒绝执行。
+
+**判据**：`cluster/test-sessiond-logic.py` 第 40 节 —— 热重载换上下文与坏证书
+拒绝、`rotate-cert` 重签与失败回滚、`rotate-ca` 两阶段、过渡期前会话阻断
+`finalize`。
+
 ## [0.41] — 2026-12-16
 
 > 协议版本是 **0.41**：`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着
