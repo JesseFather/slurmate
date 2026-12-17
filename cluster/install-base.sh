@@ -67,6 +67,9 @@
 #    sudo bash install-base.sh --uninstall         # 卸载（保留状态数据）
 #    sudo bash install-base.sh --dry-run           # 演练，不做任何改动
 #    sudo bash install-base.sh --no-restart        # 装完不重启服务（演练/脚本用）
+#    sudo bash install-base.sh --rotate-cert       # 部署时重签服务器证书
+#    sudo bash install-base.sh --rotate-ca-prepare # 部署时准备新站点 CA
+#    sudo bash install-base.sh --rotate-ca-finalize # 部署时切换到新站点 CA
 #    sudo bash install-base.sh --uninstall --purge-state
 #    sudo bash install-base.sh --uninstall --force  # 会话停不干净时仍继续
 #    sudo bash install-base.sh --rollback <目录>   # 收尾一次没有走完的部署
@@ -135,6 +138,7 @@ TLS_CA="${TLS_DIR}/job-service-ca.crt"
 TLS_CA_KEY="${TLS_DIR}/job-service-ca.key"
 TLS_CERT="${TLS_DIR}/job-service.crt"
 TLS_KEY="${TLS_DIR}/job-service.key"
+TLS_TXN="${TLS_CA%.crt}.txn"
 UNIT="/etc/systemd/system/slurmate-sessiond.service"
 SERVICE="slurmate-sessiond.service"
 
@@ -152,6 +156,9 @@ DRYRUN=0
 PURGE=0
 FORCE=0
 NORESTART=0
+ROTATE_CERT=0
+ROTATE_CA_PREPARE=0
+ROTATE_CA_FINALIZE=0
 ROLLBACK_FROM=""
 
 while [[ $# -gt 0 ]]; do
@@ -163,6 +170,9 @@ while [[ $# -gt 0 ]]; do
         --uninstall)         MODE="uninstall" ;;
         --dry-run)           DRYRUN=1 ;;
         --no-restart)        NORESTART=1 ;;
+        --rotate-cert)       ROTATE_CERT=1 ;;
+        --rotate-ca-prepare) ROTATE_CA_PREPARE=1 ;;
+        --rotate-ca-finalize) ROTATE_CA_FINALIZE=1 ;;
         # 只有卸载读它：会话停不干净时仍然继续。
         --force)             FORCE=1 ;;
         --purge-state)       PURGE=1 ;;
@@ -222,6 +232,17 @@ die()   {
     exit 1
 }
 run()   { if [[ "$DRYRUN" -eq 1 ]]; then echo "  [演练] $*"; else "$@"; fi; }
+
+_rot_n=$((ROTATE_CERT + ROTATE_CA_PREPARE + ROTATE_CA_FINALIZE))
+if (( _rot_n > 1 )); then
+    die "一次只能给一个 --rotate-cert / --rotate-ca-prepare / --rotate-ca-finalize。"
+fi
+if (( _rot_n > 0 )); then
+    case "$MODE" in
+        install|repair) ;;
+        *) die "证书轮换开关只能用于安装或修复（--check / --doctor / 卸载不轮换证书）。" ;;
+    esac
+fi
 
 # ─── 事务：撤销日志 ──────────────────────────────────────────────────────────
 # 装、升、修、卸都是一次事务。动目标之前先把"怎么撤回"写进日志；失败就按
@@ -1364,7 +1385,28 @@ ok "目标路径未被他人文件占用"
 #
 #   过了就只打一行：完整那一屏〈阶段 3〉还会再打一次（那一次读的是刚落盘的
 #     站点配置），在这里重复一遍只会把别的信息淹掉。没过才把输出打出来。
-_check_out="$("$PY" "$DAEMON_SRC" --check --config="$SRC_CONF" 2>&1)"
+# 上一次证书轮换若在写多个文件之间被强杀，先按持久化事务记录收尾，再跑
+# 下面的自检；否则旧守护进程/新守护进程会读到一组不匹配的证书。只读模式不收尾。
+if [[ "$DRYRUN" -eq 0 && ( "$MODE" == "install" || "$MODE" == "repair" ) ]] \
+   && [[ -d "$TLS_TXN" && -r "$CONF" ]]; then
+    if [[ "$NORESTART" -eq 0 ]]; then
+        _tls_rec_out="$(SLURMATE_LOCK_HELD=1 SLURMATE_SESSIOND="$DAEMON_SRC" \
+            SLURMATE_TLS_NO_RELOAD=1 "$PY" "${SRC_DIR}/slurmate" \
+            service recover-tls --config="$CONF" 2>&1)"
+    else
+        _tls_rec_out="$(SLURMATE_LOCK_HELD=1 SLURMATE_SESSIOND="$DAEMON_SRC" \
+            "$PY" "${SRC_DIR}/slurmate" \
+            service recover-tls --config="$CONF" 2>&1)"
+    fi
+    _tls_rec_rc=$?
+    if [[ $_tls_rec_rc -ne 0 ]]; then
+        die "上一次证书轮换事务未能收尾（见上）。处理完再重跑本脚本。"
+    fi
+    info "$_tls_rec_out"
+fi
+
+_check_out="$("$PY" "$DAEMON_SRC" --check --config="$SRC_CONF" \
+    --no-tls-check 2>&1)"
 _check_rc=$?
 _check_dump() { printf '%s\n' "$_check_out" | sed 's/^/        /' >&2; }
 # 下面那几处"必须先解决它"的东西，在诊断模式里是【诊断的对象】，不是中止的
@@ -1404,6 +1446,20 @@ case "$_check_rc" in
         _check_stop "自检无法运行（退出码 ${_check_rc}，见上）。多半是 ${DAEMON_SRC}
      本身有问题，而此时正是最该停下来的时候。" ;;
 esac
+
+if [[ "$MODE" == "check" && "$_check_rc" -eq 0 ]]; then
+    if [[ -e "$TLS_CERT" || -e "$TLS_KEY" || -e "$TLS_CA" || -e "$TLS_CA_KEY" ]]; then
+        _tls_out="$("$PY" "$DAEMON_SRC" --check-tls --config="$SRC_CONF" 2>&1)"
+        _tls_rc=$?
+        printf '%s\n' "$_tls_out" | sed 's/^/        /'
+        if [[ $_tls_rc -ne 0 ]]; then
+            die "站点证书检查没通过（见上）。修复/重签证书：sudo bash ${SCRIPT_PATH} --repair（证书损坏或过期时会自动重签）。"
+        fi
+        ok "控制连接证书检查通过"
+    else
+        info "站点证书尚未生成：部署时会在 ${TLS_DIR} 创建"
+    fi
+fi
 
 # ── 「控制器可达吗」也不在这里 ──
 # 它上面那次 `--check` 已经问过、也打印了结论（`控制器 : 在线 / 【连不上】…`），
@@ -1908,75 +1964,169 @@ fi
 
 # ── 站点自包含的作业控制连接证书 ──
 # 只放在站点配置目录下，不写入系统信任库；卸载时一并删除。
+_tls_print() { printf '%s\n' "$1" | sed 's/^/        /'; }
+
+_tls_rotate() {
+    # 调刚装好的 CLI 做轮换；部署锁已持有。默认重启由阶段 4 统一做，所以
+    # 跳过旧守护进程的重载；带 --no-restart 时按正常路径让在跑的服务重载。
+    if [[ "$NORESTART" -eq 0 ]]; then
+        SLURMATE_LOCK_HELD=1 SLURMATE_TLS_NO_RELOAD=1 \
+            "$CLI" service "$@" --config="$CONF"
+    else
+        SLURMATE_LOCK_HELD=1 "$CLI" service "$@" --config="$CONF"
+    fi
+}
+
 ensure_job_tls() {
-    local host short san csr extf ep h ipre old_umask
+    local host short san csr extf ep h ipre old_umask out rc
+    local any=0 have_ca=0 have_leaf=0 leaf_rotated=0
     local -a hosts=()
-    if [[ -s "$TLS_CERT" && -s "$TLS_KEY" && -s "$TLS_CA" ]]; then
-        info "保留已有站点证书：${TLS_DIR}"
-        return 0
-    fi
-    if [[ -e "$TLS_CERT" || -e "$TLS_KEY" || -e "$TLS_CA" || -e "$TLS_CA_KEY" ]]; then
-        die "证书目录 ${TLS_DIR} 不完整。删除该目录后重跑本脚本以重新生成。"
-    fi
-    if [[ "$DRYRUN" -eq 1 ]]; then
-        echo "  [演练] 在 ${TLS_DIR} 生成本站点私有 CA 与服务器证书"
-        return 0
-    fi
-    if ! command -v openssl >/dev/null 2>&1; then
-        die "生成站点证书需要 openssl，本机未找到。装上后重跑本脚本。"
-    fi
-    host="$(hostname -f 2>/dev/null || hostname)"
-    short="$(hostname -s 2>/dev/null || echo "$host")"
-    hosts=("$host")
-    [[ "$short" != "$host" ]] && hosts+=("$short")
-    if [[ -r "$CONF" ]]; then
-        ep="$(sed -n 's/^[[:space:]]*job_endpoints[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' "$CONF" | head -n1)"
-        if [[ -n "$ep" ]]; then
-            local IFS=','
-            for h in $ep; do
-                h="${h%%:*}"
-                [[ -n "$h" ]] && hosts+=("$h")
-            done
-        fi
-    fi
-    san=""
-    for h in "${hosts[@]}"; do
-        if [[ "$h" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-            ipre="IP:${h}"
-        else
-            ipre="DNS:${h}"
-        fi
-        san="${san:+${san},}${ipre}"
-    done
-    txn_mkdir_p "$TLS_DIR" 1 || die "无法创建证书目录 ${TLS_DIR}"
-    txn_mode "$TLS_DIR"
-    chmod 700 "$TLS_DIR" || die "无法设置证书目录权限"
+    local -a tls_all=("$TLS_CERT" "$TLS_KEY" "$TLS_CA" "$TLS_CA_KEY" \
+        "${TLS_CA%.crt}.next.crt" "${TLS_CA%.crt}.next.key" \
+        "${TLS_CA%.crt}.next.since")
+
     for h in "$TLS_CERT" "$TLS_KEY" "$TLS_CA" "$TLS_CA_KEY"; do
-        txn_backup "$h" || die "无法记录证书文件 ${h} 的回滚状态"
+        [[ -e "$h" ]] && any=1
     done
-    csr="${WORK_DIR}/job-service.csr"
-    extf="${WORK_DIR}/job-service.ext"
-    old_umask="$(umask)"
-    umask 077
-    openssl genrsa -out "$TLS_CA_KEY" 2048 >/dev/null 2>&1 \
-        || die "生成站点 CA 私钥失败"
-    openssl req -x509 -new -key "$TLS_CA_KEY" -sha256 -days 3650 \
-        -subj "/CN=Slurmate Job Service CA" -out "$TLS_CA" >/dev/null 2>&1 \
-        || die "生成站点 CA 证书失败"
-    openssl genrsa -out "$TLS_KEY" 2048 >/dev/null 2>&1 \
-        || die "生成服务器私钥失败"
-    openssl req -new -key "$TLS_KEY" -subj "/CN=${host}" -out "$csr" >/dev/null 2>&1 \
-        || die "生成服务器证书请求失败"
-    printf 'subjectAltName=%s\n' "$san" >"$extf"
-    openssl x509 -req -in "$csr" -CA "$TLS_CA" -CAkey "$TLS_CA_KEY" \
-        -CAcreateserial -days 3650 -sha256 -extfile "$extf" \
-        -out "$TLS_CERT" >/dev/null 2>&1 \
-        || die "签发服务器证书失败"
-    chmod 600 "$TLS_KEY" "$TLS_CA_KEY" || die "设置私钥权限失败"
-    chmod 644 "$TLS_CERT" "$TLS_CA" || die "设置证书权限失败"
-    rm -f "$csr" "$extf" "${TLS_DIR}/job-service-ca.srl" 2>/dev/null || true
-    umask "$old_umask"
-    ok "已生成站点自包含证书：${TLS_DIR}"
+    [[ -s "$TLS_CERT" && -s "$TLS_KEY" ]] && have_leaf=1
+    [[ -s "$TLS_CA" && -s "$TLS_CA_KEY" ]] && have_ca=1
+
+    if [[ $any -eq 0 ]]; then
+        if [[ "$DRYRUN" -eq 1 ]]; then
+            echo "  [演练] 在 ${TLS_DIR} 生成本站点私有 CA 与服务器证书"
+            return 0
+        fi
+        if ! command -v openssl >/dev/null 2>&1; then
+            die "生成站点证书需要 openssl，本机未找到。装上后重跑本脚本。"
+        fi
+        host="$(hostname -f 2>/dev/null || hostname)"
+        short="$(hostname -s 2>/dev/null || echo "$host")"
+        hosts=("$host")
+        [[ "$short" != "$host" ]] && hosts+=("$short")
+        if [[ -r "$CONF" ]]; then
+            ep="$(sed -n 's/^[[:space:]]*job_endpoints[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' "$CONF" | head -n1)"
+            if [[ -n "$ep" ]]; then
+                local IFS=','
+                for h in $ep; do
+                    h="${h%%:*}"
+                    [[ -n "$h" ]] && hosts+=("$h")
+                done
+            fi
+        fi
+        san=""
+        for h in "${hosts[@]}"; do
+            if [[ "$h" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                ipre="IP:${h}"
+            else
+                ipre="DNS:${h}"
+            fi
+            san="${san:+${san},}${ipre}"
+        done
+        txn_mkdir_p "$TLS_DIR" 1 || die "无法创建证书目录 ${TLS_DIR}"
+        txn_mode "$TLS_DIR"
+        chmod 700 "$TLS_DIR" || die "无法设置证书目录权限"
+        for h in "${tls_all[@]}"; do
+            txn_backup "$h" || die "无法记录证书文件 ${h} 的回滚状态"
+        done
+        csr="${WORK_DIR}/job-service.csr"
+        extf="${WORK_DIR}/job-service.ext"
+        old_umask="$(umask)"
+        umask 077
+        openssl genrsa -out "$TLS_CA_KEY" 2048 >/dev/null 2>&1 \
+            || die "生成站点 CA 私钥失败"
+        openssl req -x509 -new -key "$TLS_CA_KEY" -sha256 -days 3650 \
+            -subj "/CN=Slurmate Job Service CA" -out "$TLS_CA" >/dev/null 2>&1 \
+            || die "生成站点 CA 证书失败"
+        openssl genrsa -out "$TLS_KEY" 2048 >/dev/null 2>&1 \
+            || die "生成服务器私钥失败"
+        openssl req -new -key "$TLS_KEY" -subj "/CN=${host}" -out "$csr" >/dev/null 2>&1 \
+            || die "生成服务器证书请求失败"
+        printf 'subjectAltName=%s\n' "$san" >"$extf"
+        openssl x509 -req -in "$csr" -CA "$TLS_CA" -CAkey "$TLS_CA_KEY" \
+            -CAcreateserial -days 3650 -sha256 -extfile "$extf" \
+            -out "$TLS_CERT" >/dev/null 2>&1 \
+            || die "签发服务器证书失败"
+        chmod 600 "$TLS_KEY" "$TLS_CA_KEY" || die "设置私钥权限失败"
+        chmod 644 "$TLS_CERT" "$TLS_CA" || die "设置证书权限失败"
+        rm -f "$csr" "$extf" "${TLS_DIR}/job-service-ca.srl" 2>/dev/null || true
+        umask "$old_umask"
+        ok "已生成站点自包含证书：${TLS_DIR}"
+        if [[ $ROTATE_CERT -eq 1 ]]; then
+            info "证书是本次新生成的，不再重复 --rotate-cert"
+        fi
+    else
+        if [[ $have_ca -eq 0 ]]; then
+            die "证书目录 ${TLS_DIR} 不完整（缺少站点 CA 或 CA 私钥）。删除该目录后重跑本脚本以重新生成。"
+        fi
+        if [[ "$DRYRUN" -eq 1 ]]; then
+            if [[ $have_leaf -eq 0 ]]; then
+                info "服务器证书缺失或不完整，将用当前站点 CA 重签"
+            elif out="$("$PY" "$DAEMON_SRC" --check-tls --config="$SRC_CONF" 2>&1)"; then
+                info "保留已有站点证书：${TLS_DIR}"
+                _tls_print "$out"
+            else
+                info "站点证书检查未通过，将用当前站点 CA 重签："
+                _tls_print "$out"
+            fi
+            [[ $ROTATE_CERT -eq 1 && $have_leaf -eq 1 ]] \
+                && echo "  [演练] 重签服务器证书（--rotate-cert）"
+            [[ $ROTATE_CA_PREPARE -eq 1 ]] \
+                && echo "  [演练] 生成新站点 CA 并加入信任包（--rotate-ca-prepare）"
+            [[ $ROTATE_CA_FINALIZE -eq 1 ]] \
+                && echo "  [演练] 等旧会话结束后切换到新 CA（--rotate-ca-finalize）"
+            return 0
+        fi
+
+        for h in "${tls_all[@]}"; do
+            txn_backup "$h" || die "无法记录证书文件 ${h} 的回滚状态"
+        done
+        out="$("$PY" "$DAEMON_SRC" --check-tls --config="$CONF" 2>&1)"
+        rc=$?
+        if [[ $have_leaf -eq 0 || $rc -ne 0 ]]; then
+            if [[ $have_leaf -eq 1 ]]; then
+                warn "站点证书检查未通过，自动重签服务器证书："
+                _tls_print "$out"
+            else
+                warn "服务器证书或私钥缺失/为空，自动重签"
+            fi
+            if ! _tls_rotate rotate-cert; then
+                die "自动重签服务器证书失败（见上）。站点 CA 若已过期，先执行 sudo slurmate service rotate-ca prepare 后按提示 finalize。"
+            fi
+            leaf_rotated=1
+            out="$("$PY" "$DAEMON_SRC" --check-tls --config="$CONF" 2>&1)"
+            rc=$?
+            if [[ $rc -ne 0 ]]; then
+                _tls_print "$out"
+                die "重签后站点证书检查仍未通过（见上）。"
+            fi
+            ok "已用当前站点 CA 重新签发服务器证书"
+            _tls_print "$out"
+        else
+            info "保留已有站点证书：${TLS_DIR}"
+            _tls_print "$out"
+            if [[ $ROTATE_CERT -eq 1 && $leaf_rotated -eq 0 ]]; then
+                if ! _tls_rotate rotate-cert; then
+                    die "重签服务器证书失败（见上）。"
+                fi
+                out="$("$PY" "$DAEMON_SRC" --check-tls --config="$CONF" 2>&1)"
+                ok "已按 --rotate-cert 重签服务器证书"
+                _tls_print "$out"
+            fi
+        fi
+    fi
+
+    if [[ $ROTATE_CA_PREPARE -eq 1 ]]; then
+        if ! _tls_rotate rotate-ca prepare; then
+            die "准备新站点 CA 失败（见上）。"
+        fi
+        ok "已准备新站点 CA（见上）"
+    fi
+    if [[ $ROTATE_CA_FINALIZE -eq 1 ]]; then
+        if ! _tls_rotate rotate-ca finalize; then
+            die "切换站点 CA 失败（见上）。"
+        fi
+        ok "已切换到新站点 CA"
+    fi
 }
 ensure_job_tls
 

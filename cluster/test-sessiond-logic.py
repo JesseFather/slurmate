@@ -16358,6 +16358,218 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                   _rc_ck40 == 1 and "私钥不存在或不可读" in _out_ck40,
                   "rc=%r out=%r" % (_rc_ck40, _out_ck40[:400]))
 
+            # ── 40.5 多文件替换的持久化事务、中断恢复与安装器检查入口 ──
+            _txd40 = os.path.join(_r40, "txnfixture")
+            os.makedirs(_txd40, exist_ok=True)
+            _tca40 = os.path.join(_txd40, "job-service-ca.crt")
+            _tcakey40 = os.path.join(_txd40, "job-service-ca.key")
+            _tsrv40 = os.path.join(_txd40, "job-service.crt")
+            _tkey40 = os.path.join(_txd40, "job-service.key")
+            _tfix40 = _sh40(["genrsa", "-out", _tcakey40, "2048"]) and _sh40(
+                ["req", "-x509", "-new", "-key", _tcakey40, "-sha256",
+                 "-days", "30", "-subj", "/CN=Slurmate Test CA",
+                 "-out", _tca40]) and _mk_leaf40(
+                     _tca40, _tcakey40, _tsrv40, _tkey40, _txd40)
+            check("（夹具）生成了持久化事务用例用的一套证书", _tfix40)
+            if _tfix40:
+                os.chmod(_tkey40, 0o600)
+                os.chmod(_tcakey40, 0o600)
+                _new_crt_p40 = os.path.join(_txd40, "new-srv.crt")
+                _new_key_p40 = os.path.join(_txd40, "new-srv.key")
+                _newgen40 = _mk_leaf40(_tca40, _tcakey40, _new_crt_p40,
+                                       _new_key_p40, _txd40)
+                with open(_tkey40, "rb") as _f:
+                    _old_key40 = _f.read()
+                with open(_tsrv40, "rb") as _f:
+                    _old_crt40 = _f.read()
+                with open(_new_key_p40, "rb") as _f:
+                    _new_key40 = _f.read()
+                with open(_new_crt_p40, "rb") as _f:
+                    _new_crt40 = _f.read()
+                _tcli40 = load_cli()
+                _tpaths40 = {
+                    "cert": _tsrv40, "key": _tkey40, "ca": _tca40,
+                    "ca_key": _tcakey40,
+                    "txn": os.path.join(_txd40, "job-service-ca.txn"),
+                }
+                _targets40 = [
+                    {"path": _tkey40, "data": _new_key40, "mode": 0o600},
+                    {"path": _tsrv40, "data": _new_crt40, "mode": 0o644},
+                ]
+                _man40 = _tcli40._tls_txn_begin(
+                    _tpaths40, "rotate-cert", _targets40)
+                _tcli40._atomic_write_bytes(_tkey40, _new_key40, 0o600)
+                _rec40 = _tcli40.recover_tls_txn(_tpaths40)
+                check("证书轮换在写完一个文件后被强杀：恢复回滚到改动前的整组文件",
+                      _newgen40
+                      and _rec40 == {"op": "rotate-cert", "action": "rollback"}
+                      and open(_tkey40, "rb").read() == _old_key40
+                      and open(_tsrv40, "rb").read() == _old_crt40
+                      and not os.path.exists(_tpaths40["txn"]),
+                      repr(_rec40))
+                _man40 = _tcli40._tls_txn_begin(
+                    _tpaths40, "rotate-cert", _targets40)
+                _tcli40._tls_txn_apply(_man40, _targets40)
+                _rec40b = _tcli40.recover_tls_txn(_tpaths40)
+                check("证书轮换新文件全部写完但未记提交：恢复保留新文件并清记录",
+                      _rec40b == {"op": "rotate-cert",
+                                  "action": "roll_forward"}
+                      and open(_tkey40, "rb").read() == _new_key40
+                      and open(_tsrv40, "rb").read() == _new_crt40
+                      and not os.path.exists(_tpaths40["txn"]),
+                      repr(_rec40b))
+                _pend40 = os.path.join(_txd40, "pending.flag")
+                with open(_pend40, "wb") as _f:
+                    _f.write(b"x")
+                _targets40c = [
+                    {"path": _tkey40, "data": _old_key40, "mode": 0o600},
+                    {"path": _tsrv40, "data": _old_crt40, "mode": 0o644},
+                ]
+                _man40c = _tcli40._tls_txn_begin(
+                    _tpaths40, "rotate-ca-finalize", _targets40c,
+                    cleanup=[_pend40])
+                _tcli40._tls_txn_apply(_man40c, _targets40c)
+                with open(os.path.join(_tpaths40["txn"], "committed"),
+                          "wb") as _f:
+                    _f.write(b"1\n")
+                _rec40c = _tcli40.recover_tls_txn(_tpaths40)
+                check("已记提交但未清理完的事务：恢复完成清理，保留新文件",
+                      _rec40c == {"op": "rotate-ca-finalize",
+                                  "action": "roll_forward"}
+                      and open(_tkey40, "rb").read() == _old_key40
+                      and open(_tsrv40, "rb").read() == _old_crt40
+                      and not os.path.exists(_pend40)
+                      and not os.path.exists(_tpaths40["txn"]),
+                      repr(_rec40c))
+                _man40d = _tcli40._tls_txn_begin(
+                    _tpaths40, "rotate-ca-finalize", _targets40)
+                _tcli40._atomic_write_bytes(_tkey40, _new_key40, 0o600)
+                _tcur_euid40 = os.geteuid
+                _treload40 = []
+                _tcli40.acquire_deploy_lock = lambda: None
+                _tcli40._config_mismatch = lambda a: None
+                _tcli40._config_dump = lambda cfg="": {
+                    "db_path": "", "globals": [
+                        {"key": "job_tls_cert", "value": _tsrv40},
+                        {"key": "job_tls_key", "value": _tkey40},
+                        {"key": "job_tls_ca", "value": _tca40},
+                        {"key": "job_endpoints", "value": "127.0.0.1:6850"},
+                    ]}
+                _tcli40.reload_and_report = (
+                    lambda quiet=False, written="配置":
+                    (_treload40.append(written), 0)[1])
+                os.geteuid = lambda: 0
+
+                class _A45(object):
+                    config = ""
+                    quiet = False
+                    dry_run = False
+                    ca_action = ""
+
+                _o_45, _e_45 = sys.stdout, sys.stderr
+                sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+                try:
+                    _rc_tr40 = _tcli40.cmd_service_recover_tls(_A45())
+                    _out_tr40 = sys.stdout.getvalue()
+                finally:
+                    sys.stdout, sys.stderr = _o_45, _e_45
+                check("service recover-tls 收尾半写事务：回滚旧文件并通知重载",
+                      _rc_tr40 == 0 and "恢复到改动前" in _out_tr40
+                      and open(_tkey40, "rb").read() == _old_key40
+                      and open(_tsrv40, "rb").read() == _old_crt40
+                      and _treload40 == ["证书"],
+                      "rc=%r out=%r reload=%r"
+                      % (_rc_tr40, _out_tr40, _treload40))
+                _cf45 = write_conf(
+                    "range_start = 55001\nrange_end = 55099\n"
+                    "job_listener_bind = 127.0.0.1\n"
+                    "job_listener_port = %d\n"
+                    "job_tls_cert = %s\njob_tls_key = %s\njob_tls_ca = %s\n"
+                    % (free_port(30001, 40000), _tsrv40, _tkey40, _tca40),
+                    "tls45.conf")
+                _c45 = mod.Config(_cf45)
+                _man40e = _tcli40._tls_txn_begin(
+                    _tpaths40, "rotate-cert", _targets40)
+                _tp45 = mod.job_tls_problems(_c45)
+                check("守护进程证书检查发现未收尾的轮换事务并点名 recover-tls",
+                      any("轮换事务未完成" in x and "recover-tls" in x
+                          for x in _tp45), repr(_tp45))
+                _tcli40.recover_tls_txn(_tpaths40)
+                _s_argv45, _s_out45 = sys.argv, sys.stdout
+                try:
+                    sys.argv = ["slurmate-sessiond", "--check-tls",
+                                "--config", _cf45]
+                    sys.stdout = io.StringIO()
+                    _rc_ct45 = mod.main()
+                    _out_ct45 = sys.stdout.getvalue()
+                finally:
+                    sys.argv, sys.stdout = _s_argv45, _s_out45
+                check("--check-tls 对完整证书返回 0 并打印有效期",
+                      _rc_ct45 == 0 and "有效期至" in _out_ct45
+                      and "剩余" in _out_ct45,
+                      "rc=%r out=%r" % (_rc_ct45, _out_ct45[:300]))
+                _s_argv45, _s_out45 = sys.argv, sys.stdout
+                try:
+                    sys.argv = ["slurmate-sessiond", "--check-tls",
+                                "--config", _bad_tls_conf40]
+                    sys.stdout = io.StringIO()
+                    _rc_ct45b = mod.main()
+                    _out_ct45b = sys.stdout.getvalue()
+                finally:
+                    sys.argv, sys.stdout = _s_argv45, _s_out45
+                check("--check-tls 对缺失私钥返回 1",
+                      _rc_ct45b == 1 and "私钥不存在" in _out_ct45b,
+                      "rc=%r out=%r" % (_rc_ct45b, _out_ct45b[:300]))
+                _s_argv45, _s_out45 = sys.argv, sys.stdout
+                _s_msc45 = mod.machine_selfcheck
+                _s_val45 = mod.Config.validate
+                try:
+                    mod.machine_selfcheck = lambda cfg, nft=None: []
+                    mod.Config.validate = lambda self: []
+                    sys.argv = ["slurmate-sessiond", "--check",
+                                "--no-tls-check", "--config",
+                                _bad_tls_conf40]
+                    sys.stdout = io.StringIO()
+                    _rc_nt45 = mod.main()
+                    _out_nt45 = sys.stdout.getvalue()
+                finally:
+                    sys.argv, sys.stdout = _s_argv45, _s_out45
+                    mod.machine_selfcheck = _s_msc45
+                    mod.Config.validate = _s_val45
+                check("--check --no-tls-check（安装器预检）跳过缺失证书，退出 0",
+                      _rc_nt45 == 0 and "私钥不存在" not in _out_nt45
+                      and "配置错误" not in _out_nt45,
+                      "rc=%r out=%r" % (_rc_nt45, _out_nt45[:300]))
+                _treload40[:] = []
+                os.environ["SLURMATE_TLS_NO_RELOAD"] = "1"
+                try:
+                    _o_45, _e_45 = sys.stdout, sys.stderr
+                    sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+                    try:
+                        _rc_nr45 = _tcli40.cmd_service_rotate_cert(_A45())
+                    finally:
+                        sys.stdout, sys.stderr = _o_45, _e_45
+                finally:
+                    del os.environ["SLURMATE_TLS_NO_RELOAD"]
+                check("SLURMATE_TLS_NO_RELOAD=1 时 rotate-cert 不调重载",
+                      _rc_nr45 == 0 and _treload40 == [],
+                      "rc=%r reload=%r" % (_rc_nr45, _treload40))
+                os.geteuid = _tcur_euid40
+
+            _ib_src40 = open(os.path.join(HERE, "install-base.sh"),
+                             encoding="utf-8").read()
+            _unit_src40 = open(os.path.join(HERE,
+                                            "slurmate-sessiond.service"),
+                               encoding="utf-8").read()
+            check("安装器检查已有证书并带轮换入口与中断恢复",
+                  all(x in _ib_src40 for x in (
+                      "--check-tls", "--rotate-cert", "--rotate-ca-prepare",
+                      "--rotate-ca-finalize", "service recover-tls",
+                      "_tls_rotate rotate-cert", "--no-tls-check")))
+            check("systemd 单元启动前用不受沙箱限制的 recover-tls 收尾证书事务",
+                  "ExecStartPre=+/usr/local/bin/slurmate service recover-tls"
+                  in _unit_src40)
+
             _cli40.os.geteuid = _real_geteuid40
             _cli40.acquire_deploy_lock = _real_lock40
             _cli40._config_dump = _real_dump40

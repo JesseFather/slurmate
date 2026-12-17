@@ -6819,6 +6819,11 @@ def tls_ca_base(ca_path):
     return ca_path[:-4] if ca_path.endswith(".crt") else ca_path
 
 
+def tls_txn_dir(ca_path):
+    """多文件证书轮换的持久化事务目录；与 CA 文件同目录。"""
+    return tls_ca_base(ca_path) + ".txn"
+
+
 TLS_EXPIRY_WARN_DAYS = 30
 
 
@@ -6903,6 +6908,10 @@ def job_tls_problems(cfg):
             problems.append("%s不存在或不可读：%s" % (what, path))
     if problems:
         return problems
+    txn = tls_txn_dir(ca)
+    if os.path.isdir(txn):
+        problems.append("控制证书轮换事务未完成：%s（执行 sudo slurmate "
+                        "service recover-tls）" % txn)
     na = tls_cert_not_after(cert)
     if na is None:
         problems.append("无法读取控制证书有效期：%s" % cert)
@@ -14055,6 +14064,12 @@ def main():
                     help="前台运行（systemd 下用，日志直接进 journal）")
     ap.add_argument("--check", action="store_true",
                     help="只做配置校验与连通性自检，不启动")
+    ap.add_argument("--no-tls-check", action="store_true",
+                    help="配合 --check：本次跳过控制证书检查"
+                         "（安装器在生成/轮换证书之前用它做预检）")
+    ap.add_argument("--check-tls", action="store_true",
+                    help="只检查控制连接证书、私钥与站点 CA 是否齐全、"
+                         "匹配且未过期（安装器用它判断是否需要轮换）")
     ap.add_argument("--dump-config", action="store_true",
                     help="把站点与每个插件的配置摊成 JSON 输出，然后退出。"
                          "只读：不写文件、不连 Slurm、不启动。"
@@ -14359,9 +14374,30 @@ def main():
         log.error("读取配置失败 %s: %s", args.config, e)
         return 1
 
+    if args.check_tls:
+        try:
+            probs = job_tls_problems(cfg)
+        except Exception as e:                               # noqa: BLE001
+            probs = ["控制连接证书检查失败：%s" % e]
+        for _p in probs:
+            print("配置错误: %s" % _p)
+        _cna = tls_cert_not_after(cfg.job_tls_cert)
+        if _cna is None:
+            print("  控制证书      : 【读取失败或尚未生成】%s"
+                  % cfg.job_tls_cert)
+        else:
+            _left = _cna - now_ts()
+            print("  控制证书      : 有效期至 %s（剩余 %d 天）"
+                  % (time.strftime("%Y-%m-%d %H:%M:%S",
+                                   time.localtime(_cna)), _left // 86400))
+            _tw = tls_expiry_warning(cfg)
+            if _tw:
+                print("  %s" % _tw)
+        return 1 if probs else 0
+
     # 判据只有一处（`Config.validate()`），与 `start()`、热重载是同一个函数。
     errors = list(cfg.validate())
-    if args.check and os.geteuid() == 0:
+    if args.check and os.geteuid() == 0 and not args.no_tls_check:
         try:
             errors.extend(job_tls_problems(cfg))
         except Exception as e:                               # noqa: BLE001
@@ -14406,7 +14442,10 @@ def main():
               % (cfg.job_listener_bind, cfg.job_listener_port))
         _cna = tls_cert_not_after(cfg.job_tls_cert)
         if _cna is None:
-            print("  控制证书      : 【读取失败】%s" % cfg.job_tls_cert)
+            if args.no_tls_check:
+                print("  控制证书      : 尚未生成或读取失败（本次跳过证书检查）")
+            else:
+                print("  控制证书      : 【读取失败】%s" % cfg.job_tls_cert)
         else:
             _left = _cna - now_ts()
             print("  控制证书      : 有效期至 %s（剩余 %d 天）"

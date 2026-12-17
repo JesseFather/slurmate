@@ -1029,6 +1029,14 @@ socket/状态/数据库路径的改动要 `service restart`；代码常量与 sy
 完成，守护进程热重载 TLS 上下文，不断已有连接。证书到期时间在 `--check` 与
 守护进程状态里给出。
 
+安装器部署时检查已有证书；服务器证书缺失、不匹配或过期时自动用当前 CA 重签。
+安装或修复时可带 `--rotate-cert`、`--rotate-ca-prepare`、
+`--rotate-ca-finalize` 显式执行轮换。
+
+多文件替换使用持久化事务记录 `/etc/slurmate/tls/job-service-ca.txn`。
+被强杀的现场由 `service recover-tls` 或 systemd 启动前的恢复步骤收尾。
+未收尾事务会让 `--check` 报配置错误。
+
 `service start|restart|reload` 都会先对齐派生物，对齐失败就停在那里。
 `--config` 与守护进程启动时读的那一份不同时，`reload`/`restart` 会拒绝：
 自检与真正重载的必须是同一个文件。

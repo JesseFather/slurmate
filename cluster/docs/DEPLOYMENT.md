@@ -251,6 +251,13 @@ TLS 连回来申请服务端口。防火墙要放通计算节点到登录节点�
 目录 0700），不写入系统信任库。作业只信任提交时注入的站点 CA。卸载站点时该目录
 一并删除。
 
+已有证书在安装或修复时会被校验；服务器证书缺失、不匹配或过期时安装器自动用
+当前 CA 重签。也可用 `--rotate-cert`、`--rotate-ca-prepare`、
+`--rotate-ca-finalize` 在部署时显式执行对应轮换。
+
+证书轮换的持久化事务记录是 `/etc/slurmate/tls/job-service-ca.txn`。
+中断后由 `slurmate service recover-tls` 或下次服务启动自动收尾。
+
 升级后要运行 `sudo slurmate plugin sync` 重新编织各插件的作业脚本，使它们带上
 引导信息注入点。
 
