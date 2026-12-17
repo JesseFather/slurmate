@@ -15913,6 +15913,43 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                                "-CAserial", srl, "-days", "30", "-sha256",
                                "-extfile", ext, "-out", crt]))
 
+        import ssl as _ssl40
+
+        def _tls_connect40(d, port, ca, timeout=5):
+            """连一次控制连接并完成握手，返回 {cert, sock, err}。"""
+            result = {}
+
+            def _run():
+                try:
+                    cctx = _ssl40.SSLContext(_ssl40.PROTOCOL_TLS_CLIENT)
+                    cctx.check_hostname = False
+                    cctx.verify_mode = _ssl40.CERT_REQUIRED
+                    cctx.minimum_version = _ssl40.TLSVersion.TLSv1_2
+                    cctx.load_verify_locations(cafile=ca)
+                    raw = socket.create_connection(("127.0.0.1", port),
+                                                   timeout=timeout)
+                    ss = cctx.wrap_socket(raw, server_hostname="localhost")
+                    result["cert"] = ss.getpeercert(binary_form=True)
+                    result["sock"] = ss
+                except Exception as _e:                      # noqa: BLE001
+                    result["err"] = repr(_e)
+
+            _t = threading.Thread(target=_run)
+            _t.start()
+            _end = time.time() + timeout
+            while _t.is_alive() and time.time() < _end:
+                d.accept_job_ready()
+                _ev = d.selector.select(0.05)
+                if _ev:
+                    d.handle_events(_ev)
+            _t.join(0.2)
+            for _ in range(10):
+                d.accept_job_ready()
+                _ev = d.selector.select(0.02)
+                if _ev:
+                    d.handle_events(_ev)
+            return result
+
         _fixture40 = _sh40(["genrsa", "-out", _cakey40, "2048"]) and _sh40(
             ["req", "-x509", "-new", "-key", _cakey40, "-sha256", "-days", "30",
              "-subj", "/CN=Slurmate Job Service CA", "-out", _ca40]) and _mk_leaf40(
@@ -15950,6 +15987,116 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                   _ok_listener40 and _old_ctx40 is not None,
                   repr(_ok_listener40))
 
+            # ── 40.1a 证书完整性检查与到期提示 ──
+            _tp40 = mod.job_tls_problems(_c40)
+            check("证书、私钥与 CA 合法且相互匹配时，证书检查不报问题",
+                  _tp40 == [], repr(_tp40))
+            _na40 = mod.tls_cert_not_after(_srv40)
+            _tw40 = mod.tls_expiry_warning(
+                _c40, now=(_na40 or 0) - 10 * 86400)
+            check("证书剩余 10 天时给出临近过期提示（指向 rotate-cert）",
+                  _tw40 is not None and "天后过期" in _tw40
+                  and "rotate-cert" in _tw40, repr(_tw40))
+            check("离过期还远时不提示",
+                  mod.tls_expiry_warning(
+                      _c40, now=(_na40 or 0) - 40 * 86400) is None)
+            _saved_na40 = mod.tls_cert_not_after
+            mod.tls_cert_not_after = lambda p: mod.now_ts() - 10
+            _tp_exp40 = mod.job_tls_problems(_c40)
+            mod.tls_cert_not_after = _saved_na40
+            check("证书过期时证书检查报硬错误（--check 会退出 1）",
+                  any("过期" in x for x in _tp_exp40), repr(_tp_exp40))
+            _bad_ca40 = os.path.join(_r40, "wrong-ca.crt")
+            _bad_cakey40 = os.path.join(_r40, "wrong-ca.key")
+            _bad_gen40 = (_sh40(["genrsa", "-out", _bad_cakey40, "2048"])
+                          and _sh40(["req", "-x509", "-new", "-key",
+                                     _bad_cakey40, "-sha256", "-days", "30",
+                                     "-subj", "/CN=Wrong CA", "-out",
+                                     _bad_ca40]))
+            _c40_ca_save = _c40.job_tls_ca
+            _c40.job_tls_ca = _bad_ca40
+            _tp_mis40 = mod.job_tls_problems(_c40)
+            _c40.job_tls_ca = _c40_ca_save
+            check("服务端证书不属于站点 CA 时证书检查报问题",
+                  _bad_gen40 and any(
+                      ("不被站点 CA 信任" in x or "TLS 校验失败" in x)
+                      for x in _tp_mis40),
+                  repr(_tp_mis40))
+            _c40_key_save = _c40.job_tls_key
+            _c40.job_tls_key = os.path.join(_r40, "no-such-key")
+            _tp_missing40 = mod.job_tls_problems(_c40)
+            _c40.job_tls_key = _c40_key_save
+            check("私钥缺失也算证书检查的硬错误",
+                  any("私钥不存在" in x for x in _tp_missing40),
+                  repr(_tp_missing40))
+
+            # ── 40.1b 已建立的 TLS 连接跨过重载仍活着，新握手拿新证书 ──
+            _srv40c = os.path.join(_r40, "job-service-c.crt")
+            _srvkey40c = os.path.join(_r40, "job-service-c.key")
+            _leafc40 = _mk_leaf40(_ca40, _cakey40, _srv40c, _srvkey40c, _r40)
+            _tls_port40 = _c40.job_listener_port
+            _conn_a40 = _tls_connect40(_d40, _tls_port40, _ca40)
+            check("（夹具）第一条 TLS 控制连接握手成功",
+                  "err" not in _conn_a40 and _conn_a40.get("cert"),
+                  repr(_conn_a40.get("err")))
+            if _leafc40 and "err" not in _conn_a40:
+                shutil.copyfile(_srv40c, _srv40)
+                shutil.copyfile(_srvkey40c, _srvkey40)
+                os.chmod(_srvkey40, 0o600)
+                _rl_c40, _rn_c40, _ri_c40 = _d40.reload_config()
+                _old_sock40 = _conn_a40["sock"]
+                _conn_b40 = _tls_connect40(_d40, _tls_port40, _ca40)
+                check("重载之后：旧 TLS 连接仍在，新握手拿到的是新证书",
+                      _rl_c40 is True
+                      and _old_sock40.fileno() != -1
+                      and "err" not in _conn_b40
+                      and _conn_b40.get("cert") != _conn_a40.get("cert")
+                      and len(_d40.job_conns()) >= 2,
+                      "reload=%r old_fd=%r err=%r conns=%d"
+                      % (_rl_c40, _old_sock40.fileno(),
+                         _conn_b40.get("err"), len(_d40.job_conns())))
+                for _s in (_conn_a40.get("sock"), _conn_b40.get("sock")):
+                    try:
+                        if _s is not None:
+                            _s.close()
+                    except OSError:
+                        pass
+                for _jc in list(_d40.job_conns()):
+                    _d40.drop_job_conn(_jc, "test")
+                # 把服务器证书恢复到夹具最初那一份，后面的重载用例接着用它。
+                shutil.copyfile(_srv40c, _srv40)
+                shutil.copyfile(_srvkey40c, _srvkey40)
+                os.chmod(_srvkey40, 0o600)
+                _d40.reload_config()
+
+            # ── 40.1c daemon op 的证书状态与热重载审计 ──
+            _d40.nft.session_rules = lambda: {}
+            _svc40 = _d40.op_daemon(0, os.getgid()).get("data") or {}
+            _tls40 = _svc40.get("tls") or {}
+            check("daemon op 报出控制证书到期时间、CA 数量与待轮换标记",
+                  _tls40.get("cert_not_after") == mod.tls_cert_not_after(_srv40)
+                  and _tls40.get("ca_count") == 1
+                  and _tls40.get("ca_rotation_pending") is False,
+                  repr(_tls40))
+            _sl40 = os.path.splitext(_ca40)[0]
+            with open(_sl40 + ".next.since", "w", encoding="utf-8") as f:
+                f.write("1\n")
+            _pend40 = (_d40.op_daemon(0, os.getgid()).get("data") or {}).get("tls") or {}
+            os.unlink(_sl40 + ".next.since")
+            check("存在待轮换标记时 daemon op 报 ca_rotation_pending",
+                  _pend40.get("ca_rotation_pending") is True, repr(_pend40))
+            _ev40 = []
+            _d40.audit = lambda ev, **kw: _ev40.append(dict(kw, event=ev))
+            _d40.announce_config_state = lambda: None
+            shutil.copyfile(_srv40c, _srv40)
+            shutil.copyfile(_srvkey40c, _srvkey40)
+            os.chmod(_srvkey40, 0o600)
+            _d40._do_reload()
+            check("证书内容变化并成功热重载时，审计记下 tls_reloaded",
+                  any(e.get("event") == "tls_reloaded" for e in _ev40)
+                  and any("config_reload" in e.get("event", "") for e in _ev40),
+                  repr(_ev40))
+
             _srv40b = os.path.join(_r40, "job-service-b.crt")
             _srvkey40b = os.path.join(_r40, "job-service-b.key")
             _leafb40 = _mk_leaf40(_ca40, _cakey40, _srv40b, _srvkey40b, _r40)
@@ -15981,7 +16128,6 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                     _d40.job_listener.close()
             except OSError:
                 pass
-            _d40.store.close()
 
             # ── 40.2 CLI 的 rotate-cert / rotate-ca 两阶段 ──
             _cli40 = load_cli()
@@ -16000,6 +16146,7 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
             _cli40.acquire_deploy_lock = lambda: None
             _cli40._config_mismatch = lambda a: None
             _cli40._config_dump = lambda cfg="": {
+                "db_path": _c40.db_path,
                 "globals": [
                     {"key": "job_tls_cert", "value": _srv40},
                     {"key": "job_tls_key", "value": _srvkey40},
@@ -16011,8 +16158,7 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
 
             def _dc40(op, timeout=2.0):
                 if op == "admin_sessions":
-                    return {"ok": True, "code": 0, "data": {
-                        "sessions": list(_daemon_rows40["rows"])}}
+                    return _d40.op_admin_sessions(0, {})
                 return {"ok": True, "code": 0, "data": {}}
 
             _cli40.daemon_call = _dc40
@@ -16068,18 +16214,21 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
             # prepare：生成新 CA，信任包两份，服务器证书仍是旧 CA 签的
             _ca_before40 = _ca40 + ".old"
             shutil.copyfile(_ca40, _ca_before40)
+            _reload40[:] = []
             _rc_pp40, _o_pp40, _e_pp40 = _call40(_cli40.cmd_service_rotate_ca,
                                                   "prepare")
             check("rotate-ca prepare：写入待轮换 CA、信任包含旧新两份，"
-                  "服务器证书仍由旧 CA 签发",
+                  "服务器证书仍由旧 CA 签发，并触发一次重载",
                   _rc_pp40 == 0
                   and os.path.isfile(_nxt_crt40)
                   and os.path.isfile(_nxt_key40)
                   and os.path.isfile(_nxt_since40)
                   and mod.tls_ca_cert_count(_ca40) == 2
-                  and _verify40(_ca_before40, _srv40),
-                  "rc=%r err=%s count=%r" % (_rc_pp40, _e_pp40[:200],
-                                             mod.tls_ca_cert_count(_ca40)))
+                  and _verify40(_ca_before40, _srv40)
+                  and _reload40 == ["证书"],
+                  "rc=%r reload=%r err=%s count=%r"
+                  % (_rc_pp40, _reload40, _e_pp40[:200],
+                     mod.tls_ca_cert_count(_ca40)))
             _rc_pp2_40, _o_pp2_40, _e_pp2_40 = _call40(
                 _cli40.cmd_service_rotate_ca, "prepare")
             check("rotate-ca prepare 在已有待轮换 CA 时拒绝再来一次",
@@ -16091,22 +16240,43 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                 _since40 = 0
             _pre_srv_bytes40 = open(_srv40, "rb").read()
             _new_ca_key_bytes40 = open(_nxt_key40, "rb").read()
-            _daemon_rows40["rows"] = [{
-                "session_id": "old-sess", "job_id": 42, "state": "enrolled",
-                "user": "alice", "created_at": _since40}]
+
+            def _ins40(sid, created_at):
+                _d40.store.insert(
+                    session_id=sid, uid=0, user="root", partition="",
+                    account="acct", cpus=1, mem="1G",
+                    requested_time="1:00:00", job_id=None,
+                    state=mod.ST_ENROLLED, node="node01",
+                    node_ip="192.0.2.11", service_port=55001,
+                    auth_mode="none", service_kind="web-demo",
+                    service_plugin="x@1.0.0", created_at=created_at)
+
+            _ins40("old-sess", _since40)
             _rc_fn40, _o_fn40, _e_fn40 = _call40(_cli40.cmd_service_rotate_ca,
                                                   "finalize")
             check("rotate-ca finalize：过渡期前开始的会话未结束时拒绝切换，"
-                  "文件与待轮换状态一个都不动",
+                  "文件与待轮换状态一个都不动（经真守护进程 admin_sessions）",
                   _rc_fn40 != 0
                   and "还有 1 条" in _e_fn40
                   and open(_srv40, "rb").read() == _pre_srv_bytes40
                   and mod.tls_ca_cert_count(_ca40) == 2
                   and os.path.isfile(_nxt_crt40),
                   "rc=%r err=%s" % (_rc_fn40, _e_fn40[:240]))
-            _daemon_rows40["rows"] = [{
-                "session_id": "new-sess", "job_id": 43, "state": "enrolled",
-                "user": "alice", "created_at": _since40 + 1}]
+
+            # 守护进程不可达时回落到只读数据库核对（离线 finalize 用）
+            def _offline40(op, timeout=2.0):
+                raise _cli40.RpcError(_cli40.EXIT_NODAEMON, "模拟服务未运行")
+
+            _saved_dc40 = _cli40.daemon_call
+            _cli40.daemon_call = _offline40
+            _off_rows40 = _cli40._old_active_sessions(
+                {"db_path": _c40.db_path}, _since40)
+            _cli40.daemon_call = _saved_dc40
+            check("守护进程不可达时，finalize 的会话核对回落到只读数据库",
+                  len(_off_rows40) == 1
+                  and _off_rows40[0]["session_id"] == "old-sess",
+                  repr(_off_rows40))
+            _d40.store.update("old-sess", created_at=_since40 + 1)
             _reload40[:] = []
             _rc_fn2_40, _o_fn2_40, _e_fn2_40 = _call40(
                 _cli40.cmd_service_rotate_ca, "finalize")
@@ -16125,12 +16295,80 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
             check("切完之后 active 的 CA 私钥就是刚才那份新 CA 私钥",
                   open(_sl + ".key", "rb").read() == _new_ca_key_bytes40)
 
+            # ── 40.3 service status 的证书到期与待轮换提示 ──
+            _cli_st40 = load_cli()
+            _cli_st40.service_state = lambda: "active"
+            _nowi40 = int(time.time())
+            _cli_st40._service_status_data = lambda: {
+                "version": "0.42-rc1", "pid": 7,
+                "config": {"path": "/etc/x", "digest": "a" * 64,
+                           "on_disk_digest": "a" * 64, "loaded_at": 0,
+                           "last_reload": {"seq": 0, "ok": True}},
+                "sessions": {"active": 0},
+                "plugins": {"total": 0, "enabled": 0},
+                "port_range": [55001, 55099], "nft_table": True,
+                "tls": {"cert_not_after": _nowi40 + 10 * 86400,
+                        "ca_count": 2, "ca_rotation_pending": True},
+                "draining": {"until": 0},
+            }
+
+            class _StA40(object):
+                quiet = False
+                json = False
+                config = ""
+
+            _o_o40, _e_o40 = sys.stdout, sys.stderr
+            sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+            try:
+                _rc_st40 = _cli_st40.cmd_service_status(_StA40())
+                _out_st40 = sys.stdout.getvalue()
+            finally:
+                sys.stdout, sys.stderr = _o_o40, _e_o40
+            check("service status 打出证书到期、临近过期警告与待 finalize",
+                  _rc_st40 == 0 and "控制证书" in _out_st40
+                  and "将在 10 天后过期" in _out_st40
+                  and "CA 轮换：待执行 finalize" in _out_st40,
+                  "rc=%r out=%r" % (_rc_st40, _out_st40[-300:]))
+
+            # ── 40.4 root 的 --check 把证书问题当作配置错误（退出 1）──
+            _bad_tls_conf40 = os.path.join(_r40, "bad-tls.conf")
+            with open(_bad_tls_conf40, "w", encoding="utf-8") as f:
+                f.write("range_start = 55001\nrange_end = 55099\n"
+                        "job_tls_cert = %s\njob_tls_key = %s\n"
+                        "job_tls_ca = %s\n"
+                        % (_srv40, os.path.join(_r40, "missing-key.key"),
+                           _ca40))
+            _s_argv40, _s_out40 = sys.argv, sys.stdout
+            _s_msc40, _s_val40 = mod.machine_selfcheck, mod.Config.validate
+            _s_euid40 = mod.os.geteuid
+            try:
+                mod.machine_selfcheck = lambda cfg, nft=None: []
+                mod.Config.validate = lambda self: []
+                mod.os.geteuid = lambda: 0
+                sys.argv = ["slurmate-sessiond", "--check", "--config",
+                            _bad_tls_conf40]
+                sys.stdout = io.StringIO()
+                _rc_ck40 = mod.main()
+                _out_ck40 = sys.stdout.getvalue()
+            finally:
+                sys.argv, sys.stdout = _s_argv40, _s_out40
+                mod.machine_selfcheck, mod.Config.validate = _s_msc40, _s_val40
+                mod.os.geteuid = _s_euid40
+            check("--check（root）把缺失/不匹配的证书当配置错误、退出 1",
+                  _rc_ck40 == 1 and "私钥不存在或不可读" in _out_ck40,
+                  "rc=%r out=%r" % (_rc_ck40, _out_ck40[:400]))
+
             _cli40.os.geteuid = _real_geteuid40
             _cli40.acquire_deploy_lock = _real_lock40
             _cli40._config_dump = _real_dump40
             _cli40._config_mismatch = _real_mismatch40
             _cli40.reload_and_report = _real_reload40
             _cli40.daemon_call = _real_daemon40
+            try:
+                _d40.selector.close()
+                _d40.store.close()
+            except Exception:                                # noqa: BLE001
+                pass
 
     # ── 汇总前的核账：源码里有几节，就真的跑了几节 ──────────────────────
     #

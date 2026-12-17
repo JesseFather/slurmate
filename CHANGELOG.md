@@ -65,9 +65,17 @@ CA 轮换分两阶段：`service rotate-ca prepare` 生成新 CA 放入待轮换
 finalize` 用新 CA 重签服务器证书、把信任包换成新 CA 并热重载；仍有这类会话时
 拒绝执行。
 
+`--check`（root）会校验证书、私钥与 CA 可加载且相互匹配、证书未过期，
+过期或缺失按配置错误退出 1；剩余 30 天内给出临近过期提示。守护进程状态与
+`service status` 显示有效期与待 finalize 状态，证书变化由审计事件
+`tls_reloaded` 记录。守护进程不可达时，`rotate-ca finalize` 改为只读数据库
+核对会话，支持停机离线收尾。
+
 **判据**：`cluster/test-sessiond-logic.py` 第 40 节 —— 热重载换上下文与坏证书
-拒绝、`rotate-cert` 重签与失败回滚、`rotate-ca` 两阶段、过渡期前会话阻断
-`finalize`。
+拒绝、真实 TLS 连接跨重载保持且新握手换新证书、`rotate-cert` 重签与失败回滚、
+`rotate-ca` 两阶段（经真守护进程 `admin_sessions` 与离线只读数据库回落的双向
+会话核对）、证书过期/不匹配/缺失的检查与 `--check` 退出码、`service status`
+与 `tls_reloaded` 审计。
 
 ## [0.41] — 2026-12-16
 

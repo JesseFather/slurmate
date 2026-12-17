@@ -50,6 +50,7 @@ import pwd
 import selectors
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -436,6 +437,7 @@ def _job_tls_paths(args):
         "next_cert": base + ".next.crt", "next_key": base + ".next.key",
         "next_since": base + ".next.since",
         "endpoints": vals.get("job_endpoints") or "",
+        "db_path": dump.get("db_path") or "",
     }
 
 
@@ -647,14 +649,39 @@ def tls_ca_count_safe(path):
     return text.count("-----BEGIN CERTIFICATE-----")
 
 
-def _old_active_sessions(since):
-    """返回过渡期前开始的占用中会话；守护进程不可达时抛 RpcError。"""
-    resp = daemon_call("admin_sessions", timeout=5.0)
-    if not resp.get("ok"):
-        err = resp.get("error") or {}
-        raise RuntimeError(err.get("detail") or err.get("kind") or "查询会话失败")
-    rows = (resp.get("data") or {}).get("sessions") or []
-    return [s for s in rows if int(s.get("created_at") or 0) <= since]
+def _old_active_sessions(paths, since):
+    """返回过渡期前开始的占用中会话。
+
+    优先问守护进程；它不在或答不上来时直接只读打开数据库核对，这样停止服务
+    的离线升级也能安全执行 finalize。
+    """
+    try:
+        resp = daemon_call("admin_sessions", timeout=5.0)
+        if resp.get("ok"):
+            rows = (resp.get("data") or {}).get("sessions") or []
+            return [s for s in rows
+                    if int(s.get("created_at") or 0) <= since]
+    except RpcError:
+        pass
+    db = paths.get("db_path") or ""
+    if not db or not os.path.isfile(db):
+        if not db:
+            raise RuntimeError("无法确定数据库路径，且守护进程不可达")
+        return []
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT session_id, job_id, state, uid, created_at "
+                "FROM sessions WHERE state NOT IN "
+                "('released','rejected','expired') AND created_at <= ? "
+                "ORDER BY created_at", (since,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        raise RuntimeError("读取数据库失败：%s" % e)
+    return [{"session_id": r[0], "job_id": r[1], "state": r[2],
+             "uid": r[3], "created_at": r[4]} for r in rows]
 
 
 def cmd_service_rotate_ca(args):
@@ -713,6 +740,8 @@ def cmd_service_rotate_ca(args):
         except OSError as e:
             _restore_files(snap)
             return _error("写入待轮换 CA 失败：%s" % e)
+        # 让守护进程记一条证书状态变化的审计事件（服务没跑时无事可做）。
+        reload_and_report(quiet=True, written="证书")
         print("已准备新站点 CA：%s" % paths["next_cert"])
         print("  新提交的作业将同时信任旧 CA 与新 CA；服务器证书仍由旧 CA 签发。")
         print("  过渡期前开始的会话全部结束后，执行："
@@ -729,10 +758,10 @@ def cmd_service_rotate_ca(args):
     except (OSError, ValueError) as e:
         return _error("读取轮换时间标记失败：%s" % e)
     try:
-        old = _old_active_sessions(since)
+        old = _old_active_sessions(paths, since)
     except (RpcError, RuntimeError) as e:
         msg = e.message if isinstance(e, RpcError) else str(e)
-        return _error("无法向守护进程核对过渡期前的会话：%s" % msg)
+        return _error("无法核对过渡期前的会话：%s" % msg)
     if old:
         print("还有 %d 条过渡期前开始的会话没有结束，不能切换 CA："
               % len(old), file=sys.stderr)
@@ -895,10 +924,17 @@ def cmd_service_status(args):
         if "cert_not_after" in tls:
             na = tls.get("cert_not_after")
             if na:
-                left = max(0, (int(na) - int(time.time())) // 86400)
+                _secs = int(na) - int(time.time())
+                left = max(0, _secs // 86400)
                 print("控制证书：有效期至 %s（剩余 %d 天）"
                       % (time.strftime("%Y-%m-%d %H:%M:%S",
                                        time.localtime(int(na))), left))
+                if _secs <= 0:
+                    print("  [注意] 控制证书已过期："
+                          "sudo slurmate service rotate-cert")
+                elif _secs <= 30 * 86400:
+                    print("  [注意] 控制证书将在 %d 天后过期："
+                          "sudo slurmate service rotate-cert" % left)
             else:
                 print("控制证书：读取失败或文件不存在")
         if tls.get("ca_rotation_pending"):
