@@ -516,10 +516,13 @@ def _make_leaf(tmp, tag, ca_crt, ca_key, host, san_ext):
     crt = os.path.join(tmp, tag + ".crt")
     extf = os.path.join(tmp, tag + ".ext")
     serial = os.path.join(tmp, tag + ".srl")
+    cn = host
+    if len(cn.encode("utf-8")) > 64:
+        cn = cn.encode("utf-8")[:64].decode("utf-8", "ignore")
     with open(extf, "w", encoding="utf-8") as f:
         f.write(san_ext + "\n")
     _openssl_run(["genrsa", "-out", key, "2048"])
-    _openssl_run(["req", "-new", "-key", key, "-subj", "/CN=" + host,
+    _openssl_run(["req", "-new", "-key", key, "-subj", "/CN=" + cn,
                   "-out", csr])
     _openssl_run(["x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key,
                   "-CAcreateserial", "-CAserial", serial,

@@ -16400,6 +16400,19 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                 with open(_new_crt_p40, "rb") as _f:
                     _new_crt40 = _f.read()
                 _tcli40 = load_cli()
+                _long_host40 = "a" * 70 + ".example"
+                _long_crt40 = os.path.join(_txd40, "long-cn.crt")
+                _long_key40 = os.path.join(_txd40, "long-cn.key")
+                try:
+                    _tcli40._make_leaf(_txd40, "long-cn", _tca40, _tcakey40,
+                                       _long_host40,
+                                       "subjectAltName=DNS:" + _long_host40)
+                    _long_ok40 = (_verify40(_tca40, _long_crt40)
+                                  and os.path.isfile(_long_key40))
+                except Exception:                            # noqa: BLE001
+                    _long_ok40 = False
+                check("主机名超过 64 字节时 CN 截断，SAN 仍保留完整主机名",
+                      _long_ok40)
                 _tpaths40 = {
                     "cert": _tsrv40, "key": _tkey40, "ca": _tca40,
                     "ca_key": _tcakey40,

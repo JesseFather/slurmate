@@ -1970,7 +1970,7 @@ _tls_rotate() {
 }
 
 ensure_job_tls() {
-    local host short san csr extf ep h ipre old_umask out rc tls_base
+    local host short cn_host san csr extf ep h ipre old_umask out rc tls_base
     local any=0 have_ca=0 have_leaf=0 leaf_rotated=0 pending=0
     local -a hosts=()
     local -a tls_all=("$TLS_CERT" "$TLS_KEY" "$TLS_CA" "$TLS_CA_KEY" \
@@ -1998,6 +1998,7 @@ ensure_job_tls() {
         fi
         host="$(hostname -f 2>/dev/null || hostname)"
         short="$(hostname -s 2>/dev/null || echo "$host")"
+        cn_host="${host:0:64}"
         hosts=("$host")
         [[ "$short" != "$host" ]] && hosts+=("$short")
         if [[ -r "$CONF" ]]; then
@@ -2036,7 +2037,7 @@ ensure_job_tls() {
             || die "生成站点 CA 证书失败"
         openssl genrsa -out "$TLS_KEY" 2048 >/dev/null 2>&1 \
             || die "生成服务器私钥失败"
-        openssl req -new -key "$TLS_KEY" -subj "/CN=${host}" -out "$csr" >/dev/null 2>&1 \
+        openssl req -new -key "$TLS_KEY" -subj "/CN=${cn_host}" -out "$csr" >/dev/null 2>&1 \
             || die "生成服务器证书请求失败"
         printf 'subjectAltName=%s\n' "$san" >"$extf"
         openssl x509 -req -in "$csr" -CA "$TLS_CA" -CAkey "$TLS_CA_KEY" \
