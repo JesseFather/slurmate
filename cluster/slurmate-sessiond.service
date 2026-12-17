@@ -27,6 +27,11 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+# 证书轮换是多个文件的原子组替换；上次被强杀时可留下一份持久化事务记录。
+#   守护进程本身在 ProtectSystem=strict 下写不了 /etc/slurmate，所以这里用
+#   `+` 让这一条收尾命令不受文件系统沙箱限制（只跑 recover-tls），再进入下面
+#   的只读自检与守护进程本体。没有待收尾事务时它什么都不做。
+ExecStartPre=+/usr/local/bin/slurmate service recover-tls --no-lock --quiet --config=/etc/slurmate/slurmate.conf
 ExecStartPre=/usr/local/sbin/slurmate-sessiond --check --config=/etc/slurmate/slurmate.conf
 ExecStart=/usr/local/sbin/slurmate-sessiond --foreground --config=/etc/slurmate/slurmate.conf
 # 热重载（v0.12 阶段 3）：SIGHUP 让守护进程重新读一遍配置，正在跑的会话

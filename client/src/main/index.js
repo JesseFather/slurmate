@@ -70,7 +70,7 @@ const hosts = require('./hosts.js');
 // `KIND` 也引进来：主进程里有好几处要问"这是不是那个假后端"。写字面量
 //   `'fake'` 的话，将来改这个名字会漏掉一处，而漏掉的那一处不会有任何提示。
 const { createBackend, KIND } = require('./backend.js');
-const { SessionController, State, SERVER_LIVE_STATES, HEARTBEAT_MS } = require('./session.js');
+const { SessionController, State, SERVER_LIVE_STATES } = require('./session.js');
 const { probeLocalPort } = require('./tunnel.js');
 const { gresLabel, gresText } = require('./gres.js');
 const { jobText } = require('./jobstate.js');
@@ -133,7 +133,7 @@ let sessions = new Map();
  *   哪一条连接。
  *
  * 留着它的判据只有一条：这条作业还没确认彻底结束。临时离开、切换连接、
- *   断开、空手超时、站点没了、被别的电脑接管 —— 作业都可能还在集群上跑，
+ *   断开、站点没了、被别的电脑接管 —— 作业都可能还在集群上跑，
  *   页面就留着；只有站点那份清单里已经没有它的活记录（或者重连之后确认它
  *   到了终态），才销毁。`sessionId` 是问那一份清单用的钥匙。
  *
@@ -144,23 +144,6 @@ let keptSurfaces = new Map();
 // 正在准备中的槽。插件 prepare 改成异步之后，认领与写表之间会经过一次等待，
 // 而槽的可见性不能再靠「这一段没有 await」来保证（见 docs/CONTRACT.md §3.1.1）。
 const startingSlots = new Map();
-/**
- * 「只保活、不接管」的那些会话：`session_id` 的集合。
- *
- * 连上站点时（`tryReattach`）看护者不是本机的那几条不接回来 —— 不建隧道、
- *   不建页面、不上标签。但作业不能因为没人续命而被回收，所以这里替它发心跳。
- *   看护者为空时这一拍刷新 `last_hb_socket`；看护者是别人时服务端回 `ignored`，
- *   照收不误 —— 等那台电脑一走、看护者变空，下一拍自动接上，
- *   不必重新连接。
- *
- * 它与 `sessions` 是两回事：集合里的会话没有 controller、没有本地记录。
- *   用户点「接管」之后才从集合里删掉，再走 `reattachOne` 建出记录。
- *
- * 空手超时（`EMPTY_HANDS_MS`）到点时这个集合连同定时器一起清掉 ——
- *   否则一个客户端可以一直开着，永远替一条没人看的作业续命。
- */
-let keepAliveSids = new Set();
-let keepAliveTimer = null;
 /**
  * 临时的那些数据：`id → {id, pluginId, group, ports}`，形状与 `config.normalizeSpace`
  * 的产物逐字同形（于是凡是拿一份数据去用的地方，拿到临时的也不需要分支）。
@@ -935,9 +918,6 @@ async function doConnect(conn, extra = {}) {
     //     电脑在看的（用户 2026-10-18 的第三种重登录），所以这里只把面板抬起来，
     //     不把用户推进任何一条会话的页面。
     win.showPanel();
-    // 空手计时从"连上"这一刻起算。`tryReattach` 接回本机看护的会话时，
-    //   `onSessionChange` 会把表撤掉；接不回来的那些不计控制权。
-    if (hasControl()) disarmEmptyHands(); else armEmptyHands();
     tryReattach().catch((e) => {
       // 接回失败不能把这次连接说成失败：连接本身是好的，只是上次那几条
       // 会话没接回来（它们仍然在集群上跑，下一次连接会再试一遍）。
@@ -2527,8 +2507,9 @@ function sessionViews() {
  *   走的是 `SessionController.stop()`，而它要心跳、要隧道、要那条会话的完整视图；
  *   给一条没接着的会话再写一条"直接发 goodbye"的短路，就是同一条规矩的第二份
  *   实现 —— 而它漂开的方向是"界面说结束了、作业还在烧"。
- *   没接着的那些照实说出来（`attached:false`），出路是重连一次（`doConnect`
- *   会跑 `tryReattach`），而不是在这里再造一个入口。
+ *   没接着的那些照实说出来（`attached:false`），出路是：看护者是本机时重连
+ *   一次（`doConnect` 会跑 `tryReattach`），否则点「接管」（它把看护者换成
+ *   本机并把会话接回来）。不在界面那一层再造一个入口。
  *
  * `keeper` 原样带出去（一个 `client_id` 或 `null`），判等只在这里做一次 ——
  *   界面不认识别人的 `client_id`，它能说的只有"一台不是本机的电脑"。
@@ -2580,12 +2561,9 @@ function jobsView(rows) {
       // 「谁在看」只有三句话，而它们是三件不同的事：本机在看 / 另一台电脑
       //   在看（那台也许多半已经断了网）/ 没人在看（倒计时正在跑）。
       //   压成一个布尔会让后两种糊成"不是本机"，而用户要做的事完全不同。
-      // keeper 为空时再分一格：本机正替它保活的话，「没人在看」是一句假话 ——
-      //   作业确实有人在续命，只是没有人当家。
       keeper_text: !live ? null
         : (r.keeper ? (r.keeper === me ? '本机在看' : '另一台电脑在看')
-          : (keepAliveSids.has(sid) ? '没人接管（本机在保活）' : '没人在看')),
-      keepalive: keepAliveSids.has(sid),
+          : '没人在看'),
       keeper_is_me: Boolean(me) && r.keeper === me,
     };
   });
@@ -3358,9 +3336,6 @@ async function onSessionChange(slot) {
     const f = frontSlot();
     const frec = f ? sessions.get(f) : null;
     win.pushSessions(views, f, { reveal: !(frec && frec.adopted) });
-    // 手里有控制权就把空手表撤掉；没有就重新起表（见 `EMPTY_HANDS_MS`）。
-    if (hasControl()) disarmEmptyHands();
-    else if (backend.connected) armEmptyHands();
     // 「作业一结束右栏就收起来」那条规矩的落点。判据与面板上那个点、以及
     //   `startOutPoll` 自己那一条同源（有没有作业在跑）—— 三处各写一份的话，
     //   漂的那一处表现为"作业停了，浮窗还挂在那儿显示旧内容"，看起来像它还在跑。
@@ -4481,7 +4456,7 @@ async function teardownConnection({ keepSurfaces = true } = {}) {
   // 提示页无论如何都要收：它盖住的是用户要点的连接列表（用户 2026-10-21
   //   报的"什么也点不了"）。
   //
-  // 页面默认藏起来留着：离开这几种站点（临时离开、断开、空手超时、站点没了）
+  // 页面默认藏起来留着：离开这几种站点（临时离开、断开、站点没了）
   //   时作业都可能还在集群上跑，回来连上同一个工作区时同一块视图接着用 ——
   //   页面不重新加载（用户 2026-11-03）。只有确认作业彻底结束才销毁，而那个
   //   判据在 `_renderSession` 的 ENDED 分支与 `pruneKeptSurfaces` 里。
@@ -4493,9 +4468,6 @@ async function teardownConnection({ keepSurfaces = true } = {}) {
   if (!keepSurfaces) keptSurfaces.clear();
   stopSitePoll();
   stopOutPoll();
-  // 离开/断开之后既没有要保活的会话，也没有"空手"可计 —— 两样都从零开始。
-  disarmEmptyHands();
-  stopKeepAlive();
   await backend.close();
   whoami = null;
   connectedConnId = null;   // 与 whoami 同生共死，理由见它的声明处
@@ -4684,88 +4656,13 @@ async function rpcAfterRateLimit(req) {
 }
 
 /**
- * 保活：替那些「看护者不是本机」的会话续命，但不当家。
- *
- * 它发的就是普通心跳。看护者为空时服务端刷新 `last_hb_socket`；
- *   看护者是别人时回 `ignored` —— 那不是错误，是"还没轮到本机"，照收。
- *   两种回包都不报给用户：这是后台的一拍，不是一次操作。
- *
- * 失败也不报：与心跳那条路同一条取舍（闪断时继续重试，绝不放弃）。
- */
-function startKeepAlive() {
-  if (keepAliveTimer) return;
-  const beat = async () => {
-    if (!backend.connected) return;
-    for (const sid of [...keepAliveSids]) {
-      // 一条会话在两次心跳之间被用户接管、或者被另一条路结束了：
-      //   集合只在这里被读，删它的是 takeover / teardown。
-      if (!keepAliveSids.has(sid)) continue;
-      await rpcAfterRateLimit({ op: 'heartbeat', session_id: sid });
-    }
-  };
-  keepAliveTimer = setInterval(() => { beat(); }, HEARTBEAT_MS);
-  keepAliveTimer.unref?.();
-  beat();                            // 立刻打一拍，别等 45 秒
-}
-
-function stopKeepAlive() {
-  if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
-  keepAliveSids = new Set();
-}
-
-/**
- * 空手连接能挂多久：手里一条会话的控制权都没有时，到点就断开。
- *
- * 十分钟够用户看清这个站点上有哪些插件、哪些作业，并决定要不要接管。
- *   比 `suspect_after`（300 秒）长、比 `orphan_after`（1800 秒）短一半 ——
- *   它要保证的是"挂保活"这件事有尽头，而不是催用户。
- */
-const EMPTY_HANDS_MS = 10 * 60 * 1000;
-/** 用例要把它调小才测得到（见 `_test.setEmptyHandsMs`）；生产路径永远是上面那个。 */
-let emptyHandsMs = EMPTY_HANDS_MS;
-let emptyHandsTimer = null;
-
-/** 手里有没有任何一条会话的控制权：本机提交的、或者接管回来的。 */
-function hasControl() {
-  for (const [slot, rec] of sessions) {
-    if (rec && rec.controller && occupied(slot)) return true;
-  }
-  return false;
-}
-
-function disarmEmptyHands() {
-  if (emptyHandsTimer) { clearTimeout(emptyHandsTimer); emptyHandsTimer = null; }
-}
-
-function armEmptyHands() {
-  if (emptyHandsTimer) return;
-  emptyHandsTimer = setTimeout(() => {
-    emptyHandsTimer = null;
-    if (!backend.connected || hasControl()) return;
-    closeEmptyHandsSite().catch((e) => {
-      if (win) win.pushNotice('error', '空手超时断开时出错：' + ((e && e.message) || e));
-    });
-  }, emptyHandsMs);
-  emptyHandsTimer.unref?.();
-}
-
-/**
- * 空手超时：断开这个站点，什么都不取消。
- *
- * 保活集合里的那些本来就不归本机管 —— `forgetSessions()` 一个字都不发给
- *   服务端（它是 `abandon()`），所以这条路上没有 `goodbye`、没有 `scancel`。
- *   断开之后那条作业重新进入"没人看着它"的倒计时，而这正是用户要的：
- *   客户端不能靠一直开着替它续命。
- */
-/**
  * 站点上没有本系统的命令（被卸载、或没装好）：这条路不会自己好。
  *
- * 与空手超时同一条收尾 —— 忘掉会话、关掉页面、回连接屏。
+ * 忘掉会话、关掉页面、回连接屏。
  * 不先问用户：站点已经不在，页面即使还能打开也不再受任何东西管理；
  *   文案里说清「作业可能还在跑」，那是他能据此决定下一步的唯一事实。
  */
 async function handleSiteGone(reason) {
-  stopKeepAlive();
   // 作业可能还在跑（站点命令被卸载了，集群上的作业不受影响）—— 页面留着，
   //   等下次连上确认它结束了没有（用户 2026-11-03）。
   rememberKeptSurfaces();
@@ -4776,18 +4673,6 @@ async function handleSiteGone(reason) {
     win.pushNotice('error', text);
     win.pushSiteClosed({ reason: text });
   }
-}
-
-async function closeEmptyHandsSite() {
-  stopKeepAlive();
-  const reason = '这个站点上没有一条会话由本机看护，已自动断开。'
-    + '要接着看护某一条，请在作业页点「接管」。';
-  // 空手超时只说明本机没在看护，作业可能还在跑 —— 页面留着。
-  rememberKeptSurfaces();
-  await forgetSessions();
-  await teardownConnection({ keepSurfaces: true });
-  win.pushNotice('info', reason);
-  win.pushSiteClosed({ reason });
 }
 
 /**
@@ -4908,23 +4793,23 @@ async function tryReattachInner(setLiveIds) {
 
   // ── 只有看护者是本机的那几条要接回来 ──
   //
-  // 其余两档都不接（用户 2026-10-20 拍板）：
-  //   · 看护者是另一台电脑：接了也只会被回 `ignored`，而页面与标签已经出现；
-  //   · 看护者为空：用户要的是「只保活、不自动当家」，要接手得点「接管」。
-  // 两档都进保活集合 —— 别人在看时这一拍被回 `ignored`，等它一走就自动接上。
+  // 其余两档都不接，也不替它们发心跳：
+  //   · 看护者是另一台电脑：由那台电脑保活；接了只会被回 `ignored`；
+  //   · 看护者为空：没有看护者，作业按自己的倒计时被回收；要接着看护得点
+  //     「接管」，把看护者换成这台电脑再开始心跳。
+  // 作业只由看护者保活 —— 连上站点不等于替别人的作业续命。
   const me = clientIdentity && clientIdentity.id;
   const mine = fresh.filter((r) => me && r.keeper === me);
-  const nextKeep = new Set();
-  for (const r of fresh) if (!mine.includes(r)) nextKeep.add(r.session_id);
-  keepAliveSids = nextKeep;
-  if (keepAliveSids.size) startKeepAlive(); else stopKeepAlive();
 
   if (!mine.length) {
-    win.pushNotice('info', keepAliveSids.size > 1
-      ? `站点上还有 ${keepAliveSids.size} 个会话，看护者不是本机：只替它们保活，`
-        + '不接回来。要接手其中一条，到「作业」页点「接管」。'
-      : '站点上还有一个会话，看护者不是本机：只替它保活，不接回来。'
-        + '要接手，到「作业」页点「接管」。');
+    const others = fresh.filter((r) => r.keeper && r.keeper !== me).length;
+    const none = fresh.length - others;
+    const parts = [];
+    if (others) parts.push(`${others} 个由另一台电脑看护`);
+    if (none) parts.push(`${none} 个没有看护者`);
+    win.pushNotice('info', `站点上还有 ${fresh.length} 个会话没有接回来`
+      + `（${parts.join('，')}）。本机不为它们续命；`
+      + '要接手其中一条，到「作业」页点「接管」。');
     return;
   }
 
@@ -6470,10 +6355,6 @@ function registerIpc() {
     }
     const resp = await backend.rpc({ op: 'takeover', session_id: sid });
     if (resp && resp.ok) {
-      // 接管成功之后它不再属于"只保活"那一档。
-      keepAliveSids.delete(sid);
-      if (!keepAliveSids.size) stopKeepAlive();
-
       let rec = [...sessions.values()].find(
         (x) => x.controller && x.controller.sessionId === sid);
       // 本机之前没有接它（看护者是别人，或者为空）：接管之后才把它接回来。
@@ -6838,14 +6719,6 @@ module.exports = {
      * 用例需要的是"现在有哪几条、各自什么状态"，那正是这一份。
      */
     getSessions: () => sessions,
-    /** 「只保活、不接管」的那些 `session_id`（见 `keepAliveSids`）。 */
-    getKeepAlive: () => [...keepAliveSids],
-    /** 把空手超时调到毫秒级 —— 生产路径上它是十分钟（见 `EMPTY_HANDS_MS`）。 */
-    setEmptyHandsMs: (ms) => { emptyHandsMs = ms; },
-    getEmptyHandsMs: () => emptyHandsMs,
-    // 用例把每一条都当独立现场：上一条留下的空手计时器不撤，这一条调小
-    //   周期之后也等不到它（`armEmptyHands` 见到已有计时器会直接返回）。
-    disarmEmptyHands,
     /** 客户端对外的版本号（两段）。用例要证明 npm 载体那个第三段不会带出去。 */
     wireVersion,
     /** 某一槽的记录（`getSessions().get(slot)` 的糖，用例里读起来短一点）。 */

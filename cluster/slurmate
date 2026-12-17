@@ -35,20 +35,24 @@ slurmate — Slurmate 用户态 CLI
     2 用法错误 / 3 未找到 / 4 被拒绝（配额、权限、账户）/
     5 守护进程不可达 / 6 Slurm 或提交失败 / 7 触发限流
 
-`service` 那六个动词的判据在文件里〈服务生命周期〉那一节：自检、动作、等就绪、
+`service` 那一组动词的判据在文件里〈服务生命周期〉那一节：自检、动作、等就绪、
 核对结果，一条命令走完。
 """
 
 import argparse
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import pwd
 import selectors
 import shutil
 import socket
+import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -60,14 +64,14 @@ import time
 #
 # 第四处（package-lock）最容易漏：`npm ci` 不比较 lock 里根那个 version 字段，
 # 它停在旧值也没人会发现。
-VERSION = "0.41"
+VERSION = "0.42"
 # 发布标识：这一份包是哪一次发出来的。`--version` 报它，站点包名用它。
 #   形状是 `VERSION` 后面跟可选的 `-<后缀>`；正式版没有后缀，那时它与
 #   `VERSION` 逐字相同。它不是协议版本：`ping` 报的仍是 `VERSION`，
 #   因为 rc 与正式版之间的协议完全一样，说成不同反而会让两端判得不对。
 #   后缀与 `cluster/slurmate-sessiond` 的那一行必须相同，由
 #   .github/workflows/checks.yml 断言。
-RELEASE = "0.41"
+RELEASE = "0.42-rc1"
 DEFAULT_SOCKET = "/run/slurmate-session/ctl.sock"
 DEFAULT_SESSIOND = "/usr/local/sbin/slurmate-sessiond"
 # systemd 单元的名字。与 `cluster/slurmate-sessiond.service` 的 `[Unit]` 与
@@ -312,8 +316,11 @@ def wait_reload(base_seq, timeout=RELOAD_TIMEOUT):
     return None, last
 
 
-def reload_and_report(quiet=False):
+def reload_and_report(quiet=False, written="配置"):
     """让守护进程重读配置，并等到它真的接受/拒绝。返回退出码。
+
+    `written` 只影响“写好了但还没生效”那两句里说写好了的是什么（配置或
+    证书）；能不能生效的判据仍是同一个 `last_reload`。
 
     用 `systemctl reload`（单元的 `ExecReload` 是 `kill -HUP`），不是 restart：
       正在跑的会话一条都不该断。`systemctl` 的退出码只说信号送到了，所以
@@ -327,21 +334,21 @@ def reload_and_report(quiet=False):
         return EXIT_OK          # 开发机 / 容器：没有 systemd，没有可通知的
     if state != "active":
         if not quiet:
-            print("（守护进程没在跑。配置已经写好，下次启动就会用上。）")
+            print("（守护进程没在跑。%s已经写好，下次启动就会用上。）" % written)
         return EXIT_OK
     base = reload_seq()
     r = systemctl("reload", SERVICE)
     if r is None:
         return EXIT_OK
     if r.returncode != 0:
-        print("配置写好了，但 `systemctl reload` 未成功。它会在下次重启时生效；"
-              "想立刻生效：sudo slurmate service restart", file=sys.stderr)
+        print("%s写好了，但 `systemctl reload` 未成功。它会在下次重启时生效；"
+              "想立刻生效：sudo slurmate service restart" % written, file=sys.stderr)
         return 1
     lr, why = wait_reload(base)
     if lr is None:
-        print("配置写好了，但守护进程没有在 %d 秒内完成重载（%s）。"
+        print("%s写好了，但守护进程没有在 %d 秒内完成重载（%s）。"
               "看它自己的日志：journalctl -u %s -n 20"
-              % (int(RELOAD_TIMEOUT), why, SERVICE), file=sys.stderr)
+              % (written, int(RELOAD_TIMEOUT), why, SERVICE), file=sys.stderr)
         return 1
     if lr.get("unverifiable"):
         if not quiet:
@@ -400,6 +407,726 @@ def nft_delete_table():
                               capture_output=True, text=True)
     except OSError:
         return None
+
+
+# ── 控制连接 TLS 证书轮换 ──────────────────────────────────────────────────
+#
+# 证书文件归 root 写（守护进程在 ProtectSystem=strict 下写不了 /etc/slurmate）；
+#   守护进程在 SIGHUP 重载时重新 load_cert_chain，旧连接各自拿着旧 SSLObject
+#   继续跑，新连接用新证书。CA 轮换分两阶段：
+#     prepare  —— 生成新 CA 写入待轮换文件，并把新 CA 加进 job_tls_ca 信任包；
+#                 新提交的作业同时信任旧 CA 与新 CA，服务器证书仍由旧 CA 签发。
+#     finalize —— 确认过渡期之前开始的会话全部结束后，用新 CA 重签服务器证书，
+#                 把信任包换成新 CA，删掉待轮换文件。
+#   过渡期前提交的作业引导信息里只有旧 CA，它们重连时只认旧 CA 签发的证书，
+#   所以 finalize 必须先等它们结束（按 created_at <= 记录的时刻保守判定）。
+TLS_CERT_DAYS = 3650
+
+
+def _job_tls_paths(args):
+    """从 `--dump-config` 取控制连接的证书路径，并推出待轮换文件的路径。"""
+    dump = _config_dump(getattr(args, "config", ""))
+    vals = {g["key"]: g["value"] for g in dump.get("globals", [])}
+    cert = vals.get("job_tls_cert") or ""
+    key = vals.get("job_tls_key") or ""
+    ca = vals.get("job_tls_ca") or ""
+    if not cert or not key or not ca:
+        raise ValueError("job_tls_cert / job_tls_key / job_tls_ca 不能为空")
+    base = ca[:-4] if ca.endswith(".crt") else ca
+    return {
+        "cert": cert, "key": key, "ca": ca, "ca_key": base + ".key",
+        "next_cert": base + ".next.crt", "next_key": base + ".next.key",
+        "next_since": base + ".next.since",
+        "txn": base + ".txn",
+        "endpoints": vals.get("job_endpoints") or "",
+        "db_path": dump.get("db_path") or "",
+    }
+
+
+def _openssl_run(argv):
+    exe = shutil.which("openssl")
+    if not exe:
+        raise RuntimeError("未找到 openssl")
+    r = subprocess.run([exe] + list(argv), capture_output=True, text=True)
+    if r.returncode != 0:
+        out = ((r.stderr or "") + (r.stdout or "")).strip()
+        raise RuntimeError("openssl 失败：%s" % out[:300])
+    return r
+
+
+def _cert_hosts(values):
+    """新服务器证书 SAN 里的主机名：本机 FQDN、短名与 job_endpoints 的主机。"""
+    hosts = []
+    def add(h):
+        h = (h or "").strip()
+        if h and h not in hosts:
+            hosts.append(h)
+    host = ""
+    short = ""
+    try:
+        host = subprocess.run(["hostname", "-f"], capture_output=True,
+                              text=True).stdout.strip()
+    except OSError:
+        pass
+    try:
+        short = subprocess.run(["hostname", "-s"], capture_output=True,
+                               text=True).stdout.strip()
+    except OSError:
+        pass
+    add(host or socket.getfqdn())
+    add(short)
+    for item in (values.get("endpoints") or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        h, sep, _p = item.rpartition(":")
+        if sep and h:
+            add(h)
+    return hosts
+
+
+def _san_ext(hosts):
+    parts = []
+    for h in hosts:
+        if any(c in h for c in "/\r\n"):
+            raise RuntimeError("主机名不能作为证书 SAN：%r" % h)
+        try:
+            ipaddress.ip_address(h)
+            parts.append("IP:" + h)
+        except ValueError:
+            parts.append("DNS:" + h)
+    if not parts:
+        raise RuntimeError("证书 SAN 一个主机名都没有")
+    return "subjectAltName=" + ",".join(parts)
+
+
+def _make_ca(tmp, tag):
+    key = os.path.join(tmp, tag + ".key")
+    crt = os.path.join(tmp, tag + ".crt")
+    _openssl_run(["genrsa", "-out", key, "2048"])
+    _openssl_run(["req", "-x509", "-new", "-key", key, "-sha256",
+                  "-days", str(TLS_CERT_DAYS),
+                  "-subj", "/CN=Slurmate Job Service CA", "-out", crt])
+    return crt, key
+
+
+def _make_leaf(tmp, tag, ca_crt, ca_key, host, san_ext):
+    key = os.path.join(tmp, tag + ".key")
+    csr = os.path.join(tmp, tag + ".csr")
+    crt = os.path.join(tmp, tag + ".crt")
+    extf = os.path.join(tmp, tag + ".ext")
+    serial = os.path.join(tmp, tag + ".srl")
+    cn = host
+    if len(cn.encode("utf-8")) > 64:
+        cn = cn.encode("utf-8")[:64].decode("utf-8", "ignore")
+    with open(extf, "w", encoding="utf-8") as f:
+        f.write(san_ext + "\n")
+    _openssl_run(["genrsa", "-out", key, "2048"])
+    _openssl_run(["req", "-new", "-key", key, "-subj", "/CN=" + cn,
+                  "-out", csr])
+    _openssl_run(["x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key,
+                  "-CAcreateserial", "-CAserial", serial,
+                  "-days", str(TLS_CERT_DAYS), "-sha256", "-extfile", extf,
+                  "-out", crt])
+    _openssl_run(["verify", "-CAfile", ca_crt, crt])
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(crt, key)
+    return crt, key
+
+
+def _fsync_dir(d):
+    try:
+        fd = os.open(d, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_file_fsync(path, data, mode):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(path, mode)
+
+
+def _atomic_write_bytes(path, data, mode):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        st = os.stat(path)
+    except OSError:
+        st = None
+    fd, tmp = tempfile.mkstemp(prefix=".slurmate-tls-", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if st is not None:
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        _fsync_dir(d)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# 多文件替换的持久化事务：证书、私钥、CA 在旋转时要作为一个整体更换。
+#   动任何文件之前，先把旧文件和预期新内容的摘要写进 <ca 基名>.txn；正常成功
+#   时写 committed 标记再删记录，命令内异常按记录回滚；如果进程在两步之间被强杀，
+#   下一次 service recover-tls（systemd 启动前也会自动跑）按记录判断：
+#   所有目标已是新内容就是已完成并收尾，否则恢复到改动前的整组文件。
+TLS_TXN_VERSION = 1
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _tls_txn_load(paths):
+    txn = paths["txn"]
+    try:
+        with open(os.path.join(txn, "manifest.json"), "r",
+                  encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError) as e:
+        raise RuntimeError("证书轮换事务记录读不懂：%s：%s" % (txn, e))
+    if (not isinstance(manifest, dict)
+            or manifest.get("version") != TLS_TXN_VERSION
+            or not isinstance(manifest.get("entries"), list)):
+        raise RuntimeError("证书轮换事务记录格式不对：%s" % txn)
+    for e in manifest["entries"]:
+        if (not isinstance(e, dict) or not e.get("path")
+                or not e.get("new_sha256")):
+            raise RuntimeError("证书轮换事务记录条目不完整：%s" % txn)
+    return manifest
+
+
+def _tls_txn_begin(paths, op, targets, cleanup=()):
+    """先落盘事务记录与旧文件副本，再允许调用方动目标文件。"""
+    txn = paths["txn"]
+    if os.path.exists(txn):
+        raise RuntimeError("证书轮换事务记录已存在：%s（先执行 "
+                           "sudo slurmate service recover-tls）" % txn)
+    parent = os.path.dirname(os.path.abspath(txn)) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=".slurmate-tls-txn-", dir=parent)
+    os.chmod(tmp, 0o700)
+    try:
+        entries = []
+        for i, t in enumerate(targets):
+            path = t["path"]
+            if not os.path.isfile(path):
+                if os.path.exists(path):
+                    raise RuntimeError("证书路径不是普通文件：%s" % path)
+                existed = False
+                old_mode = None
+                backup = None
+            else:
+                existed = True
+                try:
+                    with open(path, "rb") as f:
+                        old = f.read()
+                    old_mode = os.stat(path).st_mode & 0o777
+                except OSError as e:
+                    raise RuntimeError("无法备份证书文件 %s：%s" % (path, e))
+                backup = str(i)
+                _write_file_fsync(os.path.join(tmp, backup), old, 0o600)
+            entries.append({
+                "path": path,
+                "existed": existed,
+                "old_mode": old_mode,
+                "backup": backup,
+                "mode": int(t["mode"]),
+                "new_sha256": hashlib.sha256(t["data"]).hexdigest(),
+            })
+        manifest = {
+            "version": TLS_TXN_VERSION,
+            "op": op,
+            "entries": entries,
+            "cleanup": list(cleanup),
+        }
+        _write_file_fsync(
+            os.path.join(tmp, "manifest.json"),
+            json.dumps(manifest, ensure_ascii=False,
+                       sort_keys=True).encode("utf-8"), 0o600)
+        _fsync_dir(tmp)
+        os.rename(tmp, txn)
+        _fsync_dir(parent)
+        return manifest
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _tls_txn_apply(manifest, targets):
+    for t in targets:
+        _atomic_write_bytes(t["path"], t["data"], int(t["mode"]))
+
+
+def _tls_txn_commit(paths, manifest):
+    txn = paths["txn"]
+    _write_file_fsync(os.path.join(txn, "committed"), b"1\n", 0o600)
+    _fsync_dir(txn)
+    cleanup = manifest.get("cleanup") or []
+    for p in cleanup:
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+    parent = os.path.dirname(os.path.abspath(txn)) or "."
+    _fsync_dir(parent)
+    shutil.rmtree(txn)
+    _fsync_dir(parent)
+
+
+def _tls_txn_rollback(paths, manifest):
+    txn = paths["txn"]
+    errors = []
+    for e in reversed(manifest.get("entries") or []):
+        path = e["path"]
+        try:
+            if e.get("existed"):
+                backup = os.path.join(txn, str(e.get("backup")))
+                with open(backup, "rb") as f:
+                    data = f.read()
+                _atomic_write_bytes(path, data,
+                                    int(e.get("old_mode") or 0o600))
+            else:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+        except OSError as ex:
+            errors.append("%s：%s" % (path, ex))
+    if errors:
+        raise RuntimeError("证书回滚不完整：%s" % "；".join(errors))
+    shutil.rmtree(txn)
+    _fsync_dir(os.path.dirname(os.path.abspath(txn)) or ".")
+
+
+def _tls_txn_all_new(paths, manifest):
+    entries = manifest.get("entries") or []
+    if not entries:
+        return False
+    for e in entries:
+        if _file_sha256(e["path"]) != e.get("new_sha256"):
+            return False
+    return True
+
+
+def recover_tls_txn(paths):
+    """收尾上一次没有完成的证书旋转事务；没有事务记录返回 None。"""
+    txn = paths["txn"]
+    if not os.path.exists(txn):
+        return None
+    if not os.path.isdir(txn):
+        raise RuntimeError("证书轮换事务路径不是目录：%s" % txn)
+    manifest = _tls_txn_load(paths)
+    op = manifest.get("op") or "?"
+    committed = os.path.exists(os.path.join(txn, "committed"))
+    if committed or _tls_txn_all_new(paths, manifest):
+        errors = []
+        for p in manifest.get("cleanup") or []:
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+            except OSError as ex:
+                errors.append("%s：%s" % (p, ex))
+        if errors:
+            raise RuntimeError("收尾证书轮换失败：%s" % "；".join(errors))
+        shutil.rmtree(txn)
+        _fsync_dir(os.path.dirname(os.path.abspath(txn)) or ".")
+        return {"op": op, "action": "roll_forward"}
+    _tls_txn_rollback(paths, manifest)
+    return {"op": op, "action": "rollback"}
+
+
+def _tls_txn_abort(paths, manifest, message):
+    try:
+        _tls_txn_rollback(paths, manifest)
+    except (OSError, RuntimeError) as e:
+        return "%s；回滚未完成：%s（执行 sudo slurmate service recover-tls）" % (
+            message, e)
+    return message
+
+
+def _tls_rotate_root(args, what):
+    if os.geteuid() != 0:
+        raise RuntimeError("这一步要 root：sudo slurmate service %s" % what)
+    if not getattr(args, "no_lock", False):
+        try:
+            acquire_deploy_lock()
+        except ServiceBusy as e:
+            raise RuntimeError(str(e))
+        bad = _config_mismatch(args)
+        if bad:
+            raise RuntimeError(bad)
+
+
+def _tls_reload_after_change(quiet=False, written="证书"):
+    """写入新证书后让守护进程重读；安装器持有部署锁时会跳过重载。
+
+    安装器在阶段 4 统一重启服务，所以它用 `SLURMATE_TLS_NO_RELOAD=1`：旧守护
+    进程还在跑，重载它可能因为版本或配置键不认而被拒，而文件本身已经写成，
+    随后重启的新守护进程会直接加载它们。
+    """
+    if os.environ.get("SLURMATE_TLS_NO_RELOAD") == "1":
+        return EXIT_OK
+    return reload_and_report(quiet=quiet, written=written)
+
+
+def _tls_txn_recover_quiet(paths):
+    """先收尾未完成事务；返回 recover_tls_txn 的结果（无事务为 None）。"""
+    return recover_tls_txn(paths)
+
+
+def cmd_service_rotate_cert(args):
+    """`slurmate service rotate-cert`：同一站点 CA 下重签服务器证书并热重载。"""
+    if getattr(args, "dry_run", False):
+        print("会生成由当前站点 CA 签发的新服务器证书与私钥，原子替换后热重载；"
+              "不重启守护进程，运行中的会话不断。")
+        return EXIT_OK
+    try:
+        _tls_rotate_root(args, "rotate-cert")
+        paths = _job_tls_paths(args)
+    except (RuntimeError, ValueError) as e:
+        return _error(str(e))
+    try:
+        rec = _tls_txn_recover_quiet(paths)
+    except (OSError, RuntimeError) as e:
+        return _error(str(e))
+    if rec and rec.get("op") == "rotate-cert" \
+            and rec.get("action") == "roll_forward":
+        rc = _tls_reload_after_change(quiet=getattr(args, "quiet", False))
+        if rc != 0:
+            return rc
+        print("已收尾上次中断的服务器证书轮换；新证书已经生效。")
+        return EXIT_OK
+    if rec and not getattr(args, "quiet", False):
+        print("已先收尾上次中断的证书轮换事务（%s）：%s。"
+              % (rec["op"], "保留新文件" if rec["action"] == "roll_forward"
+                 else "恢复到改动前"))
+    for p in (paths["ca"], paths["ca_key"]):
+        if not os.path.isfile(p):
+            return _error("证书文件不存在：%s（先跑安装器生成站点证书）" % p)
+    tmp = tempfile.mkdtemp(prefix=".slurmate-rotate-cert-")
+    try:
+        hosts = _cert_hosts({"endpoints": paths["endpoints"]})
+        crt, key = _make_leaf(tmp, "leaf", paths["ca"], paths["ca_key"],
+                              hosts[0], _san_ext(hosts))
+        with open(crt, "rb") as f:
+            new_crt = f.read()
+        with open(key, "rb") as f:
+            new_key = f.read()
+    except Exception as e:                                   # noqa: BLE001
+        return _error("生成新服务器证书失败：%s" % e)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    targets = [
+        {"path": paths["key"], "data": new_key, "mode": 0o600},
+        {"path": paths["cert"], "data": new_crt, "mode": 0o644},
+    ]
+    try:
+        manifest = _tls_txn_begin(paths, "rotate-cert", targets)
+    except (OSError, RuntimeError) as e:
+        return _error("无法建立证书轮换事务：%s" % e)
+    try:
+        _tls_txn_apply(manifest, targets)
+    except OSError as e:
+        return _error(_tls_txn_abort(paths, manifest,
+                                    "写入服务器证书失败：%s" % e))
+    rc = _tls_reload_after_change(quiet=getattr(args, "quiet", False))
+    if rc != 0:
+        try:
+            _tls_txn_rollback(paths, manifest)
+        except (OSError, RuntimeError) as e:
+            return _error("热重载失败，且回滚未完成：%s（执行 sudo slurmate "
+                          "service recover-tls）" % e)
+        return rc
+    try:
+        _tls_txn_commit(paths, manifest)
+    except (OSError, RuntimeError) as e:
+        return _error("证书已写入并重载，但收尾失败：%s（执行 sudo slurmate "
+                      "service recover-tls）" % e)
+    print("已轮换服务器证书（%s）；由原站点 CA 签发，运行中的会话没有断。"
+          % paths["cert"])
+    return EXIT_OK
+
+
+def tls_ca_count_safe(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return -1
+    return text.count("-----BEGIN CERTIFICATE-----")
+
+
+def _old_active_sessions(paths, since):
+    """返回过渡期前开始的占用中会话。
+
+    优先问守护进程；它不在或答不上来时直接只读打开数据库核对，这样停止服务
+    的离线升级也能安全执行 finalize。
+    """
+    try:
+        resp = daemon_call("admin_sessions", timeout=5.0)
+        if resp.get("ok"):
+            rows = (resp.get("data") or {}).get("sessions") or []
+            return [s for s in rows
+                    if int(s.get("created_at") or 0) <= since]
+    except RpcError:
+        pass
+    db = paths.get("db_path") or ""
+    if not db or not os.path.isfile(db):
+        if not db:
+            raise RuntimeError("无法确定数据库路径，且守护进程不可达")
+        return []
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT session_id, job_id, state, uid, created_at "
+                "FROM sessions WHERE state NOT IN "
+                "('released','rejected','expired') AND created_at <= ? "
+                "ORDER BY created_at", (since,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        raise RuntimeError("读取数据库失败：%s" % e)
+    return [{"session_id": r[0], "job_id": r[1], "state": r[2],
+             "uid": r[3], "created_at": r[4]} for r in rows]
+
+
+def cmd_service_rotate_ca(args):
+    """`slurmate service rotate-ca prepare|finalize`：两阶段轮换站点 CA。"""
+    act = getattr(args, "ca_action", "")
+    if act not in ("prepare", "finalize"):
+        return _error("要指定 prepare 或 finalize")
+    if getattr(args, "dry_run", False):
+        if act == "prepare":
+            print("会生成新的站点 CA 写入待轮换文件，并把新 CA 加入信任包；"
+                  "服务器证书暂不更换。")
+        else:
+            print("先核对过渡期前开始的会话是否全部结束；然后换用新 CA 签发"
+                  "服务器证书、替换信任包并热重载。")
+        return EXIT_OK
+    try:
+        _tls_rotate_root(args, "rotate-ca %s" % act)
+        paths = _job_tls_paths(args)
+    except (RuntimeError, ValueError) as e:
+        return _error(str(e))
+    try:
+        rec = _tls_txn_recover_quiet(paths)
+    except (OSError, RuntimeError) as e:
+        return _error(str(e))
+    if rec and rec.get("action") == "roll_forward":
+        if act == "prepare" and rec.get("op") == "rotate-ca-prepare":
+            print("已收尾上次中断的 CA 轮换准备；新站点 CA 已写入待轮换文件。")
+            return EXIT_OK
+        if act == "finalize" and rec.get("op") == "rotate-ca-finalize":
+            rc = _tls_reload_after_change(quiet=getattr(args, "quiet", False))
+            if rc != 0:
+                return rc
+            print("已收尾上次中断的 CA 切换；新站点 CA 已经生效。")
+            return EXIT_OK
+    if rec and not getattr(args, "quiet", False):
+        print("已先收尾上次中断的证书轮换事务（%s）：%s。"
+              % (rec["op"], "保留新文件" if rec["action"] == "roll_forward"
+                 else "恢复到改动前"))
+    if act == "prepare":
+        for p in (paths["cert"], paths["key"], paths["ca"], paths["ca_key"]):
+            if not os.path.isfile(p):
+                return _error("证书文件不存在：%s（先跑安装器生成站点证书）" % p)
+        if any(os.path.exists(p) for p in
+               (paths["next_cert"], paths["next_key"], paths["next_since"])):
+            return _error("已有待完成的 CA 轮换；先用 finalize 完成，"
+                          "或删除待轮换文件后重试。")
+        if tls_ca_count_safe(paths["ca"]) != 1:
+            return _error("job_tls_ca 应当恰好含一份 CA 证书：%s" % paths["ca"])
+        tmp = tempfile.mkdtemp(prefix=".slurmate-rotate-ca-")
+        try:
+            ca_crt, ca_key = _make_ca(tmp, "next")
+            with open(ca_crt, "rb") as f:
+                new_ca = f.read()
+            with open(ca_key, "rb") as f:
+                new_ca_key = f.read()
+        except Exception as e:                               # noqa: BLE001
+            return _error("生成新 CA 失败：%s" % e)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            with open(paths["ca"], "rb") as f:
+                old_bundle = f.read()
+        except OSError as e:
+            return _error("读取站点 CA 失败：%s" % e)
+        since = int(time.time())
+        bundle = old_bundle if old_bundle.endswith(b"\n") else old_bundle + b"\n"
+        targets = [
+            {"path": paths["next_key"], "data": new_ca_key, "mode": 0o600},
+            {"path": paths["next_cert"], "data": new_ca, "mode": 0o644},
+            {"path": paths["ca"], "data": bundle + new_ca, "mode": 0o644},
+            {"path": paths["next_since"], "data": ("%d\n" % since).encode(),
+             "mode": 0o600},
+        ]
+        try:
+            manifest = _tls_txn_begin(paths, "rotate-ca-prepare", targets)
+        except (OSError, RuntimeError) as e:
+            return _error("无法建立证书轮换事务：%s" % e)
+        try:
+            _tls_txn_apply(manifest, targets)
+        except OSError as e:
+            return _error(_tls_txn_abort(paths, manifest,
+                                        "写入待轮换 CA 失败：%s" % e))
+        # 让守护进程记一条证书状态变化的审计事件（服务没跑时无事可做）。
+        _tls_reload_after_change(quiet=True)
+        try:
+            _tls_txn_commit(paths, manifest)
+        except (OSError, RuntimeError) as e:
+            return _error("新 CA 已写入，但收尾失败：%s（执行 sudo slurmate "
+                          "service recover-tls）" % e)
+        print("已准备新站点 CA：%s" % paths["next_cert"])
+        print("  新提交的作业将同时信任旧 CA 与新 CA；服务器证书仍由旧 CA 签发。")
+        print("  过渡期前开始的会话全部结束后，下一次安装或修复会自动切换；")
+        print("  也可手动执行：sudo slurmate service rotate-ca finalize")
+        return EXIT_OK
+    # finalize
+    if not all(os.path.isfile(p) for p in
+               (paths["next_cert"], paths["next_key"], paths["next_since"])):
+        return _error("没有进行中的 CA 轮换；先执行："
+                      "sudo slurmate service rotate-ca prepare")
+    try:
+        with open(paths["next_since"], "r", encoding="utf-8") as f:
+            since = int(f.read().strip())
+    except (OSError, ValueError) as e:
+        return _error("读取轮换时间标记失败：%s" % e)
+    try:
+        old = _old_active_sessions(paths, since)
+    except (RpcError, RuntimeError) as e:
+        msg = e.message if isinstance(e, RpcError) else str(e)
+        return _error("无法核对过渡期前的会话：%s" % msg)
+    if old:
+        print("还有 %d 条过渡期前开始的会话没有结束，不能切换 CA："
+              % len(old), file=sys.stderr)
+        for s in old[:20]:
+            print("  会话 %s 作业 %s 状态 %s 用户 %s"
+                  % (s.get("session_id"), s.get("job_id") or "-",
+                     s.get("state") or "-", s.get("user") or s.get("uid")),
+                  file=sys.stderr)
+        if len(old) > 20:
+            print("  （其余 %d 条省略）" % (len(old) - 20), file=sys.stderr)
+        if getattr(args, "if_ready", False):
+            print("保持待轮换；这些会话结束后下次部署会自动切换。")
+            return EXIT_OK
+        return _error("等它们结束或取消后再执行 finalize。")
+    tmp = tempfile.mkdtemp(prefix=".slurmate-rotate-ca-fin-")
+    try:
+        hosts = _cert_hosts({"endpoints": paths["endpoints"]})
+        crt, key = _make_leaf(tmp, "leaf", paths["next_cert"],
+                              paths["next_key"], hosts[0], _san_ext(hosts))
+        with open(crt, "rb") as f:
+            new_crt = f.read()
+        with open(key, "rb") as f:
+            new_key = f.read()
+    except Exception as e:                                   # noqa: BLE001
+        return _error("用新 CA 签发服务器证书失败：%s" % e)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        with open(paths["next_cert"], "rb") as f:
+            new_ca = f.read()
+        with open(paths["next_key"], "rb") as f:
+            new_ca_key = f.read()
+    except OSError as e:
+        return _error("读取待轮换 CA 失败：%s" % e)
+    targets = [
+        {"path": paths["key"], "data": new_key, "mode": 0o600},
+        {"path": paths["cert"], "data": new_crt, "mode": 0o644},
+        {"path": paths["ca_key"], "data": new_ca_key, "mode": 0o600},
+        {"path": paths["ca"], "data": new_ca, "mode": 0o644},
+    ]
+    cleanup = [paths["next_cert"], paths["next_key"], paths["next_since"]]
+    try:
+        manifest = _tls_txn_begin(paths, "rotate-ca-finalize", targets,
+                                  cleanup=cleanup)
+    except (OSError, RuntimeError) as e:
+        return _error("无法建立证书轮换事务：%s" % e)
+    try:
+        _tls_txn_apply(manifest, targets)
+    except OSError as e:
+        return _error(_tls_txn_abort(paths, manifest,
+                                    "切换 CA 失败：%s" % e))
+    rc = _tls_reload_after_change(quiet=getattr(args, "quiet", False))
+    if rc != 0:
+        try:
+            _tls_txn_rollback(paths, manifest)
+        except (OSError, RuntimeError) as e:
+            return _error("热重载失败，且回滚未完成：%s（执行 sudo slurmate "
+                          "service recover-tls）" % e)
+        return rc
+    try:
+        _tls_txn_commit(paths, manifest)
+    except (OSError, RuntimeError) as e:
+        return _error("新 CA 已生效，但收尾失败：%s（执行 sudo slurmate "
+                      "service recover-tls）" % e)
+    print("已切换到新站点 CA（%s）；旧 CA 已移出信任包。" % paths["ca"])
+    return EXIT_OK
+
+
+def cmd_service_recover_tls(args):
+    """`slurmate service recover-tls`：收尾一次被强杀打断的证书轮换事务。"""
+    if getattr(args, "dry_run", False):
+        print("会检查并收尾没有完成的控制证书轮换事务，"
+              "不会生成新证书。")
+        return EXIT_OK
+    try:
+        _tls_rotate_root(args, "recover-tls")
+        paths = _job_tls_paths(args)
+    except (RuntimeError, ValueError) as e:
+        return _error(str(e))
+    try:
+        rec = recover_tls_txn(paths)
+    except (OSError, RuntimeError) as e:
+        return _error(str(e))
+    if rec is None:
+        if not getattr(args, "quiet", False):
+            print("没有待收尾的证书轮换事务。")
+        return EXIT_OK
+    action = ("保留已写入的新文件" if rec["action"] == "roll_forward"
+              else "恢复到改动前")
+    if not getattr(args, "quiet", False):
+        print("已收尾中断的证书轮换事务（%s）：%s。" % (rec["op"], action))
+    if (not getattr(args, "no_lock", False)
+            and os.environ.get("SLURMATE_TLS_NO_RELOAD") != "1"):
+        rc = reload_and_report(quiet=True, written="证书")
+        if rc != 0:
+            return _error("事务已收尾，但守护进程重载未成功；"
+                          "执行 sudo slurmate service restart")
+    return EXIT_OK
 
 
 def cmd_service_check(args):
@@ -504,6 +1231,25 @@ def cmd_service_status(args):
         print("端口池：%s-%s；nft 表：%s"
               % (rng[0], rng[1],
                  "在位" if data.get("nft_table") else "读取失败"))
+        tls = data.get("tls") or {}
+        if "cert_not_after" in tls:
+            na = tls.get("cert_not_after")
+            if na:
+                _secs = int(na) - int(time.time())
+                left = max(0, _secs // 86400)
+                print("控制证书：有效期至 %s（剩余 %d 天）"
+                      % (time.strftime("%Y-%m-%d %H:%M:%S",
+                                       time.localtime(int(na))), left))
+                if _secs <= 0:
+                    print("  [注意] 控制证书已过期："
+                          "sudo slurmate service rotate-cert")
+                elif _secs <= 30 * 86400:
+                    print("  [注意] 控制证书将在 %d 天后过期："
+                          "sudo slurmate service rotate-cert" % left)
+            else:
+                print("控制证书：读取失败或文件不存在")
+        if tls.get("ca_rotation_pending"):
+            print("CA 轮换：待执行 finalize")
         if draining:
             print("排空窗口：到 %s"
                   % time.strftime("%H:%M:%S", time.localtime(draining)))
@@ -2304,6 +3050,31 @@ def build_parser():
     add_service("reload", cmd_service_reload,
                 "自检 → 对齐派生物 → 热重载 → 等它报出接受还是拒绝",
                 config=True, needs_root=True)
+    add_service("rotate-cert", cmd_service_rotate_cert,
+                "用当前站点 CA 重签服务器证书并热重载",
+                config=True, needs_root=True)
+    _sp_rt = add_service("recover-tls", cmd_service_recover_tls,
+                         "收尾被强杀打断的证书轮换事务",
+                         config=True, needs_root=True)
+    _sp_rt.add_argument("--no-lock", action="store_true",
+                        help="systemd 启动前恢复步骤用：不抢部署锁，也不重载")
+    rc_p = ssub.add_parser("rotate-ca", help="两阶段轮换站点 CA（prepare / finalize）")
+    rc_sub = rc_p.add_subparsers(dest="ca_action")
+    for _act, _help in (
+            ("prepare", "生成新 CA 并加入信任包（新作业同时信任旧与新）"),
+            ("finalize", "旧会话结束后切到新 CA 并热重载")):
+        _sp = rc_sub.add_parser(_act, help=_help)
+        _sp.add_argument("--config", default="",
+                         help="站点配置文件。省略 = 守护进程的缺省路径")
+        _sp.add_argument("--quiet", action="store_true",
+                         help="只打结论行与错误")
+        _sp.add_argument("--dry-run", action="store_true",
+                         help="说清将要做什么，不改证书也不动服务")
+        if _act == "finalize":
+            _sp.add_argument("--if-ready", action="store_true",
+                             help="还有过渡期前会话时保持待轮换并返回 0"
+                                  "（安装器自动推进用）")
+        _sp.set_defaults(func=cmd_service_rotate_ca)
 
     # `admin` 是第三个管理动词组（要 root），与 `plugin`、`service` 同一条
     # 理由：它管的是全站所有用户，不是某一次会话。普通用户的 `list` 只看得见

@@ -107,6 +107,8 @@ slurmate-site-${RELEASE}.run — Slurmate 站点端单文件包
 
   --dry-run      演练：说清将要做什么，一个字都不改（与安装、修复、体检合用）
   --no-restart   装/升级/修复结束后不重启服务（演练与脚本用）
+  --rotate-cert  安装或修复时强制重签服务器证书（证书失效时安装器会自动重签）
+                 安装或修复还会自动推进一步站点 CA 轮换（prepare 或 finalize）
   --purge-state  卸载时连状态数据一起删（与 --uninstall 合用）
   --force        卸载时会话停不干净也继续（与 --uninstall 合用）
   --version      只打印这一份包的版本

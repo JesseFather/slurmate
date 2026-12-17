@@ -26,6 +26,8 @@ systemd 单元、只读自检脚本与这几份文档。
 | `--doctor` | 诊断：装之后。文件、目录、单元、服务、数据逐项对账。不做任何改动 |
 | `--repair` | 修复：只对装过的机器动手。只增不改，站点配置的取值与状态数据不动 |
 | `--dry-run` | 演练：与安装同样的步骤，但只打印「将要」做什么，不写文件、不启动服务、不动 nftables |
+| `--rotate-cert` | 与安装或修复合用，部署时强制重签服务器证书；证书失效时安装器会自动重签 |
+| （自动 CA 轮换） | 每次安装或修复自动推进一步：没有待轮换就 prepare，有待轮换且过渡期前会话已结束就 finalize，未结束则保持待轮换并提示 |
 | `--uninstall` | 卸载（`--purge-state` 连状态数据一起删）。装好的机器上改用 `sudo slurmate-uninstall`，这一条是退路 |
 | `--rollback 目录` | 收尾一次没有走完的部署：恢复到运行前（崩溃/断电后用） |
 | `--extract 目录` | 只解压出来看。不改动系统，也不需要 root |
@@ -44,6 +46,9 @@ systemd 单元、只读自检脚本与这几份文档。
 | `slurmate service stop` | 关机式：取消本站全部会话 → 停服务 → 删 nft 表 |
 | `slurmate service restart` | 自检 → 排空 → 对齐派生物 → 重启 → 等它就绪并核对配置 |
 | `slurmate service reload` | 自检 → 对齐派生物 → 热重载 → 等守护进程报出接受还是拒绝 |
+| `slurmate service rotate-cert` | 用当前站点 CA 重签服务器证书并热重载，不断已有连接 |
+| `slurmate service rotate-ca prepare` / `finalize` | 两阶段轮换站点 CA；准备工作完成后等旧会话结束再切换 |
+| `slurmate service recover-tls` | 收尾被强杀打断的证书轮换事务；systemd 启动服务前也会自动跑 |
 
 `stop` 与 `restart` 不是一回事。`restart` 只换守护进程，作业、会话与 nft
 规则都不动。`stop` 会先取消本站提交的 Slurm 作业（用户自己的作业不动），

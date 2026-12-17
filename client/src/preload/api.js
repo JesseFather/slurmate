@@ -232,8 +232,8 @@ contextBridge.exposeInMainWorld('slurmate', {
     ipcRenderer.on('ui:conn', h);
     return () => ipcRenderer.removeListener('ui:conn', h);
   },
-  // 主进程主动断开站点（空手超时）。它不是用户点的动作 —— 渲染层要据此
-  //   回到第一屏，而不是停在一个已经没有连接的站点里。
+  // 主进程主动断开站点（站点命令消失、站点没了）。它不是用户点的动作 ——
+  //   渲染层要据此回到第一屏，而不是停在一个已经没有连接的站点里。
   onSiteClosed: (fn) => {
     const h = (_e, payload) => fn(payload);
     ipcRenderer.on('ui:siteClosed', h);

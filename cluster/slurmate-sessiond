@@ -41,6 +41,7 @@ bash 无法 getsockopt(SO_PEERCRED)（身份认证的唯一可信来源），且
 """
 
 import argparse
+import calendar
 import contextlib
 import errno
 import base64
@@ -71,14 +72,14 @@ import time
 #   第四处（package-lock）容易漏：`npm ci` 不比较 lock 里根那个
 #   version 字段，所以它可能停在旧值而没人发现。
 #   规则见下面「版本号：两套方案」。
-VERSION = "0.41"
+VERSION = "0.42"
 # 发布标识：这一份是哪一个预览版（或正式版）。`--version`、`daemon` 应答里那
 #   一格、审计与启动日志报它，站点包名也用它。形状是 `VERSION` 后面跟可选的
 #   `-<后缀>`；正式版没有后缀，那时它与 `VERSION` 逐字相同。
 #   它不是协议版本：`ping` 报的仍是 `VERSION`。rc 与正式版之间的协议
 #   完全一样，把它报成两个号会让客户端判成"对面不是我们的守护进程"。
 #   与 `cluster/slurmate` 的那一行必须相同，由 .github/workflows/checks.yml 断言。
-RELEASE = "0.41"
+RELEASE = "0.42-rc1"
 # 这一版在基线之上多支持的几样东西。客户端据此决定用不用新行为，而不是
 #   拿版本号猜 —— 后者在 0.y 期间连拦都不拦（见 docs/PROTOCOL.md〈三方〉）。
 # 缺省即基线：不在这一个列表里的，客户端必须按最老的行为处理。
@@ -6112,6 +6113,7 @@ def dump_config(cfg, path):
     return {
         "path": path,
         "conf_dir": plugin_conf_dir(path),
+        "db_path": cfg.db_path,
         "globals": globals_,
         "plugins": plugins,
         "errors": list(cfg.validate()),
@@ -6778,6 +6780,167 @@ def _table_columns(conn, table):
         return frozenset(r[1] for r in conn.execute("PRAGMA table_info(%s)" % table))
     except sqlite3.Error:
         return frozenset()
+
+
+def make_job_ssl_context(cert_path, key_path):
+    """按给定证书/私钥建一份服务端 TLS 上下文。
+
+    启动与热重载共用这一处：两处各写一遍的话，启动时的 TLS 下限与重载时
+      可能漂开，而症状是"重载之后新连接用的协议版本与启动时不同"。
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert_path, key_path)
+    return ctx
+
+
+def tls_cert_not_after(path):
+    """证书的 notAfter（epoch 秒）；读不到或解析不了返回 None。"""
+    try:
+        info = ssl._ssl._test_decode_cert(path)
+        return calendar.timegm(time.strptime(
+            info["notAfter"], "%b %d %H:%M:%S %Y %Z"))
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def tls_ca_cert_count(path):
+    """CA 文件里有几份 PEM 证书；读不到返回 None。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    return text.count("-----BEGIN CERTIFICATE-----")
+
+
+def tls_ca_base(ca_path):
+    """CA 文件去掉 .crt 之后的基名；待轮换文件按它命名。"""
+    return ca_path[:-4] if ca_path.endswith(".crt") else ca_path
+
+
+def tls_txn_dir(ca_path):
+    """多文件证书轮换的持久化事务目录；与 CA 文件同目录。"""
+    return tls_ca_base(ca_path) + ".txn"
+
+
+TLS_EXPIRY_WARN_DAYS = 30
+
+
+def verify_job_tls_chain(cert_path, key_path, ca_path):
+    """内存里做一次 TLS 握手，验证服务端证书由站点 CA 信任。返回问题串或 None。"""
+    try:
+        sctx = make_job_ssl_context(cert_path, key_path)
+        cctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        cctx.check_hostname = False
+        cctx.verify_mode = ssl.CERT_REQUIRED
+        cctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        cctx.load_verify_locations(cafile=ca_path)
+    except (OSError, ssl.SSLError) as e:
+        return "证书或私钥加载失败：%s" % e
+    in_c, out_c = ssl.MemoryBIO(), ssl.MemoryBIO()
+    in_s, out_s = ssl.MemoryBIO(), ssl.MemoryBIO()
+    try:
+        client = cctx.wrap_bio(in_c, out_c, server_side=False)
+        server = sctx.wrap_bio(in_s, out_s, server_side=True)
+    except ssl.SSLError as e:
+        return "TLS 握手校验初始化失败：%s" % e
+    c_done = s_done = False
+    for _ in range(100):
+        progressed = False
+        if not c_done:
+            try:
+                client.do_handshake()
+                c_done = True
+                progressed = True
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLCertVerificationError as e:
+                return "控制证书不被站点 CA 信任：%s" % e
+            except ssl.SSLError as e:
+                return "TLS 握手校验失败：%s" % e
+        data = out_c.read()
+        if data:
+            in_s.write(data)
+            progressed = True
+        if not s_done:
+            try:
+                server.do_handshake()
+                s_done = True
+                progressed = True
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLError as e:
+                return "TLS 握手校验失败：%s" % e
+        data = out_s.read()
+        if data:
+            in_c.write(data)
+            progressed = True
+        if c_done and s_done:
+            return None
+        if not progressed:
+            return "TLS 握手校验没有进展"
+    return "TLS 握手校验超时"
+
+
+def tls_expiry_warning(cfg, now=None):
+    """证书临近过期或已过期时的提示串；没到阈值返回 None。"""
+    na = tls_cert_not_after(cfg.job_tls_cert)
+    if na is None:
+        return None
+    left = na - (now_ts() if now is None else int(now))
+    if left <= 0:
+        return "控制证书已过期：%s（执行 sudo slurmate service rotate-cert）" % (
+            cfg.job_tls_cert)
+    if left <= TLS_EXPIRY_WARN_DAYS * 86400:
+        return ("控制证书将在 %d 天后过期：%s（执行 sudo slurmate service "
+                "rotate-cert）" % (max(0, left // 86400), cfg.job_tls_cert))
+    return None
+
+
+def job_tls_problems(cfg):
+    """控制连接证书的硬错误。空列表 = 证书、私钥、CA 都合法且相互匹配。"""
+    problems = []
+    cert, key, ca = cfg.job_tls_cert, cfg.job_tls_key, cfg.job_tls_ca
+    for path, what in ((cert, "控制证书"), (key, "控制证书私钥"),
+                       (ca, "站点 CA")):
+        if not os.path.isfile(path):
+            problems.append("%s不存在或不可读：%s" % (what, path))
+    if problems:
+        return problems
+    txn = tls_txn_dir(ca)
+    if os.path.isdir(txn):
+        problems.append("控制证书轮换事务未完成：%s（执行 sudo slurmate "
+                        "service recover-tls）" % txn)
+    na = tls_cert_not_after(cert)
+    if na is None:
+        problems.append("无法读取控制证书有效期：%s" % cert)
+    elif na <= now_ts():
+        problems.append("控制证书已过期：%s（有效期至 %s）"
+                        % (cert, time.strftime("%Y-%m-%d %H:%M:%S",
+                                               time.localtime(na))))
+    if tls_ca_cert_count(ca) is None or tls_ca_cert_count(ca) == 0:
+        problems.append("站点 CA 文件不含证书：%s" % ca)
+    else:
+        why = verify_job_tls_chain(cert, key, ca)
+        if why:
+            problems.append("控制连接 TLS 校验失败：%s" % why)
+    return problems
+
+
+def tls_state_digest(cfg):
+    """证书、CA 内容与待轮换标记的摘要，用于热重载审计是否真的换了证书。"""
+    h = hashlib.sha256()
+    for path in (cfg.job_tls_cert, cfg.job_tls_ca):
+        try:
+            with open(path, "rb") as f:
+                h.update(f.read())
+        except OSError:
+            h.update(b"<missing>")
+        h.update(b"\x00")
+    if os.path.exists(tls_ca_base(cfg.job_tls_ca) + ".next.since"):
+        h.update(b"pending")
+    return h.hexdigest()
 
 
 def _backup_db(conn, path, target_version):
@@ -9268,6 +9431,7 @@ class Sessiond(object):
         self.listener = None
         self.job_listener = None
         self.job_ssl_context = None
+        self.tls_digest = tls_state_digest(cfg)
         self.job_conn_by_session = {}
         self.audit_fp = None
         self.port_cursor = cfg.port_start
@@ -9420,6 +9584,11 @@ class Sessiond(object):
         #   —— 上界改判在装规则那一处（`Nft.add_session_rule()`）。下一个
         #   "只有问 Slurm 才知道"的判据出现时，这里要重新长出那个函数来。
         errs = self.cfg.validate()
+        try:
+            errs = list(errs) + job_tls_problems(self.cfg)
+        except Exception as e:                               # noqa: BLE001
+            log.exception("检查控制连接证书时异常")
+            errs = list(errs) + ["控制连接证书检查失败：%s" % e]
         for e in errs:
             log.error("拒绝启动：%s", e)
         if errs:
@@ -9486,9 +9655,8 @@ class Sessiond(object):
     def setup_job_listener(self):
         """建立作业控制连接的 TLS 监听。证书缺失或监听失败时拒绝启动。"""
         try:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(self.cfg.job_tls_cert, self.cfg.job_tls_key)
+            ctx = make_job_ssl_context(self.cfg.job_tls_cert,
+                                       self.cfg.job_tls_key)
             self.job_ssl_context = ctx
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -9692,7 +9860,18 @@ class Sessiond(object):
                                "cold_keys": list(cold)}
 
         notes = changed_notice_keys(self.cfg, new)
-        self._adopt_config(new)
+        # 证书路径没变、文件内容换了也要重新加载（轮换命令就是这条路）。
+        #   只有真正起过监听（job_ssl_context 非空）才加载：直接构造的用例
+        #   没有监听，也不该因为它没准备证书文件而被拒。
+        ctx = None
+        if self.job_ssl_context is not None:
+            try:
+                ctx = make_job_ssl_context(new.job_tls_cert, new.job_tls_key)
+            except (OSError, ssl.SSLError) as e:
+                log.error("热重载失败：控制连接证书加载失败（旧证书继续服务）：%s", e)
+                return False, [], {"error": "控制连接证书加载失败：%s" % e,
+                                   "cold_keys": []}
+        self._adopt_config(new, job_ssl_context=ctx)
         return True, notes, {"error": None, "cold_keys": []}
 
     def _config_holders(self):
@@ -9706,13 +9885,17 @@ class Sessiond(object):
         return ([v for v in vars(self).values() if hasattr(v, "cfg")]
                 + list(self.conns()) + list(self.job_conns()))
 
-    def _adopt_config(self, new):
+    def _adopt_config(self, new, job_ssl_context=None):
         """把新配置装上去。只在全过之后调（见 `reload_config`）。
 
         配置对象是按引用传给各个部件的（构造时 `self.cfg = cfg`），所以
           只换 `Sessiond.cfg` 的话，别处会继续拿着旧的那一份。
+        `job_ssl_context` 非空时同步换掉控制连接的 TLS 上下文：已经建立的
+          连接各自拿着旧的 SSLObject 继续跑，只有之后的新握手用新的。
         """
         old = self.cfg
+        if job_ssl_context is not None:
+            self.job_ssl_context = job_ssl_context
         self.cfg = new
         for obj in self._config_holders():
             obj.cfg = new
@@ -9740,6 +9923,7 @@ class Sessiond(object):
 
     def _do_reload(self):
         """主循环顶部真正做一次重载：跑 `reload_config()`，结果进日志与审计。"""
+        _tls_before = self.tls_digest
         ok, notes, info = self.reload_config()
         self.last_reload = {
             "seq": self.last_reload.get("seq", 0) + 1,
@@ -9763,6 +9947,16 @@ class Sessiond(object):
             self.announce_config_state()
         self.audit("config_reload" if ok else "config_reload_rejected",
                    notes=list(notes))
+        if ok:
+            self.tls_digest = tls_state_digest(self.cfg)
+            if _tls_before != self.tls_digest:
+                self.audit("tls_reloaded", old=_tls_before[:16],
+                           new=self.tls_digest[:16],
+                           cert_not_after=tls_cert_not_after(
+                               self.cfg.job_tls_cert),
+                           ca_count=tls_ca_cert_count(self.cfg.job_tls_ca),
+                           ca_rotation_pending=os.path.exists(
+                               tls_ca_base(self.cfg.job_tls_ca) + ".next.since"))
         return ok
 
     def _on_signal(self, signum, _frame):
@@ -12159,6 +12353,12 @@ class Sessiond(object):
             },
             "port_range": [self.cfg.port_start, self.cfg.port_end],
             "nft_table": self.nft.session_rules() is not None,
+            "tls": {
+                "cert_not_after": tls_cert_not_after(self.cfg.job_tls_cert),
+                "ca_count": tls_ca_cert_count(self.cfg.job_tls_ca),
+                "ca_rotation_pending": os.path.exists(
+                    tls_ca_base(self.cfg.job_tls_ca) + ".next.since"),
+            },
             "draining": {
                 "until": int(self.drain_until) if now < self.drain_until else 0,
             },
@@ -13185,7 +13385,8 @@ class Sessiond(object):
           与 `op_takeover`（用户点「接管」）。心跳从不认领 —— 2026-10-20 起
           这一条由用户拍板：接管必须是用户的动作，不能是"连上站点、发了一拍心跳"
           的副作用。代价说清：看护者空着时，界面会一直说「没人接管」，
-          哪怕本机正在替它续命；要当家就得点一下「接管」。
+          要当家并开始保活就得点一下「接管」。客户端也不会为没接着的会话发心跳：
+          作业只由看护者保活。
 
         最后一行是承重的，别把它「收严」成"keeper 不是我就不算"。
           没报身份的连接有两类，而两类都必须能续命：
@@ -13863,6 +14064,12 @@ def main():
                     help="前台运行（systemd 下用，日志直接进 journal）")
     ap.add_argument("--check", action="store_true",
                     help="只做配置校验与连通性自检，不启动")
+    ap.add_argument("--no-tls-check", action="store_true",
+                    help="配合 --check：本次跳过控制证书检查"
+                         "（安装器在生成/轮换证书之前用它做预检）")
+    ap.add_argument("--check-tls", action="store_true",
+                    help="只检查控制连接证书、私钥与站点 CA 是否齐全、"
+                         "匹配且未过期（安装器用它判断是否需要轮换）")
     ap.add_argument("--dump-config", action="store_true",
                     help="把站点与每个插件的配置摊成 JSON 输出，然后退出。"
                          "只读：不写文件、不连 Slurm、不启动。"
@@ -14167,8 +14374,34 @@ def main():
         log.error("读取配置失败 %s: %s", args.config, e)
         return 1
 
+    if args.check_tls:
+        try:
+            probs = job_tls_problems(cfg)
+        except Exception as e:                               # noqa: BLE001
+            probs = ["控制连接证书检查失败：%s" % e]
+        for _p in probs:
+            print("配置错误: %s" % _p)
+        _cna = tls_cert_not_after(cfg.job_tls_cert)
+        if _cna is None:
+            print("  控制证书      : 【读取失败或尚未生成】%s"
+                  % cfg.job_tls_cert)
+        else:
+            _left = _cna - now_ts()
+            print("  控制证书      : 有效期至 %s（剩余 %d 天）"
+                  % (time.strftime("%Y-%m-%d %H:%M:%S",
+                                   time.localtime(_cna)), _left // 86400))
+            _tw = tls_expiry_warning(cfg)
+            if _tw:
+                print("  %s" % _tw)
+        return 1 if probs else 0
+
     # 判据只有一处（`Config.validate()`），与 `start()`、热重载是同一个函数。
     errors = list(cfg.validate())
+    if args.check and os.geteuid() == 0 and not args.no_tls_check:
+        try:
+            errors.extend(job_tls_problems(cfg))
+        except Exception as e:                               # noqa: BLE001
+            errors.append("控制连接证书检查失败：%s" % e)
 
     # `--check` 的退出码分两档：2 = 这台机器缺东西，
     #   1 = 这份配置写错了。判据与整段理由写在 `machine_selfcheck()` 上面，
@@ -14207,6 +14440,20 @@ def main():
             print("  提示: %s" % _w)
         print("  控制连接      : %s:%d（TLS）"
               % (cfg.job_listener_bind, cfg.job_listener_port))
+        _cna = tls_cert_not_after(cfg.job_tls_cert)
+        if _cna is None:
+            if args.no_tls_check:
+                print("  控制证书      : 尚未生成或读取失败（本次跳过证书检查）")
+            else:
+                print("  控制证书      : 【读取失败】%s" % cfg.job_tls_cert)
+        else:
+            _left = _cna - now_ts()
+            print("  控制证书      : 有效期至 %s（剩余 %d 天）"
+                  % (time.strftime("%Y-%m-%d %H:%M:%S",
+                                   time.localtime(_cna)), _left // 86400))
+            _tw = tls_expiry_warning(cfg)
+            if _tw:
+                print("  %s" % _tw)
         print("  socket        : %s" % cfg.socket_path)
         print("  数据库        : %s" % cfg.db_path)
         print("  作业脚本目录  : %s" % cfg.jobs_dir)
