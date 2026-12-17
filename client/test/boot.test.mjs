@@ -5562,9 +5562,6 @@ async function openUpTo(idx, n) {
     if (rec.controller) await rec.controller.abandon();
   }
   idx._test.getSessions().clear();
-  // 上一条用例留下的空手计时器要撤掉：这一条可能把周期调到毫秒级，而
-  //   `armEmptyHands` 见到已有计时器会直接返回（见它的实现）。
-  idx._test.disarmEmptyHands();
   // 【临时离开】会把页面留在窗口里（见 index.js 的 `keptSurfaces`）。用例结束时
   //   没接回去的那些会留到下一轮，而下一轮的 `theView(w)` 会拿到上一条用例的
   //   页面 —— 红在一个与它无关的地方。
@@ -9179,20 +9176,54 @@ test('被接管之后：这一端的插件页面藏起来，不能再操作', as
   cleanupSiteState(idx);
 });
 
-test('空手连接超时断开：手里没有控制权，到点就拆连接', async (t) => {
+test('连上站点不替没有看护者的会话续命：不接回，也不发心跳', async (t) => {
   t.after(() => { Module._load = origLoad; });
   const idx = require('../src/main/index.js');
   const b = await openUpTo(idx, 1);
-  idx._test.setEmptyHandsMs(300);
-  t.after(() => idx._test.setEmptyHandsMs(10 * 60 * 1000));
   await connectDemo(idx);
-  assert.equal(b.connected, true);
 
-  // 站点上没有一条本机看护的会话：这算「空手」。到点要断开，
-  //   否则客户端可以一直开着替没有主人的作业续命（用户 2026-10-20 补的一条）。
-  await waitUntil(() => !b.connected, '到点之后连接被拆掉', 5000);
-  assert.match(noticesOf().map((n) => n.text).join('\n'),
-    /没有一条会话由本机看护/, '断开要说清原因');
+  const a = await appStart(null, 'web-demo');
+  assert.equal(a.ok, true, `提交失败：${JSON.stringify(a)}`);
+  const ctl = idx._test.sessionAt(a.slot).controller;
+  await waitUntil(() => ctl.state === 'running', '会话跑起来', 20000);
+  await ctl.heartbeatNow();
+  const sid = onlyFake(b).session_id;
+
+  // 临时离开：本机记录清掉，作业还在集群上跑，看护者仍指向本机。
+  const lv = await invoke('app:leave');
+  assert.equal(lv.ok, true, `临时离开失败：${JSON.stringify(lv)}`);
+  assert.equal(idx._test.getSessions().size, 0, '前提：离开之后本机一条记录都不留');
+
+  // 把这一条变成「没有看护者」：真集群上那是 CLI 提交的会话（keeper 为 NULL），
+  //   作业的倒计时正在跑。本机连上站点不能替它续命。
+  await invoke('app:debug', 'foreign-keeper', '');
+  const hbBefore = onlyFake(b).last_hb_at;
+
+  let beats = 0;
+  const realRpc = b.rpc.bind(b);
+  b.rpc = async (req) => {
+    if (req && req.op === 'heartbeat' && req.session_id === sid) beats += 1;
+    return realRpc(req);
+  };
+  t.after(() => { b.rpc = realRpc; });
+
+  const before = noticesOf().length;
+  const conn = await testConn();
+  const rc = await invoke('app:connect', { connectionId: conn.id });
+  assert.equal(rc.ok, true, `重连失败：${JSON.stringify(rc)}`);
+  await waitUntil(() => noticesOf().slice(before).some((n) => /没有接回来/.test(n.text || '')),
+    '要说出那条会话没有接回来', 20000);
+  // 旧实现会在连上那一刻立刻补一拍心跳；多等几百毫秒，让那一拍有地方落。
+  await new Promise((r) => setTimeout(r, 500));
+
+  assert.equal(idx._test.getSessions().size, 0, '看护者不是本机，不接回');
+  assert.equal(beats, 0, '连上站点不替没有看护者的会话发心跳');
+  assert.equal(onlyFake(b).last_hb_at, hbBefore,
+    '心跳时刻不能被这个客户端往前推 —— 作业只由看护者保活');
+  const said = noticesOf().slice(before).map((n) => n.text).join('\n');
+  assert.match(said, /没有看护者/, `要说清它为什么没有接回：${said}`);
+  assert.match(said, /不为它们续命/, `要说明本机不替它保活：${said}`);
+  assert.equal(/替它保活|替它们保活/.test(said), false, '不能再出现替它保活这句假话');
 
   await openUpTo(idx, 1);
   cleanupSiteState(idx);
@@ -9211,8 +9242,8 @@ test('站点上没有 Slurmate：忘掉会话、藏起页面、回连接屏', as
   const w = idx._test.getWindow();
   await waitUntil(() => w.hasSurface(a.slot), '前置：页面已经建出来', 10000);
 
-  // 这条通道整份文件共用一条数组：上一条用例（空手超时断开）也往这里推过一份。
-  //   所以「有没有收到」必须比基线，`length > 0` 会被上一条留下的记录直接满足 ——
+  // 这条通道整份文件共用一条数组：前面的用例也可能往这里推过一份。
+  //   所以「有没有收到」必须比基线，`length > 0` 会被旧记录直接满足 ——
   //   断言于是读到别人的理由，而这一次的收尾还在路上（`handleSiteGone` 先关页面，
   //   再 `await backend.close()`，最后才回连接屏）。
   const closedOf = () => calls.windows[0].webContents.handlers['send:ui:siteClosed'] || [];
@@ -9267,7 +9298,7 @@ test('接管时引用表里那一格不在了：照样接得回来，而且要�
 
   const rc = await invoke('app:connect', { connectionId: conn.id });
   assert.equal(rc.ok, true, `重连失败：${JSON.stringify(rc)}`);
-  assert.equal(idx._test.getSessions().size, 0, '前提：重连只保活，不接回');
+  assert.equal(idx._test.getSessions().size, 0, '前提：重连不接回没在看护的会话');
 
   const before = noticesOf().length;
   const tk = await invoke('app:takeover', { sessionId: sid });

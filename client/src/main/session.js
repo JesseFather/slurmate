@@ -1995,8 +1995,6 @@ function withTimeout(promise, ms) {
   });
 }
 
-// `HEARTBEAT_MS` 导出给 index.js 的保活定时器：那条路发的也是 heartbeat，
-//   两条节奏必须一致 —— 各写一个数字的话，一处改了另一处会静默地不同。
-module.exports = { SessionController, State, STATUS_MS, HEARTBEAT_MS, QUEUED_POLL_MS,
+module.exports = { SessionController, State, STATUS_MS, QUEUED_POLL_MS,
   SUBMIT_TIMEOUT_MS, SERVER_LIVE_STATES, SERVER_FINISHED_STATES, PUSH_STALE_MS,
   PUSH_ABSENT_KEYS };

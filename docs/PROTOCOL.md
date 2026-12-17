@@ -15,12 +15,12 @@
 
 ## 〇、协议版本
 
-当前版本：v0.41。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
+当前版本：v0.42。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
 三件东西，是一件的三个落点。四处声明由 `.github/workflows/checks.yml` 断言。
 
-`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.41`，而
+`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.42`，而
 `client/package.json` 与 `client/package-lock.json` 的 `version` 是三段
-（`0.41.0`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
+（`0.42.0-rc1`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
 它，两段会被当场拒掉（`Invalid version`）。协议版本 = 包版本的前两段，断言比的
 就是这四处的前两段。
 
@@ -1552,8 +1552,11 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 看护者）与 `takeover`（用户点「接管」）。这一条是 2026-10-20 定的：接管必须是
 用户的动作，不能是"连上站点、顺手发了一拍心跳"的副作用。
 
-代价说清：看护者为空时，界面会一直说「没人接管」，哪怕有客户端正在替它续命。
-要当家就得点一次「接管」。
+看护者为空时没人保活，会话按自己的倒计时被回收；要当家并开始保活得点一次「接管」。
+
+客户端只为本机看着的会话发心跳：连上站点时看护者不是本机的会话既不接回，也不替它
+续命。服务端仍接受没报身份的心跳（CLI 与 exec 退路），也接受报了身份而看护者为空
+的心跳。
 
 身份取自连接，不取自请求体：一条连接只在常驻通道上认一次身份
 （`register_client`），而 `slurmate rpc` 那条一次性的 exec 路永远不带它
