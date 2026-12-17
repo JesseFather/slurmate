@@ -1008,8 +1008,8 @@ def cmd_service_rotate_ca(args):
                           "service recover-tls）" % e)
         print("已准备新站点 CA：%s" % paths["next_cert"])
         print("  新提交的作业将同时信任旧 CA 与新 CA；服务器证书仍由旧 CA 签发。")
-        print("  过渡期前开始的会话全部结束后，执行："
-              "sudo slurmate service rotate-ca finalize")
+        print("  过渡期前开始的会话全部结束后，下一次安装或修复会自动切换；")
+        print("  也可手动执行：sudo slurmate service rotate-ca finalize")
         return EXIT_OK
     # finalize
     if not all(os.path.isfile(p) for p in
@@ -1036,6 +1036,9 @@ def cmd_service_rotate_ca(args):
                   file=sys.stderr)
         if len(old) > 20:
             print("  （其余 %d 条省略）" % (len(old) - 20), file=sys.stderr)
+        if getattr(args, "if_ready", False):
+            print("保持待轮换；这些会话结束后下次部署会自动切换。")
+            return EXIT_OK
         return _error("等它们结束或取消后再执行 finalize。")
     tmp = tempfile.mkdtemp(prefix=".slurmate-rotate-ca-fin-")
     try:
@@ -3064,6 +3067,10 @@ def build_parser():
                          help="只打结论行与错误")
         _sp.add_argument("--dry-run", action="store_true",
                          help="说清将要做什么，不改证书也不动服务")
+        if _act == "finalize":
+            _sp.add_argument("--if-ready", action="store_true",
+                             help="还有过渡期前会话时保持待轮换并返回 0"
+                                  "（安装器自动推进用）")
         _sp.set_defaults(func=cmd_service_rotate_ca)
 
     # `admin` 是第三个管理动词组（要 root），与 `plugin`、`service` 同一条

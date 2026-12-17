@@ -72,8 +72,10 @@ finalize` 用新 CA 重签服务器证书、把信任包换成新 CA 并热重�
 核对会话，支持停机离线收尾。
 
 安装器部署时检查已有证书；服务器证书缺失、不匹配或过期时自动用当前 CA 重签，
-并支持 `--rotate-cert`、`--rotate-ca-prepare`、`--rotate-ca-finalize` 显式
-执行轮换。多文件替换先落持久化事务记录 `<ca 基名>.txn`，中断后由
+`--rotate-cert` 可强制重签。每次安装或修复自动推进一步站点 CA 轮换：没有待
+轮换时执行 `prepare`，有待轮换时执行等价的 `finalize`；仍有过渡期前开始的
+会话时保持待轮换并提示。0.42 安装后自动开始，旧会话结束后下一次部署自动完成
+切换。多文件替换先落持久化事务记录 `<ca 基名>.txn`，中断后由
 `slurmate service recover-tls` 与 systemd 启动前恢复自动收尾：新文件组完整则
 保留并清理，否则恢复整组旧文件。守护进程新增 `--check-tls` 与
 `--check --no-tls-check` 供安装器校验证书；未收尾事务在 `--check` 中是配置错误。
@@ -83,7 +85,7 @@ finalize` 用新 CA 重签服务器证书、把信任包换成新 CA 并热重�
 `rotate-ca` 两阶段（经真守护进程 `admin_sessions` 与离线只读数据库回落的双向
 会话核对）、证书过期/不匹配/缺失的检查与 `--check` 退出码、`service status`
 与 `tls_reloaded` 审计、持久化轮换事务的半写回滚与写完后前滚恢复、
-`service recover-tls`、`--check-tls` 与安装器轮换入口。
+`service recover-tls`、`--check-tls` 与安装器自动推进 CA 轮换阶段。
 
 ## [0.41] — 2026-12-16
 

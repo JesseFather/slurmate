@@ -68,8 +68,8 @@
 #    sudo bash install-base.sh --dry-run           # 演练，不做任何改动
 #    sudo bash install-base.sh --no-restart        # 装完不重启服务（演练/脚本用）
 #    sudo bash install-base.sh --rotate-cert       # 部署时重签服务器证书
-#    sudo bash install-base.sh --rotate-ca-prepare # 部署时准备新站点 CA
-#    sudo bash install-base.sh --rotate-ca-finalize # 部署时切换到新站点 CA
+#  每次安装或修复自动推进一步站点 CA 轮换：没有待轮换就 prepare，有待轮换
+#  且过渡期前开始的会话已结束就 finalize；还有这类会话时保持待轮换并提示。
 #    sudo bash install-base.sh --uninstall --purge-state
 #    sudo bash install-base.sh --uninstall --force  # 会话停不干净时仍继续
 #    sudo bash install-base.sh --rollback <目录>   # 收尾一次没有走完的部署
@@ -157,8 +157,6 @@ PURGE=0
 FORCE=0
 NORESTART=0
 ROTATE_CERT=0
-ROTATE_CA_PREPARE=0
-ROTATE_CA_FINALIZE=0
 ROLLBACK_FROM=""
 
 while [[ $# -gt 0 ]]; do
@@ -171,8 +169,6 @@ while [[ $# -gt 0 ]]; do
         --dry-run)           DRYRUN=1 ;;
         --no-restart)        NORESTART=1 ;;
         --rotate-cert)       ROTATE_CERT=1 ;;
-        --rotate-ca-prepare) ROTATE_CA_PREPARE=1 ;;
-        --rotate-ca-finalize) ROTATE_CA_FINALIZE=1 ;;
         # 只有卸载读它：会话停不干净时仍然继续。
         --force)             FORCE=1 ;;
         --purge-state)       PURGE=1 ;;
@@ -233,14 +229,10 @@ die()   {
 }
 run()   { if [[ "$DRYRUN" -eq 1 ]]; then echo "  [演练] $*"; else "$@"; fi; }
 
-_rot_n=$((ROTATE_CERT + ROTATE_CA_PREPARE + ROTATE_CA_FINALIZE))
-if (( _rot_n > 1 )); then
-    die "一次只能给一个 --rotate-cert / --rotate-ca-prepare / --rotate-ca-finalize。"
-fi
-if (( _rot_n > 0 )); then
+if (( ROTATE_CERT > 0 )); then
     case "$MODE" in
         install|repair) ;;
-        *) die "证书轮换开关只能用于安装或修复（--check / --doctor / 卸载不轮换证书）。" ;;
+        *) die "--rotate-cert 只能用于安装或修复（--check / --doctor / 卸载不轮换证书）。" ;;
     esac
 fi
 
@@ -1978,22 +1970,27 @@ _tls_rotate() {
 }
 
 ensure_job_tls() {
-    local host short san csr extf ep h ipre old_umask out rc
-    local any=0 have_ca=0 have_leaf=0 leaf_rotated=0
+    local host short san csr extf ep h ipre old_umask out rc tls_base
+    local any=0 have_ca=0 have_leaf=0 leaf_rotated=0 pending=0
     local -a hosts=()
     local -a tls_all=("$TLS_CERT" "$TLS_KEY" "$TLS_CA" "$TLS_CA_KEY" \
         "${TLS_CA%.crt}.next.crt" "${TLS_CA%.crt}.next.key" \
         "${TLS_CA%.crt}.next.since")
+    tls_base="${TLS_CA%.crt}"
 
     for h in "$TLS_CERT" "$TLS_KEY" "$TLS_CA" "$TLS_CA_KEY"; do
         [[ -e "$h" ]] && any=1
     done
     [[ -s "$TLS_CERT" && -s "$TLS_KEY" ]] && have_leaf=1
     [[ -s "$TLS_CA" && -s "$TLS_CA_KEY" ]] && have_ca=1
+    if [[ -f "${tls_base}.next.crt" && -f "${tls_base}.next.key" \
+          && -f "${tls_base}.next.since" ]]; then
+        pending=1
+    fi
 
     if [[ $any -eq 0 ]]; then
         if [[ "$DRYRUN" -eq 1 ]]; then
-            echo "  [演练] 在 ${TLS_DIR} 生成本站点私有 CA 与服务器证书"
+            echo "  [演练] 在 ${TLS_DIR} 生成本站点私有 CA 与服务器证书，随后自动开始站点 CA 轮换（prepare）"
             return 0
         fi
         if ! command -v openssl >/dev/null 2>&1; then
@@ -2070,10 +2067,11 @@ ensure_job_tls() {
             fi
             [[ $ROTATE_CERT -eq 1 && $have_leaf -eq 1 ]] \
                 && echo "  [演练] 重签服务器证书（--rotate-cert）"
-            [[ $ROTATE_CA_PREPARE -eq 1 ]] \
-                && echo "  [演练] 生成新站点 CA 并加入信任包（--rotate-ca-prepare）"
-            [[ $ROTATE_CA_FINALIZE -eq 1 ]] \
-                && echo "  [演练] 等旧会话结束后切换到新 CA（--rotate-ca-finalize）"
+            if [[ $pending -eq 1 ]]; then
+                echo "  [演练] 将尝试完成站点 CA 切换；仍有过渡期前会话时保持待轮换"
+            else
+                echo "  [演练] 将开始站点 CA 轮换（prepare）"
+            fi
             return 0
         fi
 
@@ -2115,17 +2113,21 @@ ensure_job_tls() {
         fi
     fi
 
-    if [[ $ROTATE_CA_PREPARE -eq 1 ]]; then
+    if [[ $pending -eq 1 ]]; then
+        if _tls_rotate rotate-ca finalize --if-ready; then
+            if [[ -f "${tls_base}.next.since" ]]; then
+                warn "站点 CA 仍待切换：过渡期前开始的会话还没有结束，保持待轮换；这些会话结束后下次部署会自动完成切换"
+            else
+                ok "站点 CA 轮换已自动完成（旧 CA 已移出信任包）"
+            fi
+        else
+            die "完成站点 CA 切换失败（见上）。"
+        fi
+    else
         if ! _tls_rotate rotate-ca prepare; then
             die "准备新站点 CA 失败（见上）。"
         fi
-        ok "已准备新站点 CA（见上）"
-    fi
-    if [[ $ROTATE_CA_FINALIZE -eq 1 ]]; then
-        if ! _tls_rotate rotate-ca finalize; then
-            die "切换站点 CA 失败（见上）。"
-        fi
-        ok "已切换到新站点 CA"
+        ok "站点 CA 轮换已自动开始（新 CA 已加入信任包）"
     fi
 }
 ensure_job_tls

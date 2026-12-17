@@ -1030,8 +1030,11 @@ socket/状态/数据库路径的改动要 `service restart`；代码常量与 sy
 守护进程状态里给出。
 
 安装器部署时检查已有证书；服务器证书缺失、不匹配或过期时自动用当前 CA 重签。
-安装或修复时可带 `--rotate-cert`、`--rotate-ca-prepare`、
-`--rotate-ca-finalize` 显式执行轮换。
+`--rotate-cert` 可在安装或修复时强制重签。
+
+每次安装或修复会自动推进一步站点 CA 轮换：没有待轮换时执行 `prepare`；
+有待轮换时执行等价的 `finalize`。仍有过渡期前开始的会话时保持待轮换并提示，
+下次部署再试。
 
 多文件替换使用持久化事务记录 `/etc/slurmate/tls/job-service-ca.txn`。
 被强杀的现场由 `service recover-tls` 或 systemd 启动前的恢复步骤收尾。

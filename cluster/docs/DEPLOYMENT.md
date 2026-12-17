@@ -252,8 +252,12 @@ TLS 连回来申请服务端口。防火墙要放通计算节点到登录节点�
 一并删除。
 
 已有证书在安装或修复时会被校验；服务器证书缺失、不匹配或过期时安装器自动用
-当前 CA 重签。也可用 `--rotate-cert`、`--rotate-ca-prepare`、
-`--rotate-ca-finalize` 在部署时显式执行对应轮换。
+当前 CA 重签。`--rotate-cert` 可强制重签。
+
+每次安装或修复会自动推进一步站点 CA 轮换：没有待轮换时执行 `prepare`；
+有待轮换时执行等价的 `finalize`。仍有过渡期前开始的会话时保持待轮换并提示。
+
+因此 0.42 安装后自动开始，旧会话结束后下一次部署（例如 0.43）自动完成切换。
 
 证书轮换的持久化事务记录是 `/etc/slurmate/tls/job-service-ca.txn`。
 中断后由 `slurmate service recover-tls` 或下次服务启动自动收尾。

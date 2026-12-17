@@ -16169,9 +16169,11 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                 dry_run = False
                 ca_action = ""
 
-            def _call40(fn, act=""):
+            def _call40(fn, act="", if_ready=None):
                 a = _RArgs40()
                 a.ca_action = act
+                if if_ready is not None:
+                    a.if_ready = if_ready
                 _o, _e = sys.stdout, sys.stderr
                 sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
                 try:
@@ -16262,6 +16264,17 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
                   and mod.tls_ca_cert_count(_ca40) == 2
                   and os.path.isfile(_nxt_crt40),
                   "rc=%r err=%s" % (_rc_fn40, _e_fn40[:240]))
+            _rc_fni40, _o_fni40, _e_fni40 = _call40(
+                _cli40.cmd_service_rotate_ca, "finalize", if_ready=True)
+            check("rotate-ca finalize --if-ready：旧会话未结束时返回 0 并保持待轮换",
+                  _rc_fni40 == 0
+                  and "保持待轮换" in _o_fni40
+                  and "还有 1 条" in _e_fni40
+                  and open(_srv40, "rb").read() == _pre_srv_bytes40
+                  and mod.tls_ca_cert_count(_ca40) == 2
+                  and os.path.isfile(_nxt_since40),
+                  "rc=%r out=%r err=%s"
+                  % (_rc_fni40, _o_fni40[:120], _e_fni40[:200]))
 
             # 守护进程不可达时回落到只读数据库核对（离线 finalize 用）
             def _offline40(op, timeout=2.0):
@@ -16561,14 +16574,28 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
             _unit_src40 = open(os.path.join(HERE,
                                             "slurmate-sessiond.service"),
                                encoding="utf-8").read()
-            check("安装器检查已有证书并带轮换入口与中断恢复",
+            check("安装器检查已有证书并自动推进 CA 轮换与中断恢复",
                   all(x in _ib_src40 for x in (
-                      "--check-tls", "--rotate-cert", "--rotate-ca-prepare",
-                      "--rotate-ca-finalize", "service recover-tls",
-                      "_tls_rotate rotate-cert", "--no-tls-check")))
+                      "--check-tls", "--rotate-cert", "rotate-ca prepare",
+                      "rotate-ca finalize --if-ready",
+                      "站点 CA 轮换已自动开始", "站点 CA 仍待切换",
+                      "service recover-tls", "_tls_rotate rotate-cert",
+                      "--no-tls-check"))
+                  and "--rotate-ca-prepare" not in _ib_src40
+                  and "--rotate-ca-finalize" not in _ib_src40)
             check("systemd 单元启动前用不受沙箱限制的 recover-tls 收尾证书事务",
                   "ExecStartPre=+/usr/local/bin/slurmate service recover-tls"
                   in _unit_src40)
+            _p_ifr40 = subprocess.run(
+                [sys.executable, os.path.join(HERE, "slurmate"), "service",
+                 "rotate-ca", "finalize", "--if-ready", "--dry-run"],
+                capture_output=True, text=True)
+            check("命令行接受 rotate-ca finalize --if-ready",
+                  _p_ifr40.returncode == 0
+                  and "先核对过渡期前开始的会话" in _p_ifr40.stdout,
+                  "rc=%r out=%r err=%r"
+                  % (_p_ifr40.returncode, _p_ifr40.stdout[:120],
+                     _p_ifr40.stderr[:120]))
 
             _cli40.os.geteuid = _real_geteuid40
             _cli40.acquire_deploy_lock = _real_lock40
