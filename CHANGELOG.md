@@ -33,6 +33,49 @@
 - ★ **`0.y` 是内测期，整条版本规则不受约束**（架构还在动，每次更新都可能有重大变动）。
   **`1.0` 是"不承诺"与"承诺"的分界线**：到那一天要刻意摘掉那条例外。
 
+## [0.43] — 未发布
+
+> 协议版本是 **0.43**：`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着
+> `0.43`，`client/package.json` 与 `client/package-lock.json` 的 `version` 是
+> **`0.43.0-rc1`**。两个站点端文件另有 `RELEASE = "0.43-rc1"`。
+>
+> `0.43-rc1` 是这一版的第一个预览版：删除除数据库迁移外的旧架构。
+
+### Removed — 旧候选端口与旧会话文件登记路径
+
+删除了旧架构的整个路径：提交作业只发控制连接引导信息，作业模板缺引导信息时拒绝
+运行；控制器不再读取用户家目录里的会话文件（登记只走 TLS 控制连接）；旧插件的
+候选端口回退、旧会话端口全局避让、会话文件校验与读取失败诊断一并删除。
+`candidates_per_session` 配置键及其警告删除，写入它会被自检明确拒绝。
+
+数据库保持 schema v2，不升 v3；`legacy_candidates`、`file_inode`、`file_ctime` 等
+旧列留在表里但运行路径不再读写。启动预检读取版本 1 的 `candidates` 与版本 2 的
+这些旧列，发现仍有活跃旧格式会话时拒绝启动并逐条列出，等旧作业结束或取消后再
+继续升级。安装器沿用 0.42 的 CA 自动推进路径。
+
+**判据**：`cluster/test-sessiond-logic.py` 第 7 节（旧路径符号已删、旧格式会话
+预检拒绝与放行、旧配置键被拒、恢复会话不写旧列）、第 20 节（作业侧会话文件
+只剩作业记录）、第 22 节（作业模板走控制连接，缺引导信息拒绝运行）与第 39 节
+（版本 1 的库有活跃旧会话时拒绝迁移，终态后迁移成功）。文档
+[docs/SERVICE-PORT-PROTOCOL.md](docs/SERVICE-PORT-PROTOCOL.md)、
+[docs/CONTRACT.md](docs/CONTRACT.md)、
+[cluster/docs/CONFIGURATION.md](cluster/docs/CONFIGURATION.md) 与
+[cluster/docs/TROUBLESHOOTING.md](cluster/docs/TROUBLESHOOTING.md) 同步删除旧路径
+说明。
+
+### Fixed — 客户端测试假站点对齐控制连接
+
+假站点删除了候选端口流程：提交应答不再带 `candidates`；假后端起一条真的本机
+TLS 控制连接监听，按会话令牌与端口账本处理 `hello`、`port_need`、
+`port_acquire`、`port_result` 与 `session_register`，多服务端口槽位一并支持。
+替身宿主改为要求引导信息、启动控制连接辅助进程、按控制器分配的端口调用
+`start_<短名>`，凭据不再由假后端读取会话文件取得。资源、分区与排队仍由 JS 演。
+
+**判据**：`client/test/integration.mjs` 全链路用例（作业侧生成的口令经控制连接
+登记、端口来自控制器账本、日志与进程收尾）；`client/test/backend-fake.test.mjs`
+一条旧候选端口符号不存在、控制连接消息存在；`client/test/boot.test.mjs`
+作业侧失败与输出重定向两条。
+
 ## [0.42] — 2026-12-24
 
 > 协议版本是 **0.42**：`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着

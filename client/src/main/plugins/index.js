@@ -162,7 +162,7 @@ const CONTRIBUTES_KEYS = ['surface', 'login', 'ports', 'submitPubkey',
  * 一个插件的这一份数据最多占几个本地端口。
  *
  * 今天恰好是 1，而它不是一条产品判断 —— 框架只用得到第一个：一条会话只有一条
- *   隧道，而作业侧只报得到一个候选端口（`cluster/run.sbatch` 的 `SLURMATE_CANDIDATES`）。
+ *   数据空间隧道，而数据空间的本地端口上限仍是 1。
  *   所以 2 是一句框架做不到的话，判在装之前、报出原因（见下面 `ports` 那一段）。
  * 挪这个数不需要动盘上的形状：`config.json` 里 `spaces[].ports` 从第一天就是列表。
  */
@@ -815,8 +815,7 @@ function inspectDir(dir) {
   //   "你的界面要几个 origin"，而那是基座算得出来的 —— 见 `plugin-data.js`
   //   文件头那张"哪一格基座答得了吗"的表。
   //
-  // 上界今天恰好是 1，而这不是一条产品判断：一条会话只有一条隧道、作业侧
-  //   只报得到一个候选端口（`cluster/run.sbatch` 的 `SLURMATE_CANDIDATES`），所以
+  // 上界今天恰好是 1，而这不是一条产品判断：一条会话只有一条数据空间隧道，
   //   第二个端口框架兑现不了。清单要一个兑现不了的数，拒，而不是收下之后
   //   只兑现第一个 —— 后者正是这个仓库一路在删的「配了但不生效」，而它的症状是
   //   "插件以为自己在用第二个 origin"，没有任何东西会红。
@@ -827,7 +826,7 @@ function inspectDir(dir) {
         + `之间的整数（0 = 不要数据空间），现在是 ${JSON.stringify(mfc.ports)}`
         + (Number.isInteger(mfc.ports) && mfc.ports > MAX_PLUGIN_PORTS
           ? `：一个插件的数据最多占 ${MAX_PLUGIN_PORTS} 个本地端口`
-            + '（一条会话只有一条隧道，作业侧只报得到一个候选端口）'
+            + '（一条会话只有一条数据空间隧道）'
           : '') };
     }
   }

@@ -556,12 +556,12 @@
 
 | 类别 | 内容 |
 |---|---|
-| **硬断言**（缺一个作业当场死） | `SLURMATE_SESSION_ID`、`SLURMATE_CANDIDATES`、`SLURMATE_SERVICE_KIND`、`SLURMATE_AUTH_MODE` |
-| **带缺省** | `SLURMATE_PARTITION`、`SLURMATE_CPUS`、`SLURMATE_MEM`、`SLURMATE_GRES`、`SLURMATE_PORT_MIN`、`SLURMATE_PORT_MAX`、`SLURMATE_SESS_DIR`、`SLURMATE_LOG_DIR`、`SLURMATE_PASSWORD_BYTES`、`SLURMATE_SSH_PUBKEY` |
+| **硬断言**（缺一个作业当场死） | `SLURMATE_SESSION_ID`、`SLURMATE_SERVICE_KIND`、`SLURMATE_AUTH_MODE` |
+| **带缺省** | `SLURMATE_PARTITION`、`SLURMATE_CPUS`、`SLURMATE_MEM`、`SLURMATE_GRES`、`SLURMATE_JOB_START_TIMEOUT`、`SLURMATE_SESS_DIR`、`SLURMATE_LOG_DIR`、`SLURMATE_PASSWORD_BYTES`、`SLURMATE_SSH_PUBKEY` |
 | **插件专属，由插件的清单声明** | `site.bin.env` 那一个名字。它的值**必须**以 `SLURMATE_` 开头（等级 **稳定**，保证 **机器**） |
 
-`SLURMATE_CANDIDATES` 的分隔符是分号，不是逗号（`--export` 按逗号切）。
-**禁止**假设它是逗号分隔。
+每作业批处理脚本里另外注入一个不导出的 `SLURMATE_JOB_BOOTSTRAP`（控制连接
+引导信息），宿主缺少它时拒绝运行；它不是给插件读的变量。
 
 `SLURMATE_PARTITION` 是请求，不是结果：它可能是一列（逗号分隔）的候选，
 落到哪个由 Slurm 定；也可能是空串。实际那个分区在 `$SLURM_JOB_PARTITION` 里，
@@ -586,8 +586,8 @@
 | `write_atomic(dst, content)` | 写临时文件 + `mv -f`（NFSv4 RENAME 服务端原子） |
 | `write_session(state, ec)` | 写整个会话文件；插件的 `PLUGIN_SESSION_FIELDS` 在此展开 |
 
-宿主还定义了 `is_ipv4` / `write_jobhb` / `detect_node_ip` / `port_free` /
-`plugin_call` / `host_start_service` / `plugin_names` / `pick_port_and_start` /
+宿主还定义了 `is_ipv4` / `write_jobhb` / `detect_node_ip` /
+`plugin_call` / `host_start_service` / `plugin_names` /
 `cleanup` / `gen_password` —— 这些是宿主的内部实现。等级 **内部**：
 **禁止**依赖它们，虽然它们在同一个 shell 里够得着。
 
@@ -638,13 +638,13 @@
 precheck_<短名>                    ← ①  一次
   → 定 AUTH_MODE / 生成口令
   → 写 "starting"
+  → 控制连接：申请端口并探测
   → service_ports_<短名>           ← ②  取端口数（缺省 1）
-  → 新流程：逐槽位申请并探测后 start_<短名>(端口...)
-  → 旧流程：pick_port_and_start    ← ②  每个候选端口各调一次 start_<短名>
+  → 逐槽位申请并探测后 start_<短名>(端口...)
   → 写 "running" + 起心跳循环
   → wait "$SVC_PID"                ← 依赖插件写了 SVC_PID
   → cleanup(rc):
-       kill 心跳 → kill 日志管家 → kill SVC_PID → 写墓碑 → 清口令
+       kill 心跳 → kill 日志管家 → kill SVC_PID → 写状态记录 → 清口令
        → log "清理完成"
        → cleanup_<短名>            ← ③
        → 保留期与总量上限再看一眼
@@ -657,14 +657,13 @@ precheck_<短名>                    ← ①  一次
 
 ### 5.6 会话文件与跨语言字段
 
-插件不直接写会话文件 —— 走 `PLUGIN_SESSION_FIELDS`。宿主写死的那一批字段
-由守护进程按白名单过滤后经 RPC 给客户端；客户端从不直接读这个文件。
+插件不直接写会话文件，而是写 `PLUGIN_SESSION_FIELDS`。宿主把 `ssh_host_key`
+随控制连接登记写进数据库，由会话视图带出。其余键与宿主字段写进作业侧会话
+文件，控制器不读它，也不做白名单过滤。
 
-`PLUGIN_SESSION_FIELDS` 的键必须登记（等级 **稳定**，保证 **一句话** ——
-守护进程的白名单静默丢弃未登记的键，不报错）。今天已登记的是 `ssh_host_key`
-（作业侧写、客户端读：把作业里那个 ssh 服务的主机密钥带进 `known_hosts`）。
-
-所以加一个新键是一次两端的改动，不是插件自己说了算。
+`ssh_host_key` 这个键名仍是跨语言契约（等级 **稳定**，保证 **机器**）：那个
+ssh 服务的主机密钥靠它带进客户端的 `known_hosts`。其他自定义键只存在于作业侧
+会话文件里，控制器与客户端都不会读它。
 
 ### 5.7 编织期的断言（违反即部署中止）
 
@@ -718,8 +717,8 @@ precheck_<短名>                    ← ①  一次
 | R13 | 作业片段的其余函数不带 `_<短名>_` 前缀 | **机器** | 部署中止。理由不是"插件之间互相覆盖"（那已经不可能），而是**不许遮蔽宿主自己的函数** |
 | R14 | 依赖 §7 里"不提供"的东西 | —— | 不存在 |
 | R15 | 在 `start_<短名>` 里把服务进程的 stdout/stderr **重定向走**（`>> 自己的文件`、`>/dev/null`、`exec 3>`…都一样） | **机器** | **当场拒绝启动**：作业写 `failed` 并以 `exit 25` 结束，报错点名是哪一条流、指到了哪里。判据是运行期 `/proc/<pid>/fd/N` 与宿主自己的 fd **逐字比对** —— 扫源码扫不干净，而内核那张 fd 表骗不过去 |
-| R16 | 假设 `SLURMATE_CANDIDATES` 是逗号分隔 | 一句话 | 它是**分号**分隔（`--export` 按逗号切） |
-| R17 | 未经登记就往 `PLUGIN_SESSION_FIELDS` 里写键 | **一句话** | 守护进程的白名单**静默丢弃**它 —— 客户端永远看不到，**而没有任何报错** |
+| ~~R16~~ | ~~假设 `SLURMATE_CANDIDATES` 是逗号分隔~~ | —— | **不是红线。** 该变量随旧候选端口路径删除，编号保留、不重用 |
+| R17 | 往 `PLUGIN_SESSION_FIELDS` 写自定义键并指望控制器读它 | **一句话** | 控制器不读会话文件；只有 `ssh_host_key` 随登记进数据库，其余键不会到达客户端 |
 | R18 | 依赖宿主那些**没有**正式承诺的函数（§5.3 下半） | 一句话 | 它们是内部实现，随时可变 |
 | ~~R19~~ | ~~假设"守护进程会报出清单里的未知键"~~ | **机器** | **不是红线。** 两侧都报，判据是 [`tools/manifest-keys.json`](../tools/manifest-keys.json)，见 R1。编号保留、**不重用** |
 | R20 | 请求超过站点配额，或**同时开很多会话** | **机器**（`rate_limited`） | 见账本 S25。多开让这件事成了日常问题 |

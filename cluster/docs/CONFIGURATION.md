@@ -64,7 +64,7 @@ default_plugin = <短名>          # 提交时不带 service_kind 用哪个（�
 
 ---
 
-## 一、站点通用键。一共 37 个。
+## 一、站点通用键。一共 36 个。
 
 这是 v0.2 的收缩，v0.3 又把它推进了一步：能从 Slurm 查到的，一律不再写一份；
 只属于某个插件的，搬进那个插件的块。
@@ -90,7 +90,6 @@ default_plugin = <短名>          # 提交时不带 service_kind 用哪个（�
 |---|---|---|---|
 | `range_start` / `range_end` | 整数 | `61000` / `65530` | 每节点服务端口号段 |
 | `reserved_ranges` | `起-止,起-止` | 空（无） | 要避让的其他区间。见下方专节 |
-| `candidates_per_session` | 整数 | `6` | 过渡期弃用，解析时警告，不再决定分配 |
 | `max_service_ports_per_session` | 正整数 | `10` | 单会话服务端口上限（1 到该值） |
 | `port_attempts` | 正整数 | `6` | 单槽位换号尝试上限 |
 | `port_conflict_cooldown` | 正整数 | `300` | 冲突号冷却秒数 |
@@ -424,9 +423,8 @@ sudo /usr/local/sbin/slurmate-sessiond --check-plugins
 全集里的一员；不是就拒绝装，并记一条日志点名那个地址。
 
 三个调用点（对账 / 登记 / 重新登记）都要装规则，而它们都从这一处过，所以判据只有一处。
-会话文件由用户自己写，而规则的目标地址是这条链上唯一能伤到别人的那一格：写一个别的
-IP 进来，就能让守护进程去丢别人的包。它被限制在那个用户自己的候选端口内，但足以造成
-定向丢包。
+目标地址是这条链上唯一能伤到别人的那一格：允许一个任意 IP 进来，就能让守护进程去
+丢别人的包。
 
 这份集合比"集群网段"紧：网段是一个范围，而它是逐台的。不需要任何配置，跨子网的集群
 照旧成立。
@@ -455,7 +453,7 @@ IP 进来，就能让守护进程去丢别人的包。它被限制在那个用�
 删），而不只是验 `/root`。
 
 为什么要有它：守护进程是 root 跑的，能力集里又带着 `CAP_DAC_OVERRIDE` 与
-`CAP_DAC_READ_SEARCH`（读用户家目录里 `0600` 的会话文件要靠它们）。不挂只读的话，
+`CAP_DAC_READ_SEARCH`（读用户家目录里的作业日志要靠它们）。不挂只读的话，
 它能改任何人的任何文件。挂上之后内核挡着，这是本设计相对「root 写用户文件」的
 实质安全增量。
 
@@ -469,16 +467,12 @@ IP 进来，就能让守护进程去丢别人的包。它被限制在那个用�
 `scancel`、`sbatch` 会全部失败。状态、日志、运行时那三个目录不用列：
 `StateDirectory=`、`LogsDirectory=`、`RuntimeDirectory=` 自己带 `BindPaths=`。
 
-控制器不再删除用户家目录中的会话文件：它只读作业日志与旧会话文件。过期会话
-文件由 `run.sbatch` 的 `sweep_stale_sessions()` 在下一次作业把会话起好之后清扫
-一遍（判据是 Slurm 的队列，不是时间）。
+控制器只读作业日志，不读、不创建、不写入、不删除用户家目录中的会话文件。过期
+会话文件由 `run.sbatch` 的 `sweep_stale_sessions()` 在下一次作业把会话起好之后
+清扫一遍（判据是 Slurm 的队列，不是时间）。
 
 它排在「会话就绪」之后，不挡新会话的启动。窗口是「从会话结束到这个人下一次
 作业起来」，作业被硬杀时留下的那一份也落在这一次清扫里。
-
-不能反过来改成「由作业在退出时删」：会话文件里写着墓碑（`state` 与 `exit_code`），
-守护进程正是读它才知道那个会话已经结束了 —— 作业跑起来就失败、一次都没登记上的
-那些全靠它立刻释放，删早了那个信号就没了，会话要干等一个 enroll 周期。
 
 改了这一项之后必须重新跑 `install-base.sh`，否则守护进程读的是新配置、systemd 用的
 还是旧单元。
@@ -590,8 +584,7 @@ v0.8 加进来的 `sinfo` / `sshare` / `sacct` 是同一个理由的第三次：
 | 日志目录与审计日志 | `LOG_DIR` | 与 `LogsDirectory=` 对应，同上 |
 | tick 间隔、启动宽限 | `TICK_SECONDS` / `STARTUP_GRACE_SECONDS` | 从没有人改过 |
 | 一组超时：作业时限、心跳、孤儿、预留存活、释放后保留、作业消失确认 | 各自的常量 | 同上。作业时限尤其：它由**分区的 `MaxTime`** 动态决定（见下） |
-| 会话文件读取失败多久说一句 | `ENROLL_PROBLEM_GRACE`（15 秒） | 头十几秒是正常的等待窗口。过了它还没有原因，就该有一行日志与视图里的一格 —— 见下方〈会话停在 `submitted` 的两个超时〉 |
-| 会话停在 `submitted` 的超时 | **两个**常量：`ENROLL_TTL`（1800 秒）与 `QUEUED_TTL`（86400 秒） | 一个数盖不住两种处境，而**代价不对称**：作业已经在跑、只是会话文件没来，半小时足够；作业**一直在排队**时，排队是集群的正常状态，拿半小时去收它等于自动取消用户特意提交、正在排队的作业。见下方〈会话停在 `submitted` 的两个超时〉 |
+| 会话停在 `submitted` 的超时 | **两个**常量：`ENROLL_TTL`（1800 秒）与 `QUEUED_TTL`（86400 秒） | 一个数盖不住两种处境，而**代价不对称**：作业已经在跑、只是控制连接没登记，半小时足够；作业**一直在排队**时，排队是集群的正常状态，拿半小时去收它等于自动取消用户特意提交、正在排队的作业。见下方〈会话停在 `submitted` 的两个超时〉 |
 | 「续期开不开」 | 常量（`True`） | 关掉它等于"会话到点就没了"，而没有站点会要这个。三个数值是可配的，见下方专节 |
 | 两次续期之间的冷却 | 从 `renew_threshold` 推出来 | 它只有一种正确取值，而那个取值由阈值决定。见下方专节 |
 | 口令字节数 | `PASSWORD_BYTES` | 同上 |
@@ -756,7 +749,7 @@ Slurm 分区名大小写敏感，而 association 里的 `Partition` 字段由管
 
 | 常量 | 取值 | 何时适用 |
 |---|---|---|
-| `ENROLL_TTL` | 1800 秒 | 作业**已经在跑**（`RUNNING`），而它的会话文件迟迟不出现 |
+| `ENROLL_TTL` | 1800 秒 | 作业**已经在跑**（`RUNNING`），而控制连接迟迟没有登记 |
 | `QUEUED_TTL` | 86400 秒（24 小时） | 作业**一直没跑起来**（`PENDING` / 被 hold / 暂停 / 在重排） |
 
 两个都必须同时满足会话还在 `submitted`：一条已经登记过、用户正在用的会话，
@@ -774,18 +767,8 @@ Slurm 分区名大小写敏感，而 association 里的 `Partition` 字段由管
 `reason` 分别是 `enroll_timeout` 与 `queued_timeout`。
 （`rejected` 那条路也走同一个闸，落回 `rejected`。）
 
-会话文件读取失败时，`load_session_file()` 给出的那个原因在作业跑起来 15 秒
-（`ENROLL_PROBLEM_GRACE`）之后进日志：首报立刻写，之后按
-`enroll_file_warn_seconds` 节流，并记一条 `enroll_file_unreadable` 审计。
-同一个原因进会话视图的 `enroll_problem`，界面据此在状态条上写
-「站点还没有完成登记（原因）」。登记成功之后两处一起消失。
-
-装 ACL 规则失败走同一格：`enroll_problem` 的值是 `acl_failed: <原因>`，
-日志与审计那一条叫 `enroll_acl_failed`，节流共用同一个间隔。两条路都不再只
-留在守护进程的日志里 —— 用户看不到那份日志。
-
-这段等待期里没有原因时，用户能看见的只有「排队中」；而 `ENROLL_TTL` 到期时
-作业已经被取消，那一句迟到的日志没有用处。
+登记走作业控制连接。作业在跑而 `ENROLL_TTL` 到期仍未登记时记
+`enroll_timeout`，淘汰与取消走同一个释放闸。会话文件不再参与登记与校验。
 
 ### 续期的三个数与那条冷却
 
@@ -981,7 +964,7 @@ sudo slurmate service reload
 
 | 档 | 判据 | 有哪些 |
 |---|---|---|
-| **随时可热** | 只影响"从这一刻之后新发生的事" | `default_plugin`、`candidates_per_session`、`max_service_ports_per_session`、`job_connect_timeout`、`job_handshake_timeout`、`job_start_timeout`、`job_ping_interval`、`job_idle_timeout`、`job_max_connections`、`max_sessions_per_user`、`max_connections_per_user` |
+| **随时可热** | 只影响"从这一刻之后新发生的事" | `default_plugin`、`max_service_ports_per_session`、`job_connect_timeout`、`job_handshake_timeout`、`job_start_timeout`、`job_ping_interval`、`job_idle_timeout`、`job_max_connections`、`max_sessions_per_user`、`max_connections_per_user` |
 | **可热，但会说一句** | 会动到**已经建立**的东西 | `max_rpc_per_second`（调低之后已在跑的会话的下一次心跳可能被拒）、`range_start` / `range_end` / `reserved_ranges`（已经在跑的会话，端口可能落在**新区间之外** —— **不拦**，让它跑完）、8 个 Slurm 命令路径（**下一次** fork 用的就是新的那一个）、`renew_increment` / `renew_threshold` / `renew_max_total`（作用在已建立的会话上）、`log_keep_days` / `log_dir_max_bytes`（改小之后此后提交的作业会删别人的日志） |
 | **必须重启** | 不是"运行期的事实" | `job_listener_bind`、`job_listener_port`、`job_endpoints`、`job_tls_cert`、`job_tls_key`、`job_tls_ca`。这一档同时是表外键的兜底：`_changed_keys_by_class()` 把没分类的键**默认**归到这里 |
 

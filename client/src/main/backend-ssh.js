@@ -139,7 +139,7 @@ const LOGS_MKDIR = 'mkdir -p "$HOME/.slurmate/logs"';
 /**
  * 会话文件目录。客户端不写它，但会把它建出来并钉成私有 ——
  *   守护进程读会话文件时只检查 `.slurmate` 及其子目录（家目录归用户处置，
- *   见 `slurmate-sessiond` 的 `load_session_file()`）。
+ *   见 `slurmate-sessiond` 的 `read_log_tail()`）。
  */
 const SESS_MKDIR = 'mkdir -p "$HOME/.slurmate/sessions"';
 

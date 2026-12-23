@@ -14,20 +14,22 @@
 
 'use strict';
 /**
- * fake-job.js —— 假站点上一条会话的作业侧：起进程、等登记、收尾。
+ * fake-job.js —— 假站点上一条会话的作业侧：起进程、等作业就绪、收尾。
  *
  * ── 它在整条流程里的位置 ───────────────────────────────────────────────────
  *
  * 真站点上，一次「开始会话」是：守护进程 sbatch 一份织好了插件作业侧的作业
- * 脚本 → 计算节点上挑端口、调 `start_<短名>` → 服务的输出直接落在作业日志上 →
- * 守护进程读会话文件登记会话 → 客户端拿到 `tunnel_target` 打开界面。
+ * 脚本 → 作业带引导信息连上控制器的 TLS 监听 → 作业向控制器申请服务端口、
+ * 调 `start_<短名>` → 服务的输出直接落在作业日志上 → 作业经控制连接登记会话 →
+ * 客户端拿到 `tunnel_target` 打开界面。
  *
- * 测试后端里没有 Slurm、没有计算节点。这个文件补的就是那一段：
+ * 测试后端里没有 Slurm、没有计算节点。这个文件补的就是作业进程那一段（控制器
+ * 那一半在 backend-fake.js 里，是一条真的本机 TLS 监听）：
  *
- *   · 挑候选端口（每一个都真的 bind 过一次 —— `port_free` 那条规矩只有这一份
- *     实现，替身宿主里故意没有第二份，见 `fake-job-host.sh`）；
- *   · 起 `fake-job-host.sh`（替身宿主，见它自己的文件头：复刻到契约为止）；
- *   · 读会话文件（宿主写、真守护进程也读的那一份）直到登记或失败；
+ *   · 起 `fake-job-host.sh`（替身宿主，见它自己的文件头：复刻到契约为止），
+ *     并把假站点生成的引导信息交给它；
+ *   · 等宿主写完作业侧状态记录里的 `running`（控制器已经借控制连接完成登记，
+ *     不再读这份文件）；
  *   · 收尾时杀进程组 —— 插件的服务多半是 `&` 起来的，只杀直接子进程会留下它。
  *
  * ── 两条如实的限制（界面会在起不来时把它们说出来）──────────────────────────
@@ -58,11 +60,10 @@ const appAssets = require('./app-assets.js');
 const HOST_SH = appAssets.unpacked(path.join(__dirname, 'fake-job-host.sh'));
 
 /**
- * 登记要等多久看一次会话文件。
+ * 作业侧状态记录多久看一眼。
  *
- * 真守护进程挂在 2 秒的 tick 上；这里读的是本进程刚写的那个文件，快一点只是让
- *   测试后端里的等待短一点 —— 它不改变任何一条判据（谁写的、写的是什么、
- *   谁读它，全都一样）。
+ * 这里只看作业侧是否写完了 `running`（随后进程本身继续在跑）。控制器不再读
+ *   这份文件：会话字段来自控制连接的登记。
  */
 const POLL_MS = 80;
 
@@ -73,12 +74,9 @@ const TERM_GRACE_MS = 1200;
  *  账，假站点照它做一件最小的事：别让沙盒无限长大。 */
 const KEEP_DAYS = 7;
 
-/** 候选端口按区间挑。与假站点 `_doctor` 报出去的那个区间同一个数。 */
+/** 服务端口区间。与假站点 `_doctor` 报出去的那个区间同一个数。 */
 const PORT_MIN = 55001;
 const PORT_MAX = 55999;
-
-/** 一次挑几个候选。真守护进程那几个是配置项；这里是它那个量级。 */
-const CANDIDATES = 6;
 
 /** 「这台机器上没有 bash」那一句 —— 只此一处：真的是没找到、和用例造出来的
  *  那个现场，说的是同一句话（`NO_BASH`）。 */
@@ -187,51 +185,13 @@ function findBash(search = defaultBashSearch()) {
   return NO_BASH;
 }
 
-/**
- * 先按区间随便挑几个（不探测）—— 真守护进程发下去的候选表就是这么来的：
- * 它在登录节点上挑，够不着计算节点那一刻的端口占用。
- */
-function nominalCandidates(n = CANDIDATES) {
-  const span = PORT_MAX - PORT_MIN + 1;
-  const out = [];
-  while (out.length < n) {
-    const p = PORT_MIN + Math.floor(Math.random() * span);
-    if (!out.includes(p)) out.push(p);
-  }
-  return out;
-}
-
-/** 这个端口现在能不能绑上（绑上就立刻放开）。 */
+/** 这个端口现在能不能绑上（绑上就立刻放开，与作业侧 `port_free` 同一个判据）。 */
 function portBindable(port) {
   return new Promise((resolve) => {
     const s = net.createServer();
     s.once('error', () => resolve(false));
-    s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)));
+    s.listen(port, '0.0.0.0', () => s.close(() => resolve(true)));
   });
-}
-
-/**
- * 候选表里真的能绑上的那些。
- *
- * 这是契约里「`$1` 已实测可绑定」（§5.2，稳定 / 机器）那一条的落点。
- *   真宿主在计算节点上逐个端口查（`port_free`：`ss` 快查 + 一次真 bind）；
- *   假站点在这台机器上查，判据是同一条 —— 而它只此一份。
- *
- * 一个都绑不上时再随机试几轮（那说明这个区间真的很挤）；还是空就返回空，
- *   调用方如实说"挑不到空闲端口"。
- */
-async function pickCandidates(nominal = nominalCandidates()) {
-  const out = [];
-  for (const p of nominal) {
-    // eslint-disable-next-line no-await-in-loop
-    if (await portBindable(p)) out.push(p);
-  }
-  for (let i = 0; out.length === 0 && i < 24; i += 1) {
-    const p = nominalCandidates(1)[0];
-    // eslint-disable-next-line no-await-in-loop
-    if (await portBindable(p)) out.push(p);
-  }
-  return out;
 }
 
 /** PATH 里找可执行文件。找不到返回 null。 */
@@ -311,7 +271,7 @@ class FakeJob {
    * @param {object} opts
    *   entry     {string}   插件作业侧的入口（站点那棵树里的 `job/start.sh`）
    *   env       {object}   宿主给插件的环境（`SLURMATE_*` / `JOB_ID` / 用户名…）
-   *   sessFile  {string}   宿主要写的会话文件（真守护进程读的也是这一个名字）
+   *   sessFile  {string}   作业侧状态记录（宿主写；控制器不读它）
    *   outPath   {string}   标准输出那一份
    *   errPath   {string}   标准错误那一份
    *   cwd       {string}   宿主的工作目录（真宿主是用户的家目录）
@@ -336,7 +296,7 @@ class FakeJob {
     this.pid = 0;
     this.exitCode = null;
     this.why = null;
-    /** 会话文件最后一次读到的内容（登记那几个字段就在里面）。 */
+    /** 作业侧状态记录最后一次读到的内容。 */
     this.info = null;
 
     this._settled = false;
@@ -454,7 +414,7 @@ class FakeJob {
     return child;
   }
 
-  /** 看一眼宿主的会话文件。这是登记的唯一依据 —— 与真守护进程同一个来源。 */
+  /** 看一眼作业侧状态记录，判断作业侧是否已经写完 running。 */
   _look() {
     if (this._settled) return;
     let info = null;
@@ -564,6 +524,6 @@ class FakeJob {
   }
 }
 
-module.exports = { FakeJob, nominalCandidates, pickCandidates, resolvePluginBin,
+module.exports = { FakeJob, portBindable, resolvePluginBin,
   pruneLogs, findBash, defaultBashSearch, toWslPath, NO_BASH,
-  PORT_MIN, PORT_MAX, CANDIDATES };
+  PORT_MIN, PORT_MAX };

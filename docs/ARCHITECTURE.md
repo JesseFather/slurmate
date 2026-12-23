@@ -9,7 +9,7 @@
 > 与 `cluster/run.sbatch` 整体移位，一百多条行号引用几乎全部失效。失效的行号比没有
 > 行号更危险：它会指着一个看起来像那么回事的地方。
 
-> 所以指路一律写成「`cluster/slurmate-sessiond` 的 `load_session_file()`」这种形式，
+> 所以指路一律写成「`cluster/slurmate-sessiond` 的 `job_handle_session_register()`」这种形式，
 > 读者按符号名搜。同理见 [CONTRIBUTING.md](../CONTRIBUTING.md) 的〈文档〉一节。
 
 > 指路牌不是判据。判据永远是代码本身与它的用例。
@@ -28,7 +28,7 @@ Slurmate 让用户在 Slurm 集群上用远程开发环境。它的核心动作�
 |---|---|---|---|
 | 会话守护进程 | `cluster/slurmate-sessiond` | root（systemd） | 代表用户提交作业、维护 nft ACL、判活、续期、对账、对外提供 RPC |
 | 用户 CLI | `cluster/slurmate` | 普通用户 | 与守护进程对话；对客户端暴露 `slurmate rpc` 这一个稳定入口 |
-| 作业模板 | `cluster/run.sbatch`（部署时**逐插件织一份**成品，装到 `jobs/<ULID>.sbatch`） | 提交后以用户身份运行 | 在计算节点上挑端口、调 `plugin_call start` **分派给插件**、写会话文件与作业侧心跳 |
+| 作业模板 | `cluster/run.sbatch`（部署时**逐插件织一份**成品，装到 `jobs/<ULID>.sbatch`） | 提交后以用户身份运行 | 经控制连接申请端口、调 `plugin_call start` **分派给插件**、登记会话并写作业侧记录 |
 | nft 表 | `inet slurmate`（运行时创建） | 内核 | 承载 ACL 的唯一实体，寿命 = 作业寿命 |
 | 桌面客户端 | `client/`（Electron） | 用户机器 | 提交、等待、建隧道、按插件的清单自动登录、发心跳 |
 
@@ -43,7 +43,7 @@ Slurmate 让用户在 Slurm 集群上用远程开发环境。它的核心动作�
  │              │                              │ slurmate-sessiond(root)│
  │              │                              │   ├─ sbatch(setuid)    │
  │              │                              │   ├─ nft inet slurmate │
- │              │   ssh -L（direct-tcpip）      │   └─ 会话文件(NFS,只读) │
+ │              │   ssh -L（direct-tcpip）      │   └─ 作业日志(NFS,只读) │
  │              │ ─────────────────────────────┼──────────────┐         │
  └──────────────┘                              └──────────────┼─────────┘
                                                               ▼
@@ -58,8 +58,8 @@ Slurmate 让用户在 Slurm 集群上用远程开发环境。它的核心动作�
 1. 代表用户提交作业（`Slurm.submit()`）：
    `fork + setuid + sbatch`，并记住「这个 `job_id` 是我代表哪个 uid 提交的」——
    这是整个防伪造体系的支点（见本文第五节）。
-2. 发现作业落点：从用户家目录的会话文件读出「作业实际在哪台节点、哪个端口」
-   （`load_session_file()`）。
+2. 收作业登记：作业经 TLS 控制连接申报节点、端口、口令与主机公钥
+   （`job_handle_session_register()`）；控制器不读用户家目录里的会话文件。
 3. 按作业维度维护 ACL：独立的 `inet slurmate` 表，规则寿命 = 作业寿命
    （`Nft` 类）。
 4. 判活 / 续期 / 释放 / 崩溃恢复：`tick()` 的五个阶段。
@@ -128,12 +128,12 @@ sync`，装/卸插件时会自动跑一次）对每个插件把它的 `job/start
 
 宿主（模板部分）做的事全都与"哪个插件"无关：
 
-- 在候选端口里逐个试，每个端口调一次 `plugin_call start`（分派到
-  `start_<短名>`）；插件返回非 0 就换下一个候选；
-- 把会话身份、隧道目标、以及自己生成的口令写进 `0600` 的会话文件。插件的
-  附加字段走 `PLUGIN_SESSION_FIELDS`，转义由宿主统一做 —— 让每个插件自己拼
-  JSON 片段等于把转义责任推给每一个插件，而转义写错的下场是整份会话文件解析不了；
-- 每 60 秒写一次作业侧心跳文件，并在退出前写「墓碑」（`state=exited`）；
+- 经控制连接逐槽位申请端口，调 `plugin_call start`（分派到 `start_<短名>`）；
+  插件返回非 0 就向控制器换号重试；
+- 把会话身份、隧道目标、以及自己生成的口令写进 `0600` 的会话文件；登记时经
+  控制连接把节点、端口、口令与主机公钥报给控制器。插件的附加字段走
+  `PLUGIN_SESSION_FIELDS`，转义由宿主统一做；
+- 每 60 秒写一次作业侧心跳文件，并在退出前写状态记录（`state=exited`）；
 - `cleanup` 里调一次 `plugin_call cleanup`（收尾用；与日志无关 —— 服务的输出
   从启动那一刻起就实时落在作业日志上）；
 - 核对服务进程的 stdout/stderr 还是不是作业自己的那两条流（`/proc/<pid>/fd/N`
@@ -672,9 +672,9 @@ ACL 被撤、会话文件被清、用户重连只能从头再来 —— 而作�
 Slurmate 把登记簿的持有者换成 Slurm 作业：
 
 - 作业由 Slurm 管，不随 SSH 会话生死；
-- 守护进程是唯一把 `(uid, job_id) → 端口` 这条映射写进数据库的实体，
-  用户自己写的会话文件只是「登记提示」，不是授权来源
-  （`validate_session()`，`cluster/slurmate-sessiond`）；
+- 守护进程是唯一把 `(uid, job_id) → 端口` 这条映射写进数据库的实体；
+  作业必须持提交时注入的每会话令牌经 TLS 控制连接登记，会话文件只是作业侧记录
+  （`job_handle_session_register()`，`cluster/slurmate-sessiond`）；
 - 客户端消失 ≠ 作业消失。守护进程用两阈值心跳区分这两种情况
   （`phase_heartbeat()`，`cluster/slurmate-sessiond`）：
 
@@ -709,7 +709,7 @@ Slurmate 把登记簿的持有者换成 Slurm 作业：
                         ┌─────────── reserved_ttl 到期 ──────────► expired
                         │                                          （无作业可确认，
                         │                                            直接落终态）
-  reserved ──sbatch 返回 job_id──► submitted ──会话文件校验通过──► enrolled
+  reserved ──sbatch 返回 job_id──► submitted ──控制连接登记通过──► enrolled
                                        │                             │
                                        │                   心跳中断 ≥ suspect_after
                                        │                             ▼
@@ -727,7 +727,7 @@ Slurmate 把登记簿的持有者换成 Slurm 作业：
                                        released / rejected / expired
 ```
 
-进 `releasing` 的来路：`goodbye`、作业消失或真终态、会话文件校验失败（落
+进 `releasing` 的来路：`goodbye`、作业消失或真终态、登记校验失败（落
 `rejected`）、登记超时与排队超时（落 `expired`）。六条全走这一道闸 ——
 自己 `scancel` 一次、直接跳终态的形状正是账本 F32 记的那个，见 §3.0。
 
@@ -741,14 +741,14 @@ Slurmate 把登记簿的持有者换成 Slurm 作业：
 
 | 状态 | 含义 | 谁把它推进来 |
 |---|---|---|
-| `reserved` | 已分配候选端口，尚未提交 | `op_submit` 插行时（`cluster/slurmate-sessiond`） |
+| `reserved` | 预留中的会话，尚未提交 | `op_submit` 插行时（`cluster/slurmate-sessiond`） |
 | `submitted` | `sbatch` 已返回 `job_id` | `op_submit` 提交成功后 |
-| `enrolled` | 作业在跑、会话文件校验通过、**ACL 已装** | `try_enroll()` |
+| `enrolled` | 作业在跑、控制连接登记通过、**ACL 已装** | `job_handle_session_register()` |
 | `suspect` | 心跳丢失 > `suspect_after`：判定网络闪断，什么都不做 | `phase_heartbeat()` |
 | `orphaned` | 心跳丢失 > `orphan_after`：判定异常退出，已发 `scancel` | `phase_heartbeat()` |
 | `releasing` | 正在拆除 | `begin_release()` |
 | `released` | 终态 | `phase_release()` |
-| `rejected` | 终态（会话文件校验失败） | `phase_release()`（由 `reject()` 交给它） |
+| `rejected` | 终态（登记校验失败） | `phase_release()`（由 `reject()` 交给它） |
 | `expired` | 终态（超时仍未登记） | `phase_pending()`（`reserved` 超期，没有作业）／`phase_release()`（登记超时、排队超时） |
 
 `begin_release(s, reason, final_state)` 把为什么走到这里（`reason` → `note` 列）
@@ -790,7 +790,7 @@ Slurmate 把登记簿的持有者换成 Slurm 作业：
 "问不到"绝不能当成"不存在" —— 那正是 `job_state()` 三态存在的原因。把它
 归进"可以拆"，形态是一次控制器抖动 = 所有正在释放的会话在同一个 tick 内被拆干净。
 
-拆的三件事一起推迟（ACL、口令文件、会话文件），不是只推迟状态那一格。
+拆的三件事一起推迟（ACL、租约与口令），不是只推迟状态那一格。
 上面那条不变量因此一个字都不用改，而一个还在跑（或还杀不掉）的作业上，
 用户仍然连得进去，看得见它还在烧。那正是要让人看见的事。
 
@@ -833,7 +833,7 @@ Slurmate 把登记簿的持有者换成 Slurm 作业：
 > 只有真终态才释放，其余一律保留。
 
 `begin_release()` 只改状态（两行），真正的拆除在下一个 tick 的 `phase_release()` 里：
-删 nft 规则 + 删用户家目录里的会话文件。而没有任何路径能改回去，所以判错一次就没了：
+删 nft 规则 + 删租约与口令。而没有任何路径能改回去，所以判错一次就没了：
 作业还在跑，防护已经拆掉。
 
 反方向的判错（该释放的没释放）有 `JOB_MISSING` 那条路在 `job_missing_confirm_ticks`
@@ -875,7 +875,7 @@ Slurmate 把登记簿的持有者换成 Slurm 作业：
 两半判据缺一不可。
 
 少了"还在 `submitted`"，一条已经登记、用户正在用、只是作业被挂起的会话会被收掉。
-少了这一格，一条永远排不上队的会话会永远占着一个候选端口和用户的一个会话名额
+少了这一格，一条永远排不上队的会话会永远占着用户的一个会话名额
 （`OCCUPYING_STATES` 含 `submitted`），缺省 `max_sessions_per_user=1` 下那个用户
 再也开不了新会话。
 
@@ -1023,7 +1023,7 @@ ip daddr <节点IP> tcp dport <端口> ct state new \
 `Nft.add_session_rule()` 要求目标地址是 `scontrol show node -o` 报的 `NodeAddr`
 全集里的一员。这是最后一道几何约束。
 
-会话文件由用户自己写，而规则的目标地址是这条链上唯一能伤到别人的那一格。内核里
+规则的目标地址是这条链上唯一能伤到别人的那一格。内核里
 如果还留着 `slurmate-base-offcluster` 那条规则，守护进程会把它删掉（留着比没有更松）。
 
 ### 跨表顺序：靠「集合不交」，不靠依赖顺序
@@ -1057,30 +1057,16 @@ socket 权限是 `0666`，但安全性不建立在这个权限位上
 （`cluster/slurmate-sessiond`）。任何本地用户都能连上它，但只能以
 自己的身份说话。
 
-### 会话文件是「登记提示」，不是授权来源
+### 控制连接令牌是登记凭据，不是会话文件
 
-一个用户可以在自己家目录里写任意内容的 `job-<id>.json`。所以真正的授权是：
-这个 `job_id` 在数据库里，且由本守护进程代表该 uid 提交过
-（`cluster/slurmate-sessiond`）。
+控制器在提交时生成每会话令牌，数据库只存 SHA-256 哈希；令牌只出现在注入批处理
+脚本的引导信息里，由作业侧辅助进程经 TLS 控制连接出示（`job_handle_hello()`，
+`cluster/slurmate-sessiond`）。登记时控制器还核对作业属主、作业在 Slurm 里的
+实际状态、节点地址与端口账本（`job_handle_session_register()`）。
 
-在此之上，会话文件的每一项都对应一个具体攻击（`validate_session()`，
-`cluster/slurmate-sessiond`）：
-
-| 检查 | 挡住的攻击 |
-|---|---|
-| `schema` 版本一致 | 旧格式文件被误读 |
-| `job_id` / `uid` 与数据库一致 | 冒用别人的作业号 |
-| `node_ip` 必须是**规范 IPv4** | 手写地址绕过 |
-| `service_port` 必须在**守护进程分配的候选集**内 | 用户写任意端口，让守护进程替自己建 ACL |
-| 端口在配置区间内 | 越界端口 |
-| `state == "running"` | 未就绪的文件被提前登记 |
-| `node` 与 Slurm 的 `NodeList` 一致 | 让守护进程为**任意集群内 IP** 装规则（虽被限制在自己候选端口内，仍足以对其他用户造成定向丢包） |
-| `node_ip` 与 Slurm 的 `NodeAddr` 一致 | 同上 |
-
-读取路径本身也是安全关键（`load_session_file()`，`cluster/slurmate-sessiond`）：
-逐级 `lstat` 目录链（非符号链接、属主是本人或 root、组/其他不可写）、
-`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开、`fstat` 而非 `stat`（防 TOCTOU）、
-要求常规文件 / 属主正确 / 模式为 `0600` / 大小上限 / `st_nlink == 1`。
+用户可以在自己家目录里写任意内容的会话文件，但控制器不读它，它不参与登记、
+刷新或授权。提交时令牌由 `op_submit` 生成并绑定到该 `uid` 与 `job_id`，其他
+用户的作业拿不到这个令牌。
 
 用户家目录一律用 `pwd.getpwuid(uid).pw_dir` 取，绝不拼「家目录前缀 + 用户名」 ——
 用户名与目录名不保证一致，前缀本身也是站点配置（`user_home()`，
@@ -1088,9 +1074,9 @@ socket 权限是 `0666`，但安全性不建立在这个权限位上
 
 ### root 不写用户家目录
 
-口令由作业自己生成并写进 `0600` 的会话文件；守护进程全程只读用户家目录，
-并且 systemd 单元把整个文件系统挂成只读（`ProtectSystem=strict` +
-`ReadWritePaths=`，见 `cluster/slurmate-sessiond.service`）。
+口令由作业自己生成并写进 `0600` 的会话文件，再经控制连接登记进数据库；守护进程
+全程只读用户家目录里的作业日志，并且 systemd 单元把整个文件系统挂成只读
+（`ProtectSystem=strict` + `ReadWritePaths=`，见 `cluster/slurmate-sessiond.service`）。
 
 这样 root 身上没有「写用户文件」这条攻击面，也避免了 root 被符号链接诱骗
 （`cluster/run.sbatch`）。代价是守护进程不能替用户创建目录 —— 它也不创建：
@@ -1136,8 +1122,7 @@ socket 权限是 `0666`，但安全性不建立在这个权限位上
 再对账，否则对账会把它们当孤儿删掉（`cluster/slurmate-sessiond`）。
 
 不实现这一步的后果：数据库一丢，`reconcile()` 会把所有规则当孤儿删掉，在跑的会话
-瞬间失去防护，而且因为数据库里没有 `job_id` 归属，它们永远无法重新登记
-（会话文件即使还在也没用）。
+瞬间失去防护，而且因为数据库里没有 `job_id` 归属，它们永远无法重新登记。
 
 ## 六之二、常驻通道：一条连接的状态机
 
@@ -1613,17 +1598,10 @@ GRES 已用两格 —— 不能让一次版本差异把整张节点表判成取�
 
 ### 目标变化时重装 ACL
 
-已登记的会话在作业重启/重排后可能换节点或端口，`refresh_enrollment()` 会跟着更新
-规则；但会话文件暂时读不到时绝不拆规则（NFS 抖动、作业正在重启都可能造成），
-因为那会打断正在用的隧道（`cluster/slurmate-sessiond`）。
-
-那句话有节流（`enroll_file_warn_seconds`，缺省 1800 秒）。它成立的条件对每一个
-RUNNING 会话、每一个 tick 都成立，不节流就是每分钟 30 行，一直写到作业结束。
-而它会把同一个日志里别的东西全淹掉，日志正是排查时唯一能看的东西。
-
-形状是首报即报、之后每 N 秒一次（`note_enrollment_file_missing()`），文件恢复可读时
-报一次恢复。不然「读不到」与「恢复了」在日志里长得一样（都没有新行），
-而它们对运维的意义正好相反。
+已登记的会话在作业重启/重排后可能换节点或端口。作业侧辅助进程以新的重启序号
+重新 hello：控制器删除旧租约与旧规则、会话退回 `submitted`，作业重新申请、登记，
+控制器按新目标装 ACL（`job_handle_hello()` 与 `job_handle_session_register()`，
+`cluster/slurmate-sessiond`）。会话文件不参与这条路径。
 
 ## 八、部署拓扑与进程加固
 
@@ -1637,7 +1615,7 @@ RUNNING 会话、每一个 tick 都成立，不节流就是每分钟 30 行，�
 | `ReadWritePaths=/run/munge` | 上面那两条唯一的例外。munge 的 socket 连接需要对它有写权限，不开这个口子 `scontrol`/`scancel`/`sbatch` 全部失败。状态、日志、运行时目录不用列，那几个由 `StateDirectory=`/`LogsDirectory=`/`RuntimeDirectory=` 自己带 `BindPaths=` |
 | `PartOf=nftables.service` | `nftables.service` 的 `ExecReload` 是 `nft 'flush ruleset; include ...'`，会连本服务的表一起清掉；`PartOf` 让本服务跟着重启，保证表被重建。**不能用 `BindsTo`** —— 那会让 nftables 启动失败时本服务也起不来 |
 | `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` | nft 走 netlink；`scontrol`/`scancel` 走 AF_UNIX（munge）+ AF_INET（slurmctld） |
-| `CapabilityBoundingSet` | `CAP_NET_ADMIN`（nft）、`CAP_SETUID/SETGID`（setuid 提交）、`CAP_DAC_READ_SEARCH`/`CAP_DAC_OVERRIDE`（读 0600 会话文件）、`CAP_KILL`（回收子进程） |
+| `CapabilityBoundingSet` | `CAP_NET_ADMIN`（nft）、`CAP_SETUID/SETGID`（setuid 提交）、`CAP_DAC_READ_SEARCH`/`CAP_DAC_OVERRIDE`（读作业日志）、`CAP_KILL`（回收子进程） |
 | `StartLimitIntervalSec=0` + `Restart=always` | 永不放弃重启 |
 
 单元逐字安装，里面没有需要按站点替换的东西（`cluster/install-base.sh`）。

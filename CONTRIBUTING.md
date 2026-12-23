@@ -407,7 +407,7 @@ REJECT-then-accept 的防火墙）都会被判成「登录节点可达」。检�
 ### 指路按符号名，不写行号
 
 `文件:行号` 形式的引用一律不要写。写「`cluster/slurmate-sessiond` 的
-`load_session_file()`」，不写「`cluster/slurmate-sessiond:1373-1431`」。
+`job_handle_session_register()`」，不写「`cluster/slurmate-sessiond:1373-1431`」。
 
 理由不是洁癖，是 0.5.0 那次剥离留下的教训：插件从基座里搬出去之后，
 `cluster/slurmate-sessiond` 整体下移了一千多行、`cluster/run.sbatch` 从 748 行

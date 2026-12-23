@@ -2,9 +2,6 @@ range_start = 61000
 range_end = 65530
 reserved_ranges =
 
-# 过渡期旧键，解析时给出警告，不再决定分配。
-# candidates_per_session = 6
-
 max_service_ports_per_session = 10
 port_attempts = 6
 port_conflict_cooldown = 300

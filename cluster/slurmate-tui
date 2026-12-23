@@ -242,8 +242,7 @@ SLURM_BINS = ("sbatch", "scancel", "squeue", "scontrol", "sacctmgr",
               "sinfo", "sshare", "sacct")
 
 SITE_GROUPS = (
-    ("端口池", ("range_start", "range_end", "reserved_ranges",
-                "candidates_per_session")),
+    ("端口池", ("range_start", "range_end", "reserved_ranges")),
     ("服务端口", ("max_service_ports_per_session", "port_attempts",
                   "port_conflict_cooldown", "port_assign_timeout")),
     ("作业控制连接", (
@@ -264,8 +263,6 @@ SITE_LABELS = {
     "range_start": ("起始端口", "服务端口池从这里开始。"),
     "range_end": ("结束端口", "端口池的终点，要大于起点。"),
     "reserved_ranges": ("避让区间", "其他系统占着的区间，写成 起-止,起-止。"),
-    "candidates_per_session": (
-        "旧候选数", "已弃用；读取旧配置时告警，不再决定分配。"),
     "max_service_ports_per_session": (
         "单会话端口数", "一条会话最多申请几个服务端口。"),
     "port_attempts": (

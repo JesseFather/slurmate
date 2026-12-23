@@ -21,7 +21,7 @@
  *
  * 隧道那头不再是一个内置的假网页：假站点现在真的把插件的 `job/start.sh`
  *    跑起来（见 fake-job.js），于是"服务是谁"这件事在测试后端里也成立 ——
- *    它是这个插件的作业侧，口令由它自己生成、写进会话文件。
+ *    它是这个插件的作业侧，口令由它自己生成、经控制连接登记进会话表。
  *
  * 这台机器上没有 Xvfb，Electron 界面跑不了。但界面之下的每一层都能在这里真跑，
  * 所以这一层出问题一定不是「Electron 的锅」—— 这正是分层验证的意义。
@@ -334,13 +334,13 @@ test('全链路：提交 → 登记 → 隧道 → 登录 → 释放', async (t)
 
   // ── 通过真的隧道打 HTTP ──
   //
-  // 口令是作业侧自己生成、写进会话文件的那一个（真站点上正是这么来的：
-  //    宿主 `gen_password` → 导出给服务 → 写进会话文件 → 守护进程给客户端）。
+  // 口令是作业侧自己生成、经控制连接登记进会话表的那一个（真站点上正是这么来的：
+  //    宿主 `gen_password` → 导出给服务 → 经 TLS 控制连接登记 → 守护进程给客户端）。
   //    从前这里是一个写死的常量，而它与隧道那头是谁无关 —— 那是这个假站点最
   //    不像真站点的一处。
   const PASSWORD = ctl.session.auth_password;
   assert.ok(typeof PASSWORD === 'string' && PASSWORD.length >= 8,
-    `会话文件里该有一个作业侧生成的口令，实际：${JSON.stringify(PASSWORD)}`);
+    `会话登记里该有一个作业侧生成的口令，实际：${JSON.stringify(PASSWORD)}`);
 
   const base = snap.origin;
   const hz = await fetch(`${base}/healthz`, NO_REDIRECT);
@@ -754,4 +754,72 @@ test('打包器不在时：站点照常报得出插件，而这一份发不出�
   assert.equal(rep.path, null, '调试那一屏要能看出"这一份客户端里没有它"');
   assert.match(rep.why, /未找到打包器/,
     `那句提示必须说得出缺的是什么：${rep.why}`);
+});
+
+test('假站点支持多服务端口：钩子申报两个槽位，控制器分配两个端口', async (t) => {
+  const tree = fixtureSiteTree();
+  const jobDir = path.join(tree, 'web-demo', 'job');
+  fs.writeFileSync(path.join(jobDir, 'start.sh'), [
+    '#!/bin/sh',
+    '# 多服务端口夹具：申报两个槽位，两个槽位各起一个服务。',
+    'service_ports_web_demo() { printf "2\\n"; }',
+    'start_web_demo() {',
+    '    local p0="$1" p1="$2"',
+    '    log "多端口服务在 ${NODE_IP}:${p0} 与 ${NODE_IP}:${p1} 上起来"',
+    '    node "$(dirname "${BASH_SOURCE[0]}")/serve2.js" "$p0" "$p1" '
+      + '"${LOCAL_LOG_DIR}/ready" &',
+    '    SVC_PID=$!',
+    '    local i',
+    '    for i in $(seq 1 50); do',
+    '        kill -0 "$SVC_PID" 2>/dev/null || { SVC_PID=""; return 1; }',
+    '        [[ -f "${LOCAL_LOG_DIR}/ready" ]] && return 0',
+    '        sleep 0.1',
+    '    done',
+    '    kill -TERM "$SVC_PID" 2>/dev/null; sleep 0.2; kill -KILL "$SVC_PID" 2>/dev/null',
+    '    SVC_PID=""',
+    '    return 1',
+    '}',
+    '',
+  ].join('\n'));
+  fs.writeFileSync(path.join(jobDir, 'serve2.js'), [
+    "const fs = require('fs');",
+    "const http = require('http');",
+    'const ports = [Number(process.argv[2]), Number(process.argv[3])];',
+    'const ready = process.argv[4];',
+    'const servers = ports.map((p, i) => http.createServer((q, r) => r.end(String(i)))',
+    "  .listen(p, '127.0.0.1'));",
+    "Promise.all(servers.map((s) => new Promise((r) => s.once('listening', r))))",
+    "  .then(() => fs.writeFileSync(ready, 'ok'));",
+    '',
+  ].join('\n'));
+
+  const backend = await makeBackend(t, {
+    samplePluginsDir: () => tree, enrollDelayMs: 100,
+  });
+  const sub = await backend.rpc({ op: 'submit', service_kind: CS_MANIFEST.name });
+  assert.equal(sub.ok, true, JSON.stringify(sub));
+  assert.equal('candidates' in sub.data, false, '提交应答不再带候选端口');
+  const sid = sub.data.session_id;
+  let sess = null;
+  await until(async () => {
+    const st = await backend.rpc({ op: 'status', session_id: sid });
+    sess = st.ok ? st.data.session : null;
+    return sess && sess.state === 'enrolled';
+  }, { what: '多端口会话登记上', timeout: 15000 });
+
+  assert.ok(Array.isArray(sess.service_ports), JSON.stringify(sess));
+  assert.deepEqual(sess.service_ports.map((x) => x.slot), [0, 1]);
+  assert.equal(sess.service_ports[0].port, sess.service_port);
+  assert.notEqual(sess.service_ports[0].port, sess.service_ports[1].port);
+  for (const slot of sess.service_ports) {
+    assert.ok(slot.port >= 55001 && slot.port <= 55999,
+      `服务端口要落在站点那个区间里，实际 ${slot.port}`);
+    const alive = await new Promise((resolve) => {
+      const s = net.connect(slot.port, '127.0.0.1');
+      s.once('connect', () => { s.destroy(); resolve(true); });
+      s.once('error', () => resolve(false));
+    });
+    assert.equal(alive, true, `槽位 ${slot.slot} 的服务端口 ${slot.port} 上要有人在听`);
+  }
+  await backend.rpc({ op: 'goodbye', session_id: sid });
 });

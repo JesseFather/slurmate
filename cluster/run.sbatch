@@ -46,19 +46,21 @@
 #  契约：
 #    - 只读 SLURMATE_* 环境变量，不接受 argv
 #    - 不写 /var/lib/slurmate-session（那是守护进程的）
-#    - 退出前必须在 KillWait 内写完墓碑（Slurm 默认 30 秒，见你集群的
-#      KillWait 配置；trap 里的工作必须能在这个窗口内做完）
+#    - 退出前必须在 KillWait 内写完清理与会话状态记录（Slurm 默认 30 秒，
+#      见你集群的 KillWait 配置；trap 里的工作必须能在这个窗口内做完）
 #
 #  退出码（本文件添补的几位）：20 无法确定节点 IPv4 / 21 作业日志打不开 /
-#    22 候选端口全部失败 / 23 配置要口令却生成不出来 / 24 这份脚本里没有请求的
-#    那个服务（下面那道守卫）、或插件的预检没过、或认证方式宿主不认识 /
-#    25 插件把服务进程的输出重定向走了（见 svc_stream_ok）/
+#    22 服务端口申请、确认或启动失败 / 23 配置要口令却生成不出来 /
+#    24 这份脚本里没有请求的那个服务（下面那道守卫）、或插件的预检没过、
+#    或认证方式宿主不认识 / 25 插件把服务进程的输出重定向走了（见 svc_stream_ok）/
 #    26 插件自己的认证 canary 失败（口令没有生效）/
-#    27 插件报告启动成功，却没有写 $SVC_PID
+#    27 插件报告启动成功，却没有写 $SVC_PID /
+#    28 控制连接建立或认证失败 / 29 会话登记被拒或登记超时 /
+#    30 计算节点没有可用的 python3
 #
 #  产出：
-#    <家目录>/.slurmate/sessions/job-<id>.json   会话身份、隧道目标、口令
-#    <家目录>/.slurmate/sessions/job-<id>.jobhb  作业侧心跳（证明作业还活着）
+#    <家目录>/.slurmate/sessions/job-<id>.json   作业侧状态记录与插件字段
+#    <家目录>/.slurmate/sessions/job-<id>.jobhb  作业侧心跳（作业侧记录）
 #    <日志目录>/slurm-<id>.out                   作业日志 · 标准输出
 #    <日志目录>/slurm-<id>.err                   作业日志 · 标准错误
 #
@@ -98,9 +100,7 @@ umask 077
 
 # ─── 0. 参数 ────────────────────────────────────────────────────────────────
 : "${SLURMATE_SESSION_ID:?缺少 SLURMATE_SESSION_ID}"
-if [[ -z "${SLURMATE_JOB_BOOTSTRAP:-}" ]]; then
-    : "${SLURMATE_CANDIDATES:?缺少 SLURMATE_CANDIDATES}"
-fi
+: "${SLURMATE_JOB_BOOTSTRAP:?缺少 SLURMATE_JOB_BOOTSTRAP}"
 # 这个作业提供哪种服务。由守护进程在提交时定，取值必须是本站装了作业侧实现的
 # 插件短名之一。这里没有缺省值 —— 一个缺省值就是"某个插件比较特殊"的另一种写法。
 : "${SLURMATE_SERVICE_KIND:?缺少 SLURMATE_SERVICE_KIND}"
@@ -128,8 +128,6 @@ SLURMATE_GRES="${SLURMATE_GRES:-}"
 SLURMATE_PASSWORD_BYTES="${SLURMATE_PASSWORD_BYTES:-12}"
 SLURMATE_SESS_DIR="${SLURMATE_SESS_DIR:-$HOME/.slurmate/sessions}"
 SLURMATE_LOG_DIR="${SLURMATE_LOG_DIR:-$HOME/.slurmate/logs}"
-SLURMATE_PORT_MIN="${SLURMATE_PORT_MIN:-61000}"
-SLURMATE_PORT_MAX="${SLURMATE_PORT_MAX:-65534}"
 # 客户端的公钥（一行 OpenSSH 格式）。宿主不认识它的含义 —— 需要公钥的插件在
 # 自己的清单里声明 `contributes.submitPubkey`，作业侧由那个插件自己读这个变量。
 # 不需要公钥的插件下它是空串。
@@ -171,14 +169,10 @@ AUTH_PASSWORD=""
 
 # 插件往会话文件里加的字段（键 → 值）。值由宿主统一转义 —— 让每个插件自己拼
 # JSON 片段就等于把转义责任推给每一个插件，而转义写错的下场是整份会话文件解析
-# 不了（会话永远登记不上，而根因在一个字都没提转义的地方）。
-#
-# 键名是跨语言契约：守护进程按 SESSION_FILE_FIELDS 白名单读它，客户端按
-#   键名取用。作业侧加一个新键而守护进程忘了登记，症状是那个字段凭空消失、
-#   谁都不报错 —— test-sessiond-logic.py 第 20 节钉着这条。
+# 不了。控制器不读这份文件；这些字段留在作业侧记录里供插件与用户查看。
 declare -A PLUGIN_SESSION_FIELDS=()
 
-TOMBSTONE_WRITTEN=0
+SESSION_STATE_WRITTEN=0
 
 # ─── 1. 日志 ────────────────────────────────────────────────────────────────
 #
@@ -325,8 +319,9 @@ json_escape() {
 }
 
 # 写会话文件。$1=state  $2=exit_code（数字或 null）
-# 口令写在这里（文件是 0600、属主本人），同节点其他用户读不到；
-# 客户端通过守护进程的 status 或直接读本文件取得它。
+# 口令写在这里（文件是 0600、属主本人），同节点其他用户读不到。
+# 控制器不再读这份文件：服务端口、口令与主机公钥经控制连接登记进数据库，
+# 客户端从会话视图取得它们。这份文件留在作业侧记录状态与插件字段。
 write_session() {
     local state="$1" ec="$2"
     local extra="" k
@@ -365,8 +360,7 @@ write_jobhb() {
 # 判据用 Slurm 自己的队列，不用时间：只删【本人】的、且那份作业已经不在
 #   `squeue` 里的。时间判据会删掉一个跑得久的会话正在用的文件，而这个集群的
 #   TimeLimit 是 183 天，那不是假想的场景。
-# 再留一段最小年龄：作业刚退出那一刻，墓碑正等着守护进程来读（它据此立刻释放，
-#   而不是干等一个 enroll 周期）。十分钟够它读几百遍。
+# 再留一段最小年龄：留下作业侧记录，避免刚退出就被删。
 # 只扫自己那一份清单：家目录是同一个用户自己的，别人的文件名不该出现在这里，
 #   出现了也不动它。
 SESS_SWEEP_MIN_AGE_MIN=10
@@ -454,28 +448,6 @@ detect_node_ip() {
     printf '%s' "$ip"
 }
 
-# ─── 4. 端口探测 ────────────────────────────────────────────────────────────
-port_free() {
-    local p="$1"
-    if command -v ss >/dev/null 2>&1; then
-        ss -Htln "sport = :$p" 2>/dev/null | grep -q . && return 1
-    fi
-    # 真正 bind 一次确认（能挡掉 ss 看不到的情况）
-    if [[ -x /usr/bin/python3 ]]; then
-        /usr/bin/python3 -c '
-import socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    s.bind(("0.0.0.0", int(sys.argv[1])))
-except OSError:
-    sys.exit(1)
-finally:
-    s.close()
-' "$p" 2>/dev/null || return 1
-    fi
-    return 0
-}
-
 # ─── 4b. 插件分派（作业侧）──────────────────────────────────────────────────
 #
 # 下面这个标记之后是 安装器生成的：它把每个插件的 job/start.sh 拼在
@@ -485,14 +457,14 @@ finally:
 #   · 插件必须定义 start_<短名>（短名里的 `-` 写成 `_`）
 #   · 可选 precheck_<短名> / cleanup_<短名> / service_ports_<短名>，宿主探测到才调
 #   · 其余函数一律用 _<短名>_ 前缀 —— 不许遮蔽宿主自己的函数
-#     （log / cleanup / write_session / pick_port_and_start …）。一份作业脚本里
+#     （log / cleanup / write_session …）。一份作业脚本里
 #     只有一个插件，所以这已经不是"插件之间互相覆盖"的问题了；但插件盖掉宿主的
 #     函数仍然是静默的，症状会是"清理没跑"「日志丢了」这类指不回任何一个
 #     文件的现象。安装器在编织前断言这一条。
 #   · 插件往会话文件加的字段写进 PLUGIN_SESSION_FIELDS（宿主负责转义）
 #
-# 宿主自己的函数都是没有后缀的动词（log / cleanup / write_session /
-# pick_port_and_start …），与插件那套后缀命名不会撞。
+# 宿主自己的函数都是没有后缀的动词（log / cleanup / write_session …），
+# 与插件那套后缀命名不会撞。
 #
 # 未定义 → 返回 3。「没有这个钩子」与「钩子失败了」必须分开：合并的话，一个
 # 没有预检的插件会被当成预检失败而被拒。
@@ -548,10 +520,6 @@ plugin_names() {
 # 引导信息存在一个不导出的 shell 变量里；只传给辅助进程的环境，插件服务不继承。
 # 辅助进程写在本作业的私有临时目录里，不写用户家目录。
 JOBCTL_HELPER_PID=""
-USE_CONTROL=0
-if [[ -n "${SLURMATE_JOB_BOOTSTRAP:-}" ]]; then
-    USE_CONTROL=1
-fi
 
 json_field_str() {
     local json="$1" key="$2"
@@ -577,6 +545,7 @@ control_failure_exit() {
         *) rc=28 ;;
     esac
     write_session "failed" "$rc" || true
+    SESSION_STATE_WRITTEN=1
     exit "$rc"
 }
 
@@ -1319,67 +1288,9 @@ run_control_flow() {
 
 # @@SLURMATE_PLUGIN_BLOCKS@@
 
-pick_port_and_start() {
-    local p n_total=0 n_range=0 n_busy=0 n_fail=0
-    # 两种分隔符都收：
-    #   `;` —— 守护进程现在用的（因为它可以完好穿过 sbatch 的 --export）
-    #   `,` —— 滚动升级期间由旧守护进程提交的作业。那些作业的候选表本来就已经
-    #          被 Slurm 按逗号截断成一个值了（实测），但至少别让它再炸一次。
-    IFS=',;' read -ra _cands <<< "$SLURMATE_CANDIDATES"
-    for p in "${_cands[@]}"; do
-        n_total=$((n_total + 1))
-        [[ "$p" =~ ^[0-9]+$ ]] || { log "候选 '$p' 不是数字，跳过"; n_range=$((n_range + 1)); continue; }
-        if (( p < SLURMATE_PORT_MIN || p > SLURMATE_PORT_MAX )); then
-            log "候选 $p 不在允许区间 ${SLURMATE_PORT_MIN}-${SLURMATE_PORT_MAX}，跳过"
-            n_range=$((n_range + 1)); continue
-        fi
-        if ! port_free "$p"; then
-            log "端口 $p 已被同节点其他作业占用，试下一个"
-            n_busy=$((n_busy + 1)); continue
-        fi
-        if host_start_service "$p"; then
-            # 契约：start_ 成功时必须把服务进程的 pid 写进 $SVC_PID。
-            #   没写的话，后面每一处（流检查、cleanup、wait）都拿不到它，
-            #   而症状是作业安静地起不来 —— 日志里没有一句指回这个文件。
-            if [[ -z "$SVC_PID" ]]; then
-                log_err "插件报告启动成功，却没有写 \$SVC_PID。"
-                log_err "  契约要求在 start_<短名> 成功时把服务进程的 pid 写进它"
-                log_err "  （作业侧心跳的存活门、cleanup 与主流程最后的 wait"
-                log_err "  三处都读它）。这个会话不会继续。"
-                write_session "failed" 27 || true
-                exit 27
-            fi
-            # 服务起来了，但它的输出还在不在作业的那条流上？（见 svc_stream_ok）
-            #   不在了就当场判失败并以 25 结束，不试下一个端口 —— 这是插件的
-            #   缺陷，换端口不会好，而"悄悄跑起来、日志一个字都没有"才是最难查的。
-            local _bad
-            if ! _bad="$(svc_stream_ok "$SVC_PID")"; then
-                log_err "服务进程的 fd ${_bad} 被重定向到了 $(readlink "/proc/$SVC_PID/fd/$_bad" 2>/dev/null || echo '?')，"
-                log_err "  而作业自己的 fd ${_bad} 指向 $(readlink "/proc/$$/fd/$_bad" 2>/dev/null || echo '?')。"
-                log_err "  契约要求 start_<短名> 起的服务继承宿主的 stdout/stderr，那两条流"
-                log_err "  就是作业日志（.out / .err）。这个插件把服务的输出重定向到别处去了，"
-                log_err "  于是作业日志里永远不会出现那个服务的输出。拒绝启动。"
-                kill -TERM "$SVC_PID" 2>/dev/null || true
-                sleep 1
-                kill -0 "$SVC_PID" 2>/dev/null && kill -KILL "$SVC_PID" 2>/dev/null || true
-                SVC_PID=""
-                write_session "failed" 25 || true
-                exit 25
-            fi
-            SVC_PORT="$p"
-            return 0
-        fi
-        n_fail=$((n_fail + 1))
-    done
-    # 明确区分失败原因，否则只看到一句"全部失败"会很难排查
-    log "候选端口全部失败: 共 ${n_total} 个（区间外 ${n_range} / 被占用 ${n_busy} / 启动失败 ${n_fail}）"
-    return 1
-}
-
 # ─── 5. 清理 ────────────────────────────────────────────────────────────────
-# 必须在 KillWait 内完成（Slurm 默认 30 秒）。只做一件要紧事：写墓碑，
-# 让守护进程立刻知道会话结束。超时的后果是 SIGKILL，墓碑写不下去，
-# 会话要多等一个 orphan 周期才回收。
+# 必须在 KillWait 内完成（Slurm 默认 30 秒）。收尾会写一份会话状态记录；
+# 超时的后果是 SIGKILL，状态记录写不下去，控制器按 Slurm 作业终态释放。
 #
 # 日志不在这条路上做任何搬运 —— 它从一开始就是实时写的（见第 1 节）。
 #   从前这里有一段"把节点本地日志补齐到 NFS"，那是"日志先写本地、结束才并回来"
@@ -1403,14 +1314,14 @@ cleanup() {
         kill -0 "$SVC_PID" 2>/dev/null && kill -KILL "$SVC_PID" 2>/dev/null || true
     fi
 
-    # 墓碑：守护进程据此立刻释放。只在确实登记过之后才写。
-    if [[ -n "$SVC_PORT" && "$TOMBSTONE_WRITTEN" -eq 0 ]]; then
-        TOMBSTONE_WRITTEN=1
+    # 状态记录：只在确实登记过之后才写。控制器按 Slurm 作业终态释放，
+    # 不读这份文件。
+    if [[ -n "$SVC_PORT" && "$SESSION_STATE_WRITTEN" -eq 0 ]]; then
+        SESSION_STATE_WRITTEN=1
         write_session "exited" "$rc" || true
     fi
 
-    # 删除口令：清掉子进程环境里的 PASSWORD（会话文件里的那份由客户端会话结束时
-    # 随文件一起失效；作业进程本身即将退出）
+    # 删除口令：清掉子进程环境里的 PASSWORD（作业进程本身即将退出）
     unset PASSWORD
 
     log "清理完成 rc=$rc"
@@ -1419,7 +1330,7 @@ cleanup() {
     #   作业日志上（`.out` / `.err`），没有"结束时并进来"这一步，因此也没有
     #   "必须排在宿主最后一行之后"这种位置约束。留在这里的是插件自己的收尾
     #   （删临时文件、通知某个外部系统之类）。
-    # `|| true`：插件钩子出错不该拦住墓碑之后的任何事。而墓碑在上面已经写完了。
+    # `|| true`：插件钩子出错不该拦住状态记录之后的任何事。而记录在上面已经写完了。
     plugin_call cleanup || true
 
     # 最后再看一眼保留期与总量上限 —— 这个作业自己那两份始终在名单外（见 1b）。
@@ -1429,10 +1340,8 @@ cleanup() {
     # 原因），所以删它不会动到作业日志一个字。
     [[ -n "$LOCAL_LOG_DIR" && -d "$LOCAL_LOG_DIR" ]] && rm -rf "$LOCAL_LOG_DIR" 2>/dev/null
 
-    # 这里【不删】会话文件。墓碑就写在它里面，守护进程要读它才知道这个会话
-    #   已经结束了（读的是 `state` 与 `exit_code`），删早了那个信号就没了。
-    #   控制器不碰用户家目录；过期文件由下一次作业开头那一次清扫兜住，
-    #   见 sweep_stale_sessions()。
+    # 这里【不删】会话文件：它留在作业侧作为状态记录，控制器不碰用户家目录；
+    #   过期文件由下一次作业开头那一次清扫兜住，见 sweep_stale_sessions()。
     exit "$rc"
 }
 
@@ -1448,11 +1357,7 @@ trap 'log_err "收到 SIGUSR1：作业即将到期"; [[ -n "$SVC_PORT" ]] && wri
 log "启动 session=$SLURMATE_SESSION_ID job=$JOB_ID node=$NODE" \
     "partition=${SESSION_PARTITION:-（Slurm 默认）} cpus=$SLURMATE_CPUS mem=${SLURMATE_MEM:-?} gres=${SLURMATE_GRES:-（不占）}" \
     "service=$SLURMATE_SERVICE_KIND"
-if (( USE_CONTROL )); then
-    log "服务端口由控制器在作业运行节点上分配"
-else
-    log "候选端口: $SLURMATE_CANDIDATES"
-fi
+log "服务端口由控制器在作业运行节点上分配"
 
 NODE_IP="$(detect_node_ip)" || {
     log_err "无法确定节点 IPv4，退出（ACL 依赖字面 IP，宁可不启动）"
@@ -1467,7 +1372,7 @@ log "节点 IPv4 = $NODE_IP"
 #     但那段接线一旦出错，症状会是"提交了 A、跑起来的是 B"，隔着一层作业日志；
 #   · 手工直接 sbatch 本文件（或某一份成品）。
 #
-# 没有这道网的话，唯一的替代是作业跑完所有候选端口之后报一句"全部失败" ——
+# 没有这道网的话，唯一的替代是作业在控制连接流程里报一句失败 ——
 # 那指不回根因。
 if ! declare -F "start_${SLURMATE_SERVICE_KIND//-/_}" >/dev/null 2>&1; then
     log_err "这份作业脚本里没有服务 '$SLURMATE_SERVICE_KIND' 的作业侧实现"
@@ -1549,25 +1454,7 @@ AUTH_MODE="$SLURMATE_AUTH_MODE"
 
 write_session "starting" null || log_err "写会话文件失败（NFS 不可写？）"
 
-if (( USE_CONTROL )); then
-    run_control_flow
-else
-    _legacy_n_ports="$(plugin_service_port_count)" || {
-        log_err "无法取得服务端口数量：service_ports_<短名> 钩子必须输出一个正整数"
-        write_session "failed" 24 || true
-        exit 24
-    }
-    if (( _legacy_n_ports != 1 )); then
-        log_err "作业没有控制连接引导信息，不支持多个服务端口（插件要求 $_legacy_n_ports 个）"
-        write_session "failed" 24 || true
-        exit 24
-    fi
-    if ! pick_port_and_start; then
-        log_err "所有候选端口都失败了，退出"
-        write_session "failed" 22 || true
-        exit 22
-    fi
-fi
+run_control_flow
 
 write_session "running" null || log_err "写会话文件失败"
 write_jobhb

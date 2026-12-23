@@ -359,6 +359,7 @@ test('内存那一格填了 0，回退到默认值，而且这件事必须说出
   assert.equal(plain.ok, true, JSON.stringify(plain));
   assert.equal(plain.data.resources.mem, '16G', '合法的值原样生效');
   assert.equal(plain.data.warning, undefined, '没替他做决定就不说话');
+  assert.equal('candidates' in plain.data, false, '提交应答不再带候选端口');
 
   const r = await b.rpc({ op: 'submit', service_kind: 'demo-service', mem: '0' });
   assert.equal(r.ok, true, JSON.stringify(r));
@@ -403,4 +404,23 @@ test('假站点也有「每个插件自己的上限」，它是与全局那一�
         `${p.name} 没写进那张表，应当跟随全局：${JSON.stringify(p)}`);
     }
   }
+});
+
+test('假站点的作业侧走控制连接，旧候选端口路径已删除', () => {
+  // 假站点演的必须是当前这一套架构：作业带引导信息走 TLS 控制连接、向控制器
+  //   申请端口并登记。旧候选端口那一套如果留在替身宿主或假后端里，测试就会在
+  //   一个真站点已经不走的流程上变绿。
+  const fakeJobSrc = fs.readFileSync(
+    path.join(ROOT, 'client', 'src', 'main', 'fake-job.js'), 'utf8');
+  const hostSrc = fs.readFileSync(
+    path.join(ROOT, 'client', 'src', 'main', 'fake-job-host.sh'), 'utf8');
+  const all = `${FAKE}\n${fakeJobSrc}\n${hostSrc}`;
+  for (const gone of ['SLURMATE_CANDIDATES', 'nominalCandidates', 'pickCandidates',
+    '_candidates']) {
+    assert.equal(all.includes(gone), false, `假站点还留着旧候选端口路径：${gone}`);
+  }
+  assert.match(hostSrc, /SLURMATE_JOB_BOOTSTRAP/, '替身宿主必须要求控制连接引导信息');
+  assert.match(FAKE, /tls\.createServer\(/, '假站点控制器必须走 TLS 控制连接');
+  assert.match(FAKE, /session_register/, '假站点控制器必须处理登记消息');
+  assert.match(FAKE, /port_acquire/, '假站点控制器必须处理端口申请消息');
 });

@@ -15,12 +15,12 @@
 
 ## 〇、协议版本
 
-当前版本：v0.42。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
+当前版本：v0.43。协议版本、客户端版本、服务端版本是同一个号 —— 它们不是
 三件东西，是一件的三个落点。四处声明由 `.github/workflows/checks.yml` 断言。
 
-`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.42`，而
+`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着 `0.43`，而
 `client/package.json` 与 `client/package-lock.json` 的 `version` 是三段
-（`0.42.0`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
+（`0.43.0-rc1`）—— 那个字段同时是 npm 包的版本号。electron-builder 拿 semver 校验
 它，两段会被当场拒掉（`Invalid version`）。协议版本 = 包版本的前两段，断言比的
 就是这四处的前两段。
 
@@ -1166,8 +1166,8 @@ association 求交。客户端不再自己维护一份「用途 → 分区」的
   本站只通报、不拦截，唯一拦得住的是 `package_bytes`，安装器与 `op_plugin_package`
   两侧都拦。
 - 负载里的每一条路径都要再判一遍。解析器已经拒过（§3.3 是一条拒绝规则，
-  不是"遍历时跳过"），而客户端还要自己再判一次：服务端也可能被换过，与
-  `validate_session()` 对会话文件的态度同源。
+  不是"遍历时跳过"），而客户端还要自己再判一次：服务端也可能被换过，不能只信
+  对面已经判过。
 
   任何一条不过就拒绝整份。一个说不清的包本身就是"这份东西不能信"。
   没有任何一条对外应答是按路径逐份取的，路径穿越这个形状只剩"进不进得了包"这一道。
@@ -1416,7 +1416,6 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 | `job_reason` | 排队原因（Slurm 的 `Reason` 原话，如 `Resources` / `JobHeldUser`）。**`Reason=None` 被服务端滤掉**，所以它只在真有原因时出现 |
 | `job_exit_code` | Slurm 的 `ExitCode` 原话（`"143:0"` / `"0:0"`）。**只在 `job_terminal` 为真时出现** —— 批量查询拿不到这个字段，而推送与 `list` 必须逐字同构；未结束时它本来也只是占位值 |
 | `job_restarts` | Slurm 的 `Restarts` 原话（字符串形式的整数）。**只在 `job_terminal` 为真时出现**。重启过就要说出来：作业被重新排队之后跑着的东西是新的 |
-| `enroll_problem` | 作业已经在运行、而登记没有在进行的那个原因（`load_session_file()` 给的那个串，如 `component_group_or_world_writable`）。**只在确实停在那里超过一分钟时出现**；缺席 = 没有这个问题。界面据此说「站点还没有完成登记」并带上原因 |
 | `auth_password` | 只在会话处于 `ACL_STATES` 时返回 |
 
 > `job_terminal` 是判定，不是状态名：客户端不许自己判。
@@ -1497,7 +1496,7 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 
 目录链从 `.slurmate` 开始，不含家目录：家目录归用户处置，站点缺省可能是
 `0775`；本系统保证的只有 `.slurmate` 及其子目录（属主本人或 root、
-`mode & 0o022 == 0`）。会话文件那一条链同理。
+`mode & 0o022 == 0`）。
 
 归属：照 [`status`](#status) —— 不属于调用者的会话与不存在的会话回同一个
 `3 not_found`。不给 `session_id` 也是这一个答案：日志是逐会话的东西，没有"默认最新
@@ -1595,7 +1594,7 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 
 成功 data：`{"session_id": "<sid>", "keeper": "<我的 client_id>", "was": "<原来那个>" | null}`
 
-这条 op 只改一格：`keeper`。作业、ACL、nft 规则、会话文件、端口、
+这条 op 只改一格：`keeper`。作业、ACL、nft 规则、端口、
 `last_hb_socket`、`state`，一个都不动。
 
 理由就是这条功能的意义：用户只是换了一台电脑看同一个作业（「布局之类的不同无所谓，
@@ -1653,18 +1652,18 @@ GRES 是管理员自定义的（`GresTypes` + `gres.conf`），名字与型号�
 
 | `scontrol` 的答案 | 判 | 后果 |
 |---|---|---|
-| 查不到（控制器可达） | 确认不存在 | 拆：删 ACL / 删会话文件 → 终态 |
+| 查不到（控制器可达） | 确认不存在 | 拆：删 ACL、租约与口令 → 终态 |
 | 查到了，且状态是**真终态** | 确认停了 | 同上 |
 | 查到了，状态非终态（含 `CANCELLING`） | **还在** | **不拆**，重发 `scancel`（有节流），留在 `releasing` |
 | 联系不上控制器 | **问不到** | **不拆**，也不重发（重发只会以同样的方式失败） |
 
-落哪个终态不都是 `released`：`rejected`（会话文件校验失败）与
+落哪个终态不都是 `released`：`rejected`（登记校验失败）与
 `expired`（登记超时 / 排队超时）也走这一道闸，过闸之后落回各自的终态名字。
 所以客户端看到 `rejected` / `expired` 时，作业已经确认消失了。这两条路
 **必须**走同一道闸 —— 自己 `scancel` 一次就跳终态、把返回值丢掉，正是账本 F32
 记的那个形状。
 
-一个杀不掉的作业会让会话一直停在 `releasing`，而它的 ACL、口令文件、会话文件一样都
+一个杀不掉的作业会让会话一直停在 `releasing`，而它的 ACL、租约与口令一样都
 不删，用户仍然连得进去，看得见它还在烧。
 
 `note` 里记的是为什么走到这里（`goodbye` / `orphaned` / `job_gone` / `job_<状态>` /
@@ -1891,10 +1890,10 @@ tick 刷新的那份缓存。`users` 是"现在连着的用户"，tick 按用户
    │                                        │                                   │
    │   （每 3 秒）                          │                                   │
    │── {"op":"status","session_id":"…"} ───► │                                   │
-   │◄─ {… "state":"submitted",             │   ← 守护进程每 tick 读会话文件     │
+   │◄─ {… "state":"submitted",             │   ← 作业运行、等待控制连接登记     │
    │      "tunnel_target":null} ─────────── │                                   │
    │        …                               │                                   │
-   │◄─ {… "state":"enrolled",              │   ← 会话文件校验通过，ACL 已装     │
+   │◄─ {… "state":"enrolled",              │   ← 控制连接登记通过，ACL 已装     │
    │      "tunnel_target":"192.0.2.11:55017",
    │      "auth_password":"…"} ──────────── │                                   │
    │                                        │                                   │

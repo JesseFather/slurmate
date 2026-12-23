@@ -3744,9 +3744,9 @@ test('假站点真的把这个插件的作业侧跑起来：隧道那头是它�
   const hz = await fetch(`http://127.0.0.1:${port}/healthz`);
   assert.equal(hz.status, 200, '作业侧那个服务要真的应答');
 
-  // ── ② 口令是作业侧生成的，不是假站点写死的那一个 ──
+  // ── ② 口令是作业侧生成的，经控制连接登记进会话表 ──
   assert.ok(typeof sess.auth_password === 'string' && sess.auth_password.length >= 8,
-    `会话文件里该有作业侧生成的口令，实际 ${JSON.stringify(sess.auth_password)}`);
+    `登记里该有作业侧生成的口令，实际 ${JSON.stringify(sess.auth_password)}`);
 
   // ── ③ 日志是它自己说的：宿主那几行 + 作业侧那句 log，而且落在一个真的文件上 ──
   const jl = await invoke('app:jobLog', { session_id: sess.session_id, lines: 200 });
@@ -3830,8 +3830,10 @@ test('作业侧无法启动，会话不许判成功，而原因要说得出是�
   assert.equal(jl.ok, true, JSON.stringify(jl));
   assert.match(jl.data.out.text, /这个插件在这台机器上无法启动：本机没有 web-demo/,
     '作者的原话要在日志里 —— 那正是他排查的起点');
-  assert.match(jl.data.err.text, /所有候选端口都失败了/,
-    '宿主那一句也要在（说的是"每一个候选都试过了"）');
+  assert.match(jl.data.err.text, /控制流程失败（stage=port）/,
+    '宿主那一句也要在（说的是端口申请这一步失败了）');
+  assert.match(jl.data.err.text, /端口换号次数用尽/,
+    '控制器那句原因也要在（说的是换号次数到了上限）');
   assert.equal(jl.data.out.truncated, false);
 });
 

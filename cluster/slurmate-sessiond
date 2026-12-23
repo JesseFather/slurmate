@@ -24,7 +24,7 @@ slurmate-sessiond — Slurmate 会话守护进程
    哪个 uid 提交的"，这是整个防伪造体系的支点。作业里跑什么由插件决定，
    而插件是扫出来的（`<prefix>/share/slurmate/plugins/`），本文件里没有
    任何一个插件的名字。
-2. 从用户家目录的会话文件发现作业实际落在哪个节点、哪个端口。
+2. 通过作业控制连接接收作业申报的节点与端口；控制器不读用户家目录的会话文件。
 3. 按【作业】维度维护 nftables ACL（独立的 inet slurmate 表），寿命 = 作业寿命。
 4. 心跳判活、到期续期、孤儿释放、崩溃恢复。
 5. 通过 unix socket 为 slurmate CLI 提供 RPC（身份取自 SO_PEERCRED）。
@@ -72,14 +72,14 @@ import time
 #   第四处（package-lock）容易漏：`npm ci` 不比较 lock 里根那个
 #   version 字段，所以它可能停在旧值而没人发现。
 #   规则见下面「版本号：两套方案」。
-VERSION = "0.42"
+VERSION = "0.43"
 # 发布标识：这一份是哪一个预览版（或正式版）。`--version`、`daemon` 应答里那
 #   一格、审计与启动日志报它，站点包名也用它。形状是 `VERSION` 后面跟可选的
 #   `-<后缀>`；正式版没有后缀，那时它与 `VERSION` 逐字相同。
 #   它不是协议版本：`ping` 报的仍是 `VERSION`。rc 与正式版之间的协议
 #   完全一样，把它报成两个号会让客户端判成"对面不是我们的守护进程"。
 #   与 `cluster/slurmate` 的那一行必须相同，由 .github/workflows/checks.yml 断言。
-RELEASE = "0.42"
+RELEASE = "0.43-rc1"
 # 这一版在基线之上多支持的几样东西。客户端据此决定用不用新行为，而不是
 #   拿版本号猜 —— 后者在 0.y 期间连拦都不拦（见 docs/PROTOCOL.md〈三方〉）。
 # 缺省即基线：不在这一个列表里的，客户端必须按最老的行为处理。
@@ -89,26 +89,10 @@ PING_CAPS = (
     # 缺省提交把候选分区整列交给 Slurm（`partition` 报 null + `partitions` 一列）。
     "submit.any_partition",
 )
-SCHEMA_VERSION = 1
-
-# 会话文件里允许出现的字段（白名单）。任何未知字段一律忽略，类型不符即拒。
-SESSION_FILE_FIELDS = {
-    "schema", "session_id", "job_id", "uid", "user", "partition", "node", "node_ip",
-    "service_port", "tunnel_target", "state", "job_started_at", "written_at",
-    "job_hb_at", "auth_mode", "auth_password",
-    "slurm_restart_number", "exit_code",
-    # 服务的种类与它的 pid。
-    "service_kind", "service_pid",
-    # 作业内服务的主机公钥。客户端把它写进自己的 known_hosts 再连，
-    # 这样那边就能用 StrictHostKeyChecking yes 而不是首次信任。
-    # 有界面的插件的作业写的是空串（它没有主机密钥）。
-    "ssh_host_key",
-}
-
 # 会话状态机
-ST_RESERVED = "reserved"     # 已分配候选端口，尚未提交
-ST_SUBMITTED = "submitted"   # sbatch 已返回 job_id，等待作业跑起来 + 会话文件
-ST_ENROLLED = "enrolled"     # 作业在跑、会话文件校验通过、ACL 已装
+ST_RESERVED = "reserved"     # 预留中的会话，尚未提交
+ST_SUBMITTED = "submitted"   # sbatch 已返回 job_id，等待作业跑起来 + 控制连接登记
+ST_ENROLLED = "enrolled"     # 作业在跑、控制连接登记通过、ACL 已装
 ST_SUSPECT = "suspect"       # 心跳丢失 > suspect_after：判定网络闪断，什么都不做
 ST_ORPHANED = "orphaned"     # 心跳丢失 > orphan_after：判定异常退出，已发 scancel
 ST_RELEASING = "releasing"   # 正在拆除
@@ -122,15 +106,15 @@ ACL_STATES = (ST_ENROLLED, ST_SUSPECT, ST_ORPHANED, ST_RELEASING)
 
 # ── 「占着位置」的会话 ──────────────────────────────────────────────────────
 #
-# 一个会话占着一份位置：一行数据库记录、一位候选端口、用户的一个名额。
+# 一个会话占着一份位置：一行数据库记录、用户的一个名额。
 # 而「占着位置」与「被放行」不是同一件事，所以这里有两个集合而不是一个：
 #
 #     被放行（nft 规则该不该在）  ← 只有 ACL_STATES，与规则严格一一对应
 #     占着位置（端口避让、名额）  ← 上面那个 ∪ {reserved, submitted}
 #
-# 一个还在排队的会话没有 ACL 规则（规则在登记时才装），但它已经占着一个候选
-#   端口、也占着用户的一个名额。把两者并成一个，症状是 `op_doctor` 拿它去和规则数
-#   比，于是"排着一个队"就报"规则数与会话数不一致"，指向一个不存在的问题。
+# 一个还在排队的会话没有 ACL 规则（规则在登记时才装），但它已经占着用户的一个
+#   名额。把两者并成一个，症状是 `op_doctor` 拿它去和规则数比，于是"排着一个队"
+#   就报"规则数与会话数不一致"，指向一个不存在的问题。
 OCCUPYING_STATES = (ST_RESERVED, ST_SUBMITTED) + ACL_STATES
 
 
@@ -718,9 +702,9 @@ RESERVED_TTL = 600
 # 两条都只对 `submitted` 的会话成立（作业已提交、还没登记上），而它们的判据是
 # 作业在做什么，不是会话停在哪个状态，所以名字按作业那一侧取：
 #
-#   · ENROLL_TTL，作业已经在跑（RUNNING），而它的会话文件迟迟不出现。
-#     1800 秒是个很宽的窗口：作业起来之后写那份文件是几秒的事（run.sbatch
-#     一挑到端口就写），半小时还没写出来说明它卡住了。
+#   · ENROLL_TTL，作业已经在跑（RUNNING），而控制连接迟迟没有登记。
+#     1800 秒是个很宽的窗口：作业起来之后连控制器申请端口、登记是几秒的事，
+#     半小时还没登记说明它卡住了。
 #   · QUEUED_TTL，作业一直没跑起来（排队 / 被 hold / 暂停 / 在重排）。
 #
 # 这两个数必须分开，理由是代价不对称：
@@ -737,13 +721,6 @@ RESERVED_TTL = 600
 ENROLL_TTL = 1800
 QUEUED_TTL = 86400
 RELEASED_KEEP = 600
-# 作业跑起来之后，会话文件读不出来多久才值得说一句。
-#
-# 十几秒是正常的等待窗口（文件刚写完、NFS 缓存还没跟上）。过了它还没有一个
-#   原因，那件事就要有声音：用户界面上是「排队中」，作业却在正常运行、日志照常
-#   输出，而在这条之前要等到 ENROLL_TTL（半小时）才有一行日志（2026-10-19 真机，
-#   100% 复现）。作业一被回收，那句"迟到半小时的日志"没有任何用处了。
-ENROLL_PROBLEM_GRACE = 15
 # "作业查不到"要连续确认多少个 tick 才认定结束（防 scontrol 瞬时不稳）
 JOB_MISSING_CONFIRM_TICKS = 3
 
@@ -779,7 +756,7 @@ RELEASE_RETRY_SECONDS = 60
 #     只有真终态才释放，其余一律保留。
 #
 # 为什么缺省必须落在"保留"：begin_release() 只改状态，真正的拆除在下一个 tick
-#   的 phase_release() 里（删 nft 规则 + 删用户家目录里的会话文件），而没有任何
+#   的 phase_release() 里（删 nft 规则 + 删租约与口令），而没有任何
 #   路径能改回去。判错一次就没了，作业还在跑，防护已经拆掉。
 #   反过来的判错（该释放的没释放）有 JOB_MISSING 那条路在 3 个 tick 之后兜住。
 #   两个方向的代价不对称，所以缺省在安全侧。
@@ -804,17 +781,6 @@ CONDITIONAL_TERMINAL_JOB_STATES = frozenset(("PREEMPTED", "TIMEOUT"))
 # 只持续几秒的那几个暂态（COMPLETING / STAGE_OUT / SIGNALING / RESIZING）正常
 # 不会触发它；会触发的是 epilog 挂住、或者作业被 held 住永远排不上。
 STUCK_JOB_SECONDS = 1800
-
-# "会话文件读不到"这件事多久再说一次，见 note_enrollment_file_missing()。
-#
-# 取这个数的理由不是"多久合适"，而是不节流时它是多少：那件事发生在
-#    每一个 RUNNING 会话的每一个 tick（缺省 2 秒），也就是一个会话
-#    每分钟 30 行，一直写到作业结束或者有人来管。静默的反面不是"话多"，
-#    是把同一个日志里有用的话埋掉，而日志正是排查时唯一能看的东西。
-#
-# 与 STUCK_JOB_SECONDS 同为 1800 是巧合，不是同一件事：那一个是"停多久算
-#   异常"，这一个是"同一句话多久重复一次"。两条都可以各自改。
-ENROLL_FILE_WARN_SECONDS = 1800
 
 # ── 续期（站点可配：`renew_increment` / `renew_threshold` / `renew_max_total`）──
 #
@@ -2060,8 +2026,6 @@ SLURM_COMMANDS = ("sbatch", "scancel", "squeue", "scontrol", "sacctmgr",
 #   不是站点的事实，所以它们各自住在那个插件的配置里，而不是在顶层排成一排。
 GLOBAL_KEYS = frozenset([
     "range_start", "range_end", "reserved_ranges",
-    # 过渡期保留的旧键：解析时警告，不再决定分配。
-    "candidates_per_session",
     # 服务端口账本与控制连接。
     "max_service_ports_per_session", "port_attempts",
     "port_conflict_cooldown", "port_assign_timeout",
@@ -2136,8 +2100,6 @@ RELOAD_CLASS = {
     # ── 随时可热 ──────────────────────────────────────────────────────────
     # 缺省插件：只决定"以后不带 service_kind 的提交落到哪个插件上"。
     "default_plugin": RELOAD_HOT,
-    # 旧端口候选数：过渡期只解析、不再影响分配。
-    "candidates_per_session": RELOAD_HOT,
     # 端口账本与作业启动参数：只影响此后的申请与提交，不动已建租约。
     "max_service_ports_per_session": RELOAD_HOT,
     "port_attempts": RELOAD_NOTICE,
@@ -4763,7 +4725,7 @@ def plugin_jobsh_problems(pname, text):
 ，一句话指不回这个文件。
       ③ 其余函数必须带 `_<短名>_` 前缀。 一份脚本里只有一个插件，所以插件
          之间不会再撞；但插件盖掉宿主的函数（log / cleanup /
-         write_session / pick_port_and_start …）仍然是静默的，症状是
+         write_session …）仍然是静默的，症状是
          "清理没跑""日志少了几行"这类指不回任何一个文件的现象。
     契约钩子有 start_ / precheck_ / cleanup_ / service_ports_ 四个。
     """
@@ -4801,8 +4763,8 @@ def plugin_jobsh_problems(pname, text):
         out.append(
             "文件里定义了没有命名空间的函数：%s\n"
             "        它会被拼进作业脚本，而宿主自己的函数（log / cleanup / "
-            "write_session /\n"
-            "        pick_port_and_start …）都是没有后缀的动词，一个同名的"
+            "write_session …）\n"
+            "        都是没有后缀的动词，一个同名的"
             "插件函数会\n"
             "        把它们静默盖掉，症状是「清理没跑」「日志少了几行」，"
             "指不回这个文件。\n"
@@ -5457,10 +5419,10 @@ class PluginConfig(object):
 
     @property
     def session_auth_mode(self):
-        """这个插件的会话用什么认证方式，会写进会话文件、交给客户端。
+        """这个插件的会话用什么认证方式，会随登记写进数据库并交给客户端。
 
         需要公钥的插件：`publickey`。它用客户端带上来的那把公钥认证，
-        会话文件里根本没有口令（run.sbatch 那条分支不生成口令）。
+        不生成口令。
 
         其余插件：用它那份配置里的 enum 键（某个插件的 `auth_mode`）。插件一个
         enum 键都没有时是 `none`，那表示「框架不知道有什么客户端侧的认证步骤」，
@@ -5788,7 +5750,7 @@ def reserved_ports_warning(cfg, raw=None):
     """端口池与本机 `ip_local_reserved_ports` 重叠吗。重叠返回一句，否则 None。
 
     这是运行环境的事实，不是配置，所以它进不了 `validate()`（那里每一条
-      都让守护进程拒绝启动，而这一条只意味着"偶尔要多试几个候选端口"）。
+      都让守护进程拒绝启动，而这一条只意味着"偶尔要多试几个端口"）。
       调用方打一条，退出码不动。
 
     判据只能有一份；它跟着 `--check` 进了 `ExecStartPre`
@@ -5811,7 +5773,7 @@ def reserved_ports_warning(cfg, raw=None):
             return ("端口池 %d-%d 与内核的 ip_local_reserved_ports 里的 %d-%d "
                     "重叠（%s = %s）。\n"
                     "        这不会让 nft 规则失效（它匹配 dport），只会让作业"
-                    "偶尔多试几个候选端口。\n"
+                    "偶尔多试几个端口。\n"
                     "        要消掉它：把本区间从 %s 里去掉，或者把端口池移走。"
                     % (cfg.port_start, cfg.port_end, a, b,
                        IP_LOCAL_RESERVED_PORTS, raw.strip(),
@@ -5958,7 +5920,6 @@ GLOBAL_DUMP_KEYS = (
     ("range_start", "port_start", "int"),
     ("range_end", "port_end", "int"),
     ("reserved_ranges", "reserved_ranges", "ranges"),
-    ("candidates_per_session", "candidates_per_session", "int"),
     ("max_service_ports_per_session", "max_service_ports_per_session", "int"),
     ("port_attempts", "port_attempts", "int"),
     ("port_conflict_cooldown", "port_conflict_cooldown", "int"),
@@ -6219,13 +6180,6 @@ class Config(object):
         # ── 端口池 ──
         self.port_start = getint("range_start", 61000)
         self.port_end = getint("range_end", 65530)
-        # 过渡期旧键：保留属性供旧配置检查与警告使用，不再参与分配。
-        self.candidates_per_session = getint("candidates_per_session", 6)
-        self.deprecated_warnings = []
-        if "candidates_per_session" in raw:
-            self.deprecated_warnings.append(
-                "配置里的 candidates_per_session 已弃用，不再决定分配；"
-                "服务端口由控制器按运行节点逐槽位分配。")
         self.max_service_ports_per_session = getint(
             "max_service_ports_per_session", 10)
         self.port_attempts = getint("port_attempts", 6)
@@ -6287,7 +6241,6 @@ class Config(object):
         self.socket_path = SOCKET_PATH
         self.state_dir = STATE_DIR
         self.db_path = os.path.join(STATE_DIR, "claims.db")
-        self.rejected_dir = os.path.join(STATE_DIR, "rejected")
         self.log_dir = LOG_DIR
         self.audit_log = os.path.join(LOG_DIR, "audit.log")
         self.tick_seconds = TICK_SECONDS
@@ -6304,7 +6257,6 @@ class Config(object):
         self.released_keep = RELEASED_KEEP
         self.job_missing_confirm_ticks = JOB_MISSING_CONFIRM_TICKS
         self.stuck_job_seconds = STUCK_JOB_SECONDS
-        self.enroll_file_warn_seconds = ENROLL_FILE_WARN_SECONDS
         self.release_retry_seconds = RELEASE_RETRY_SECONDS
         # ── 续期 ──
         # 增量是规范化串（`scontrol update TimeLimit=+…` 要的就是它），另外两格
@@ -6435,6 +6387,10 @@ class Config(object):
           库一律拒绝启动，人来删。claims.db 可以放心删：它记的是"这个 job_id 是
           我代表哪个 uid 提交的"，丢了之后 recover_from_rules() 会从 nft 规则重建。
 
+        旧格式会话预检也在这里做一次：版本 1 的库看 `candidates`，版本 2 的库看
+          `legacy_candidates`、`file_inode`、`file_ctime`。还有活跃的旧格式会话时
+          拒绝启动并逐条列出，等旧作业结束或取消后再继续升级。
+
         判据是从 SCHEMA_SQL 现算的（见 _required_session_columns），不是手写
           一张列清单：清单会漂，而漂了之后的表现是"合法的库被拒绝启动"。代价是
           加列从此要删库，这是刻意的，本版不留"自动补列"那条路（它在旧库上
@@ -6447,6 +6403,7 @@ class Config(object):
                                    timeout=5)
         except sqlite3.Error:
             return []                       # 读不到（多半是权限），不当作错误
+        old_rows = []
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
             meta_cols = {r[1] for r in conn.execute("PRAGMA table_info(meta)")}
@@ -6459,6 +6416,13 @@ class Config(object):
                         version = int(row[0])
                     except (TypeError, ValueError):
                         version = -1
+            if cols:
+                if version is None and cols == V1_SESSION_COLUMNS:
+                    version = 1
+                elif version is None and cols == _required_session_columns():
+                    version = DB_SCHEMA_VERSION
+                if version in (1, DB_SCHEMA_VERSION):
+                    old_rows = old_format_session_rows(conn, cols)
         except sqlite3.Error:
             return []
         finally:
@@ -6466,11 +6430,7 @@ class Config(object):
         if not cols:
             return []                       # 表还不存在，Store 会建
         if version is None:
-            if cols == V1_SESSION_COLUMNS:
-                return []                   # 版本 1，Store 启动时自动迁移
             required = _required_session_columns()
-            if cols == required:
-                return []
             missing = sorted(required - cols)
             extra = sorted(cols - required)
             diff = []
@@ -6487,20 +6447,23 @@ class Config(object):
                     % (self.db_path, version, DB_SCHEMA_MIN_SUPPORTED,
                        DB_SCHEMA_VERSION, self.db_path)]
         if version == 1:
-            return []
+            return [old_format_sessions_problem(self.db_path, old_rows)] \
+                if old_rows else []
         required = _required_session_columns()
         missing = sorted(required - cols)
         extra = sorted(cols - required)
-        if not missing and not extra:
-            return []
-        diff = []
-        if missing:
-            diff.append("少 %s" % "、".join(missing))
-        if extra:
-            diff.append("多 %s" % "、".join(extra))
-        return ["数据库 %s 的 sessions 表与本版不一致（%s）。"
-                "请先备份再删除该库重启：rm -f %s"
-                % (self.db_path, "；".join(diff), self.db_path)]
+        if missing or extra:
+            diff = []
+            if missing:
+                diff.append("少 %s" % "、".join(missing))
+            if extra:
+                diff.append("多 %s" % "、".join(extra))
+            return ["数据库 %s 的 sessions 表与本版不一致（%s）。"
+                    "请先备份再删除该库重启：rm -f %s"
+                    % (self.db_path, "；".join(diff), self.db_path)]
+        if old_rows:
+            return [old_format_sessions_problem(self.db_path, old_rows)]
+        return []
 
     def validate(self):
         """启动时自检。任何一条不满足都拒绝启动，宁可不起，也不要带病运行。"""
@@ -6943,6 +6906,44 @@ def tls_state_digest(cfg):
     return h.hexdigest()
 
 
+def old_format_session_rows(conn, cols):
+    """列出仍然活跃的旧格式会话。
+
+    旧架构的会话靠会话文件登记，版本 1 的 `candidates` 与版本 2 的
+    `legacy_candidates`、`file_inode`、`file_ctime` 是它们留下的痕迹；新架构
+    不写这几列。只剩终态行时不算：它们不再需要回收，也不影响升级。
+    """
+    conds = []
+    if "candidates" in cols:
+        conds.append("(candidates IS NOT NULL AND candidates != '')")
+    if "legacy_candidates" in cols:
+        conds.append("(legacy_candidates IS NOT NULL AND legacy_candidates != '')")
+    for _c in ("file_inode", "file_ctime"):
+        if _c in cols:
+            conds.append("%s IS NOT NULL" % _c)
+    if not conds:
+        return []
+    q = ",".join("?" * len(OCCUPYING_STATES))
+    sql = ("SELECT session_id, user, job_id, state FROM sessions "
+           "WHERE state IN (%s) AND (%s) ORDER BY created_at"
+           % (q, " OR ".join(conds)))
+    return [tuple(r) for r in conn.execute(sql, OCCUPYING_STATES).fetchall()]
+
+
+def old_format_sessions_problem(path, rows):
+    """旧格式会话挡住升级时的那一屏错误：要列出是哪几条。"""
+    lines = [
+        "数据库 %s 里还有 %d 条旧格式会话；这一版已删除旧会话文件登记路径，"
+        "拒绝启动。请等这些旧作业结束或在 Slurm 里取消后再继续升级："
+        % (path, len(rows))]
+    for r in rows[:50]:
+        lines.append("  session_id=%s user=%s job=%s state=%s"
+                     % (r[0], r[1], r[2] if r[2] is not None else "-", r[3]))
+    if len(rows) > 50:
+        lines.append("  …… 还有 %d 条" % (len(rows) - 50))
+    return "\n".join(lines)
+
+
 def _backup_db(conn, path, target_version):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     base = "%s.pre-v%d-%s" % (path, target_version, stamp)
@@ -7104,6 +7105,11 @@ class Store(object):
                     % (self.path, version, DB_SCHEMA_MIN_SUPPORTED,
                        DB_SCHEMA_VERSION, self.path))
             if version == 1:
+                old_rows = old_format_session_rows(self.conn, cols)
+                if old_rows:
+                    self.close()
+                    raise ValueError(
+                        old_format_sessions_problem(self.path, old_rows))
                 backup = _backup_db(self.conn, self.path, DB_SCHEMA_VERSION)
                 try:
                     _migrate_v1_to_v2(self.conn)
@@ -7112,15 +7118,21 @@ class Store(object):
                     raise RuntimeError(
                         "数据库自动迁移失败，已回滚并保留备份 %s：%s"
                         % (backup, e))
-            elif version == DB_SCHEMA_VERSION and cols != required:
-                missing = sorted(required - cols)
-                extra = sorted(cols - required)
-                self.close()
-                raise ValueError(
-                    "数据库 %s 的 sessions 列集与版本 %d 不一致（少 %s / 多 %s）。"
-                    "请先备份再删除该库重启：rm -f %s"
-                    % (self.path, version, "、".join(missing) or "无",
-                       "、".join(extra) or "无", self.path))
+            elif version == DB_SCHEMA_VERSION:
+                if cols != required:
+                    missing = sorted(required - cols)
+                    extra = sorted(cols - required)
+                    self.close()
+                    raise ValueError(
+                        "数据库 %s 的 sessions 列集与版本 %d 不一致（少 %s / 多 %s）。"
+                        "请先备份再删除该库重启：rm -f %s"
+                        % (self.path, version, "、".join(missing) or "无",
+                           "、".join(extra) or "无", self.path))
+                old_rows = old_format_session_rows(self.conn, cols)
+                if old_rows:
+                    self.close()
+                    raise ValueError(
+                        old_format_sessions_problem(self.path, old_rows))
         self.conn.executescript(SCHEMA_SQL)
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
@@ -7173,15 +7185,6 @@ class Store(object):
             raise
         else:
             self.conn.execute("COMMIT")
-
-    def legacy_avoid_ports(self):
-        """旧排队会话候选端口的全局避让集合。终态会话不再贡献。"""
-        used = set()
-        for s in self.by_state(OCCUPYING_STATES):
-            for tok in (s.get("legacy_candidates") or "").split(","):
-                if tok.strip().isdigit():
-                    used.add(int(tok))
-        return used
 
     def get_lease(self, node_ip, port):
         row = self.conn.execute(
@@ -7527,8 +7530,7 @@ class Nft(object):
         # 这一条 drop 的目标必须是【本集群的一台真节点】。
         #   它是本类唯一能兜住那个上界的地方：三个调用点（reconcile / enroll /
         #   reenroll）都从这里过，而规则的目标地址是这一整条链上唯一能伤到别人的
-        #   那一格（会话文件由用户自己写，写一个别的 IP 进来就能让守护进程替他去
-        #   丢别人的包）。
+        #   那一格（作业申报一个别的 IP，就能让守护进程替他去丢别人的包）。
         #   判据取 Slurm 报的节点地址全集：比任何网段都紧（只会落在真节点上），
         #   不用配置，跨子网的集群也照样成立。
         #   集合拿不到时不判，只记一条 —— 与从前那条交叉核对同一条规矩（宁可留着
@@ -7596,19 +7598,16 @@ LOG_TAIL_DEFAULT_LINES = 200
 def check_private_dir_chain(dirs, uid):
     """逐级 lstat 一条目录链：非符号链接、属主是本人或 root、组/其他不可写。
 
-    返回 `None`（通过）或一个原因串。两个调用方共用这一份：读会话文件
-    （`load_session_file`）与读作业日志（`read_log_tail`），它们守的是同一件事
-    （"这条路径上没有别人插得进手"），而两份实现迟早会漂开，漂的那一份不会报错。
+    返回 `None`（通过）或一个原因串。读作业日志（`read_log_tail`）用它守
+    "这条路径上没有别人插得进手"这件事。
 
-    调用方决定从哪一级开始。两个调用方都从 `.slurmate` 开始，不含家目录：
-    家目录归用户处置（站点缺省可能是 0775），本系统只保证自己那一棵子树。
-    残留风险如实记：家目录可写时，同组的人能改名 `.slurmate`（拒绝服务），
-    但替换不了里面的内容 —— 目录与文件各自的属主、模式、硬链接数仍然逐项校验。
+    从 `.slurmate` 开始，不含家目录：家目录归用户处置（站点缺省可能是 0775），
+    本系统只保证自己那一棵子树。残留风险如实记：家目录可写时，同组的人能改名
+    `.slurmate`（拒绝服务），但替换不了里面的内容 —— 目录与文件各自的属主、
+    模式、硬链接数仍然逐项校验。
 
-    它只管目录。文件那一侧另有一套检查，而且两个调用方故意不一样：
-      会话文件是我们要解析的输入（要求 `mode & 0o077 == 0`），而作业日志是
-      Slurm 建的、模式不由我们定，照抄那一条会让 `slurm-*.err` 永远读不到，
-      而症状看起来像"站点上没有日志"。
+    它只管目录。作业日志是 Slurm 建的、模式不由我们定，所以文件那一侧只判
+    "读得到、不是怪东西"，不要求 `mode & 0o077 == 0`。
     """
     for d in dirs:
         try:
@@ -7646,7 +7645,7 @@ def read_log_tail(dirs, uid, path, lines):
 
     为什么"读不了"要单独说出来，而不是并进 `None`：`None` 是「确实没有」，
       而"这一条安全检查没过"是另一件事。并进去的话，一个模式不对的日志会让你看到
-      "这台站点上没有日志"，而它明明在那里，与 `load_session_file` 那边
+      "这台站点上没有日志"，而它明明在那里，与读日志那一处
       "mode 检查照抄过来会让 slurm-*.out 永远判取不到"是同一类陷阱。
 
     从不读整份：`lseek` 到 `size - CAP` 再读 CAP 个字节。
@@ -7670,7 +7669,7 @@ def read_log_tail(dirs, uid, path, lines):
                 "mtime": None, "text": None, "why": "open_failed:%s" % e.errno}
     try:
         st = os.fstat(fd)
-        # 这里没有 `mode & 0o077 == 0` 那一条（会话文件有），见上面的说明。
+        # 这里没有 `mode & 0o077 == 0` 那一条（日志由 Slurm 建，模式不由我们定）。
         if not stat.S_ISREG(st.st_mode):
             return {"path": path, "bytes": None, "lines": None, "truncated": None,
                     "mtime": None, "text": None, "why": "not_regular"}
@@ -7724,7 +7723,7 @@ def job_log_dir(home):
     它必须两边都挂得着：写它的是计算节点上的作业，读它的是登录节点上的
       守护进程（客户端自己没有任何一条读取路径）。计算节点的本地盘（`/tmp`、
       `/dev/shm`）不满足这一条，这正是"服务日志留在节点本地"那条老路走不通的
-      原因，也是家目录一直是唯一通道的原因（会话文件、口令、心跳走的都是它）。
+      原因，也是家目录一直是唯一通道的原因（日志、口令、心跳走的都是它）。
 
     参数是家目录而不是 uid：家目录怎么来的（NSS）是调用方的事
       （`Sessiond.user_home()` / `Slurm.submit()` 手里的那个），这里只做拼装。
@@ -8635,7 +8634,7 @@ class Slurm(object):
         return list(reversed(rows[-HISTORY_MAX_ROWS:]))
 
     def submit(self, sess, env, home, uid, user, job_script, service_kind,
-               bootstrap=None):
+               bootstrap):
         """以目标用户身份提交作业。返回 (job_id, None) 或 (None, 错误)。
 
         身份切换用 Popen(user=/group=/extra_groups=)（Python 3.9+），
@@ -8643,26 +8642,26 @@ class Slurm(object):
 
         `job_script` / `service_kind` 一路显式传下来，见 build_sbatch_argv。
 
+        每次提交都必须带控制连接引导信息：模板不再接受没有引导信息的旧候选端口
+        流程。引导信息注入在模板标记处，脚本经标准输入交给 sbatch。
+
         日志目录在这里现算（`job_log_dir(home)`），不从调用方传进来：这一层
           手里就有家目录，而"家目录怎么来的"（NSS）是调用方的事。
         """
         logdir = job_log_dir(home)
         if not logdir:
             return None, "无法查询这个 uid 的家目录（NSS），无法确定作业日志的落点"
-        script_input = None
-        if bootstrap is not None:
-            try:
-                with open(job_script, "r", encoding="utf-8") as f:
-                    template = f.read()
-                script_input = inject_job_bootstrap(template, bootstrap)
-            except (OSError, ValueError) as e:
-                return None, "无法生成作业脚本: %s" % e
-            argv = build_sbatch_argv(self.cfg, sess, env, logdir,
-                                     job_script, service_kind,
-                                     script_via_stdin=True)
-        else:
-            argv = build_sbatch_argv(self.cfg, sess, env, logdir,
-                                     job_script, service_kind)
+        if not bootstrap:
+            return None, "缺少作业引导信息"
+        try:
+            with open(job_script, "r", encoding="utf-8") as f:
+                template = f.read()
+            script_input = inject_job_bootstrap(template, bootstrap)
+        except (OSError, ValueError) as e:
+            return None, "无法生成作业脚本: %s" % e
+        argv = build_sbatch_argv(self.cfg, sess, env, logdir,
+                                 job_script, service_kind,
+                                 script_via_stdin=True)
         pw = pwd.getpwnam(user)
         try:
             groups = os.getgrouplist(user, pw.pw_gid)
@@ -8670,8 +8669,7 @@ class Slurm(object):
             groups = [pw.pw_gid]
         try:
             p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               input=(script_input.encode("utf-8")
-                                      if script_input is not None else None),
+                               input=script_input.encode("utf-8"),
                                timeout=30, cwd=home, user=uid, group=pw.pw_gid,
                                extra_groups=groups,
                                env={"PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -9450,14 +9448,6 @@ class Sessiond(object):
         # session_id -> 这次 RUNNING 第一次被观察到的时刻。登记超时从这里算，
         # 不从 submitted_at 算，否则排队超过 enroll_ttl 的作业一起跑就被误收。
         self.job_running_since = {}
-        # session_id -> (第一次读到"会话文件不见了"的时刻, 上一次说这句话的时刻)。
-        # 两个都要：一个用来算"已经持续多久"，一个用来算"该不该再说一次"。
-        # 见 note_enrollment_file_missing()。
-        self.enroll_file_missing = {}
-        # session_id -> 登记没有在进行的那个原因（`load_session_file` 给的那个串）。
-        # 只在作业已经跑起来、而文件过了等待窗口还读不出来时才写；登记上就删。
-        # 见 try_enroll() 与 note_enroll_unreadable()。
-        self.enroll_problem = {}
         # session_id -> 下一次"再 scancel 一次"的时刻（见 phase_release 的闸）。
         # 它只管重试与说话，不管"看一眼作业还在不在"。
         self.release_retry = {}
@@ -9541,8 +9531,6 @@ class Sessiond(object):
           handler 抓即可。
         """
         cfg = self.cfg
-        for _w in getattr(cfg, "deprecated_warnings", []):
-            log.warning("%s", _w)
         # 插件：坏掉的目录在这里逐条说出来。不是启动错误，一个插件坏了不该
         # 带走整个站点，而其余插件照常工作。但静默跳过是绝对不能接受的：那会让
         # "我明明装了啊"变成一句谁也答不上来的话。
@@ -9594,7 +9582,7 @@ class Sessiond(object):
         if errs:
             return False
 
-        for d in (self.cfg.state_dir, self.cfg.rejected_dir, self.cfg.log_dir):
+        for d in (self.cfg.state_dir, self.cfg.log_dir):
             os.makedirs(d, exist_ok=True)
         os.chmod(self.cfg.state_dir, 0o700)
         try:
@@ -10085,7 +10073,7 @@ class Sessiond(object):
 
         不实现这一步的后果：DB 一丢，reconcile() 会把所有规则当成孤儿删掉，
         在跑的会话瞬间失去防护，而且因为 DB 里没有 job_id 归属，它们永远
-        无法重新登记（会话文件即使还在也没用）。
+        无法重新登记。
         """
         rules = self.nft.session_rules()
         if not rules:
@@ -10169,7 +10157,7 @@ class Sessiond(object):
                 account=job.get("Account", "?"), cpus=0, mem="",
                 requested_time=job.get("TimeLimit", "?"), job_id=job_id,
                 state=ST_ENROLLED, node=node, node_ip=node_ip,
-                service_port=primary, legacy_candidates=str(primary),
+                service_port=primary,
                 service_port_count=len(slots), job_restart=0,
                 # 规则里写了哪个插件就填哪个；老规则没有这一段，仍然是 NULL
                 #   （不猜）。种类（service_kind）依旧不填 —— 规则里没有它。
@@ -10316,26 +10304,21 @@ class Sessiond(object):
             if jstate == "RUNNING":
                 self.job_stuck.pop(s["session_id"], None)
                 if s["state"] == ST_SUBMITTED:
-                    if not s.get("token_hash"):
-                        self.try_enroll(s, job)
-                    else:
-                        since = self.job_running_since.setdefault(
-                            s["session_id"], now)
-                        waited = now - since
-                        if waited > self.cfg.enroll_ttl:
-                            log.warning("会话 %s（job=%s）在跑却迟迟没有控制"
-                                        "连接登记，已等 %d 秒，回收并取消作业",
-                                        s["session_id"], s["job_id"], waited)
-                            self.audit("expired", session=s["session_id"],
-                                       reason="enroll_timeout",
-                                       job=s["job_id"],
-                                       detail="no_control_register",
-                                       seconds=waited)
-                            self.begin_release(s, "enroll_timeout:no_register",
-                                               final_state=ST_EXPIRED)
+                    since = self.job_running_since.setdefault(
+                        s["session_id"], now)
+                    waited = now - since
+                    if waited > self.cfg.enroll_ttl:
+                        log.warning("会话 %s（job=%s）在跑却迟迟没有控制"
+                                    "连接登记，已等 %d 秒，回收并取消作业",
+                                    s["session_id"], s["job_id"], waited)
+                        self.audit("expired", session=s["session_id"],
+                                   reason="enroll_timeout",
+                                   job=s["job_id"],
+                                   detail="no_control_register",
+                                   seconds=waited)
+                        self.begin_release(s, "enroll_timeout:no_register",
+                                           final_state=ST_EXPIRED)
                 else:
-                    if not s.get("token_hash"):
-                        self.refresh_enrollment(s, job)
                     self.maybe_renew(s, job)
                 continue
 
@@ -10351,8 +10334,8 @@ class Sessiond(object):
             #      · 少了 `submitted` 那一半，一条已经登记、正在用的会话
             #        在作业被挂起时会被回收，而那是用户在跑的东西；
             #      · 少了这一句，一条永远排不上队的会话永远停在 `submitted`，
-            #        而 `OCCUPYING_STATES` 含它，它占着一个候选端口 + 用户的一个
-            #        配额位，缺省 `max_sessions_per_user=1` 下那个用户再也开不了
+            #        而 `OCCUPYING_STATES` 含它，它占着用户的一个配额位，
+            #        缺省 `max_sessions_per_user=1` 下那个用户再也开不了
             #        新会话（`phase_pending` 只收 reserved，`phase_gc` 只收终态，
             #        没有任何阶段看它）。
             #
@@ -10462,242 +10445,6 @@ class Sessiond(object):
         self.audit("release_waiting", session=sid, job=s["job_id"], why=why,
                    job_state=jstate, cancel_ok=again)
 
-    def try_enroll(self, s, job):
-        """作业已经在跑、却还没登记上的会话：只有这一条路。
-
-        走到这里的会话，它的作业是 RUNNING 的（`phase_running` 那条分派），
-          所以这里用的是 `enroll_ttl`，不是 `queued_ttl`，后者管的是
-          "作业从提交起就没跑起来"，判在 `phase_running` 的非 RUNNING 分支里
-          （见那两个常量的注解，以及账本 F27）。
-        """
-        now = now_ts()
-        # 从提交到现在多久。两个分支都要用它判"过了正常的等待窗口没有"。
-        waited = now - (s["submitted_at"] or s["created_at"])
-        info, why = self.load_session_file(s["uid"], s["job_id"])
-        # `starting` 是作业刚起来、服务还没开始监听时写下的那一份（见 run.sbatch
-        #   的 `write_session "starting"`）。它不是"校验没过"，而是"还没到"：
-        #   把它当成拒绝，这个窗口里的每一次 tick 都会变成一次误杀 —— 用户的
-        #   第一次提交被 scancel，过一会儿重试又好了（2026-10-17 真站点）。
-        #   与"文件还没出现"走同一条路：等，上限仍是 enroll_ttl。
-        if info is not None and str(info.get("state") or "") == "starting":
-            info, why = None, "starting"
-        if info is None:
-            # 作业在跑、而登记没有在进行。这句话从前要等到 `enroll_ttl` 才有：
-            #   用户界面上是「排队中」，作业却在正常运行、日志照常输出，而唯一
-            #   的线索要等半小时（2026-10-19 真机，100% 复现）。过了正常的
-            #   等待窗口就把原因留下来 —— 日志一行、审计一条，视图里也带一格。
-            if waited >= ENROLL_PROBLEM_GRACE:
-                self.enroll_problem[s["session_id"]] = why
-                self.note_enroll_unreadable(s, why)
-            if waited > self.cfg.enroll_ttl:
-                log.warning("会话 %s（job=%s）迟迟未登记（%s），回收并取消作业",
-                            s["session_id"], s["job_id"], why)
-                # 不在这里 scancel，也不在这里写终态（账本 F32）。
-                #   交给 begin_release → phase_release 那道闸：它先确认作业真的
-                #   停了，然后才拆 ACL / 会话文件。若这里直接 `self.slurm.cancel(...)`
-                #   加一句 `state=ST_EXPIRED` 而丢掉返回值，scancel 失败时作业会
-                #   继续占着节点跑到 TimeLimit，而这条会话不在 phase_running 的扫描
-                #   集合里、也不在 ACL_STATES 里，再也没人回收它（与 F12/F13 同形）。
-                self.audit("expired", session=s["session_id"], reason="enroll_timeout",
-                           job=s.get("job_id"), detail=why)
-                self.begin_release(s, "enroll_timeout:%s" % why,
-                                   final_state=ST_EXPIRED)
-            return
-
-        ok, why = self.validate_session(s, info, job)
-        if not ok:
-            self.reject(s, why, info)
-            return
-
-        node_ip = info["node_ip"]
-        port = int(info["service_port"])
-        existing = self.store.get_lease(node_ip, port)
-        if existing and existing["session_id"] != s["session_id"]:
-            log.error("拒绝旧会话 %s：端口 %s:%d 已被新流程租约占用",
-                      s["session_id"], node_ip, port)
-            self.reject(s, "legacy_port_taken", info)
-            return
-        ok, detail = self.nft.add_session_rule(node_ip, port, s["uid"],
-                                              s["job_id"], s.get("service_plugin"))
-        if not ok:
-            log.error("会话 %s 装 ACL 失败: %s（下个 tick 重试）", s["session_id"], detail)
-            # 文件读得出来、校验也过了，卡在装规则这一步：与文件读不出来同一个
-            #   症状（作业在跑、界面一直「排队中」），所以走同一格。没有这一格
-            #   的话，这条路上唯一的线索只写在守护进程的日志里，而用户看不到
-            #   那份日志（2026-10-19 真机第二次复现）。
-            if waited >= ENROLL_PROBLEM_GRACE:
-                self.enroll_problem[s["session_id"]] = "acl_failed: %s" % detail
-                self.note_enroll_acl_failed(s, detail)
-            return
-
-        with self.store.immediate():
-            if existing is None:
-                self.store.insert_lease(node_ip, port, s["session_id"],
-                                        s["job_id"], 0, "in_use", 1, now, None)
-            else:
-                self.store.update_lease(node_ip, port, state="in_use",
-                                        expires_at=None)
-            self.store.update(
-                s["session_id"], state=ST_ENROLLED, node=info.get("node"),
-                node_ip=node_ip, service_port=port, enrolled_at=now,
-                file_inode=info.get("_inode"), file_ctime=info.get("_ctime"),
-                job_started_at=info.get("job_started_at"),
-                auth_mode=info.get("auth_mode", "password"),
-                last_hb_socket=s["last_hb_socket"] or now, note=None)
-        # 登记上了：原因那一格与节流状态都该走 —— 它们说的是"还没登记"。
-        self.enroll_problem.pop(s["session_id"], None)
-        self.enroll_file_missing.pop(s["session_id"], None)
-        self.audit("enrolled", session=s["session_id"], uid=s["uid"],
-                   job=s["job_id"], node=info.get("node"), node_ip=node_ip,
-                   port=port, rule=detail)
-        log.info("会话登记: %s (uid=%d job=%s) → %s:%d",
-                 s["session_id"], s["uid"], s["job_id"], node_ip, port)
-
-    def note_enroll_unreadable(self, s, why):
-        """作业在跑、会话文件读不出来：首报立刻说，之后按同一个间隔节流。
-
-        与 `note_enrollment_file_missing` 共用那张表与那个间隔：两者问的是同一
-          件事（"这个用户的会话文件怎么读不出来"），只是会话在登记前还是登记后。
-          分开两张表的话，同一个原因会在前后各说一遍，而它们本是同一句。
-        """
-        sid = s["session_id"]
-        now = now_ts()
-        seen = self.enroll_file_missing.get(sid)
-        if seen is None:
-            self.enroll_file_missing[sid] = (now, now)
-            log.warning("会话 %s（job=%s）的会话文件读取失败（%s）：作业已经在运行，"
-                        "而登记没有进行。", sid, s["job_id"], why)
-            self.audit("enroll_file_unreadable", session=sid, job=s["job_id"],
-                       why=why, seconds=0)
-            return
-        first_seen, last_said = seen
-        if now - last_said < self.cfg.enroll_file_warn_seconds:
-            return
-        self.enroll_file_missing[sid] = (first_seen, now)
-        log.warning("会话 %s（job=%s）的会话文件仍然读取失败（%s），已持续 %d 秒；"
-                    "作业仍在运行。", sid, s["job_id"], why, now - first_seen)
-
-    def note_enroll_acl_failed(self, s, detail):
-        """作业在跑、登记卡在装 ACL 规则：首报立刻说，之后按同一个间隔节流。
-
-        与 `note_enroll_unreadable` 共用那张表与那个间隔：两者说的是同一件事
-          （"这条会话登记不上"），只是卡在哪一步。分开两套节流的话，两种原因
-          交替出现时会各说一遍，而用户要的是"现在卡在哪"。
-        """
-        sid = s["session_id"]
-        now = now_ts()
-        seen = self.enroll_file_missing.get(sid)
-        if seen is None:
-            self.enroll_file_missing[sid] = (now, now)
-            log.warning("会话 %s（job=%s）装 ACL 规则失败（%s）：作业已经在运行，"
-                        "而登记没有进行。", sid, s["job_id"], detail)
-            self.audit("enroll_acl_failed", session=sid, job=s["job_id"],
-                       detail=detail, seconds=0)
-            return
-        first_seen, last_said = seen
-        if now - last_said < self.cfg.enroll_file_warn_seconds:
-            return
-        self.enroll_file_missing[sid] = (first_seen, now)
-        log.warning("会话 %s（job=%s）的 ACL 规则仍然安装失败（%s），已持续 %d 秒；"
-                    "作业仍在运行。", sid, s["job_id"], detail, now - first_seen)
-
-    def refresh_enrollment(self, s, job):
-        """已登记的会话：作业重启/重排后可能换节点或端口，要跟着更新 ACL。"""
-        info, why = self.load_session_file(s["uid"], s["job_id"])
-        if info is None:
-            # 文件不见了但作业还在，可能是 NFS 抖动或作业正在重启。
-            # 绝不因此拆规则（那样会打断正在用的隧道）。说话带节流，见下面那个函数。
-            self.note_enrollment_file_missing(s, why)
-            return
-        self.note_enrollment_file_back(s)
-        ok, why = self.validate_session(s, info, job, for_refresh=True)
-        if not ok:
-            log.warning("会话 %s 刷新校验失败: %s", s["session_id"], why)
-            return
-        node_ip = info["node_ip"]
-        port = int(info["service_port"])
-        if node_ip == s["node_ip"] and port == s["service_port"]:
-            return
-        existing = self.store.get_lease(node_ip, port)
-        if existing and existing["session_id"] != s["session_id"]:
-            log.warning("会话 %s 刷新失败：端口 %s:%d 已被其他租约占用",
-                        s["session_id"], node_ip, port)
-            return
-        log.warning("会话 %s 目标变更 %s:%s → %s:%d，重装 ACL", s["session_id"],
-                    s["node_ip"], s["service_port"], node_ip, port)
-        self.nft.del_by_comment(self.nft.comment_for(
-            s["uid"], s["job_id"], s["service_port"], s.get("service_plugin")))
-        ok, detail = self.nft.add_session_rule(node_ip, port, s["uid"],
-                                              s["job_id"], s.get("service_plugin"))
-        if ok:
-            now = now_ts()
-            with self.store.immediate():
-                self.store.delete_session_leases(s["session_id"])
-                self.store.insert_lease(node_ip, port, s["session_id"],
-                                        s["job_id"], 0, "in_use", 1, now, None)
-                self.store.update(
-                    s["session_id"], node=info.get("node"), node_ip=node_ip,
-                    service_port=port, file_inode=info.get("_inode"),
-                    file_ctime=info.get("_ctime"), note=None)
-            self.audit("reenrolled", session=s["session_id"], node_ip=node_ip,
-                       port=port, rule=detail)
-
-    def note_enrollment_file_missing(self, s, why):
-        """一个已在跑的会话，它的会话文件读不到，保留 ACL，但把这句话限流。
-
-        为什么要节流：这件事对每一个 RUNNING 会话、每一个 tick 都成立，
-        而 tick 缺省 2 秒，一个会话每分钟 30 行。那条 warning 本身是有意的
-        （文件不见了而作业还在，绝不因此拆规则），错的只是频率：真的丢了文件的
-        会话会一直写到作业结束，而它把同一个日志里别的东西全淹掉，日志正是排查时
-        唯一能看的东西。
-
-        形状照同文件里两个现成的先例：`note_nonterminal()`（按 `session_id` 记时刻、
-        到点说一次再拨钟）与 `phase_running()` 里 `job_unknown` 那一段（首报即报）。
-        这里两者各取一半，首报不节流（一件事第一次发生必须说出来），之后每
-        `enroll_file_warn_seconds` 说一次。
-
-        判据是"一个会话在 N 秒里最多几行"，而它只有在能拨钟的时候才测得出来
-          （真跑 1800 秒的 tick 是不现实的），用例按同文件里别的用例的样子打桩
-          `now_ts`，不给这个方法开一个只在测试里用得上的参数。
-
-        不写进数据库的 `note` 列：那一列已经有主人（释放原因 / renew_exhausted /
-          recovered_from_rule）。与 `note_nonterminal()` 同一条理由。
-        """
-        sid = s["session_id"]
-        now = now_ts()
-        seen = self.enroll_file_missing.get(sid)
-        if seen is None:
-            # 首报不节流：这条 warning 是"文件不见了而作业还在"，它是运维唯一
-            # 会看见的信号。晚 30 分钟才说第一句等于没说。
-            self.enroll_file_missing[sid] = (now, now)
-            log.warning("会话 %s 的会话文件暂时读取失败（%s），保留 ACL", sid, why)
-            self.audit("enroll_file_unreadable", session=sid, job=s["job_id"],
-                       why=why, seconds=0)
-            return
-        first_seen, last_said = seen
-        if now - last_said < self.cfg.enroll_file_warn_seconds:
-            return
-        # 到点说一次，并把"上一次说"拨到此刻，频率因此是"每
-        # enroll_file_warn_seconds 一次"，而不是每个 tick 一次。
-        self.enroll_file_missing[sid] = (first_seen, now)
-        log.warning("会话 %s 的会话文件仍然读取失败（%s），已持续 %d 秒，保留 ACL",
-                    sid, why, now - first_seen)
-        self.audit("enroll_file_unreadable", session=sid, job=s["job_id"],
-                   why=why, seconds=now - first_seen)
-
-    def note_enrollment_file_back(self, s):
-        """会话文件又读得到了，报一次恢复，然后忘掉节流状态。
-
-        没有这一句的话，"读不到"与"恢复"在日志里长得一样（都是"没有新行"），
-          而那两件事对运维的意义完全相反：一个是 NFS 在抖、一个是一切正常。
-        只在确实报过的时候说：没报过就说明这一次读得到是常态，不必说话。
-        """
-        seen = self.enroll_file_missing.pop(s["session_id"], None)
-        if seen is None:
-            return
-        log.info("会话 %s 的会话文件读取恢复正常（此前连续读取失败 %d 秒）",
-                 s["session_id"], max(0, now_ts() - seen[0]))
-
     def maybe_renew(self, s, job):
         cfg = self.cfg
         if not cfg.renew_enabled or s["trust"] != "owned":
@@ -10779,7 +10526,7 @@ class Sessiond(object):
         `reason` 是为什么走到这里（进 `note` 列，也进审计）；
         `final_state` 是走完之后叫什么（进 `final_state` 列）。
 
-        两者分开是账本 F32 的落点。若让 `reject()` 与 `try_enroll()` 的超时
+        两者分开是账本 F32 的落点。若让 `reject()` 与登记超时的路径
         那一条自己跳到终态，各自 `scancel` 一次、返回值丢掉，然后直接写
         `rejected` / `expired`，形态与 F12/F13 一模一样：
         `scancel` 失败时作业继续占着节点跑到 `TimeLimit`（GPU 分区上那是 12 小时
@@ -10801,7 +10548,7 @@ class Sessiond(object):
     def phase_release(self):
         """拆除：先确认作业真的停了，再删 ACL、租约与口令 → 置终态。
 
-        终态之前规则一定在，之后规则一定不在。控制器不删除用户家目录中的
+        终态之前规则一定在，之后规则一定不在。控制器不读也不删用户家目录里的
         会话文件，过期文件由作业侧清扫。
 
         落哪个终态由 `begin_release()` 的 `final_state` 决定（缺省 `released`，
@@ -10854,7 +10601,6 @@ class Sessiond(object):
                     self.nft.del_by_comment(comment)
                     self.audit("acl_removed", session=s["session_id"], comment=comment)
             # 2) 口令、主机公钥与租约在同一个事务里清掉。
-            #    控制器不删除用户家目录中的会话文件，过期文件由作业侧清扫。
             # 3) 几个按 session_id 记账的观察表一起清掉。
             #    不清的话它们会随每一个曾经存在过的会话一直长下去，这是
             #    守护进程里唯一没有上限的容器，而它的症状是"跑几个月之后内存
@@ -10862,8 +10608,7 @@ class Sessiond(object):
             #    这张名册是唯一一处：往上面加一个表却忘了加进这里，症状
             #      与上面那句一模一样，而它指不回任何一行，所以这几行挨着放。
             for _t in (self.job_missing, self.job_unknown, self.job_stuck,
-                       self.job_running_since, self.enroll_file_missing,
-                       self.enroll_problem, self.release_retry):
+                       self.job_running_since, self.release_retry):
                 _t.pop(s["session_id"], None)
             # 落哪个终态是 `begin_release()` 当时定下的（缺省 `released`）。
             #   缺一格时回落到 `released`：这是三选一里唯一一个不含判断的
@@ -10988,9 +10733,10 @@ class Sessiond(object):
         conn.queue_msg(msg)
         return True
 
-    # ── 会话文件读取（安全关键）─────────────────────────────────────────────
     def user_home(self, uid):
-        """家目录必须从 getpwnam 取，【绝不能】拼 家目录前缀 + 用户名。
+        """用户家目录（取作业日志落点用）。
+
+        家目录必须从 getpwnam 取，【绝不能】拼 家目录前缀 + 用户名。
 
         两个独立的理由，任一成立都足以否掉拼字符串：
           1. 用户名与目录名不保证一致，目录名可能是用户名加大小写变体
@@ -11004,149 +10750,21 @@ class Sessiond(object):
         except KeyError:
             return None
 
-    def load_session_file(self, uid, job_id):
-        """返回 (info, None) 或 (None, 原因)。每一项检查都对应一个具体攻击。"""
-        home = self.user_home(uid)
-        if not home:
-            return None, "uid_unknown"
-        base = os.path.join(home, ".slurmate", "sessions")
-        path = os.path.join(base, "job-%d.json" % job_id)
-
-        # 只查 `.slurmate` 及其子目录，不查家目录本身（用户 2026-10-18 拍板）：
-        #   家目录是用户的，他有自己的处置权（站点的缺省可能是 0775，组是用户
-        #   自己的私有组）。`.slurmate` 归本系统管，它和下面每一级必须是私有的。
-        #   代价如实记：家目录可写时，同组的另一个人可以改名 `.slurmate`
-        #   （拒绝服务）；但替换不了里面的内容 —— 目录的属主与模式、文件自己的
-        #   属主 / 0600 / 硬链接数仍然逐项校验。
-        why = check_private_dir_chain((os.path.join(home, ".slurmate"), base), uid)
-        if why:
-            return None, why
-
-        # O_NONBLOCK 防 FIFO 挂死；O_NOFOLLOW 防符号链接；用 fstat 而非 stat 防 TOCTOU
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        except OSError as e:
-            if e.errno in (errno.ENOENT, errno.EAGAIN):
-                return None, "not_yet"
-            return None, "open_failed:%s" % e.errno
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return None, "not_regular"
-            if st.st_uid != uid:
-                return None, "uid_mismatch"
-            if st.st_mode & 0o077:
-                return None, "mode_too_open"
-            if st.st_size > 65536:
-                return None, "too_large"
-            if st.st_nlink != 1:
-                return None, "hardlinked"
-            raw = b""
-            while len(raw) < st.st_size:
-                chunk = os.read(fd, st.st_size - len(raw))
-                if not chunk:
-                    break
-                raw += chunk
-        finally:
-            os.close(fd)
-
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception:                                    # noqa: BLE001
-            return None, "bad_json"
-        if not isinstance(data, dict):
-            return None, "not_object"
-        data = {k: v for k, v in data.items() if k in SESSION_FILE_FIELDS}
-        data["_inode"] = st.st_ino
-        data["_ctime"] = int(st.st_ctime)
-        return data, None
-
-    def validate_session(self, s, info, job, for_refresh=False):
-        """会话文件只是"登记提示"，不是授权来源，真正的授权是：
-        这个 job_id 在 DB 里、由本守护进程代表该 uid 提交过。"""
-        if info.get("schema") != SCHEMA_VERSION:
-            return False, "schema_mismatch"
-        try:
-            if int(info.get("job_id", -1)) != int(s["job_id"]):
-                return False, "job_id_mismatch"
-            if int(info.get("uid", -1)) != int(s["uid"]):
-                return False, "uid_field_mismatch"
-        except (TypeError, ValueError):
-            return False, "field_not_int"
-
-        node_ip = normalize_ipv4(info.get("node_ip"))
-        if not node_ip:
-            return False, "node_ip_not_ipv4"
-
-        try:
-            port = int(info.get("service_port", 0))
-        except (TypeError, ValueError):
-            return False, "port_not_int"
-        cands = [int(x) for x in (s.get("legacy_candidates") or "").split(",")
-                 if x.strip().isdigit()]
-        if port not in cands:
-            # 这是防伪造的核心：旧会话的端口必须是迁移时保留的候选之一，
-            # 否则用户可以写任意端口让守护进程去建 ACL。
-            return False, "port_not_in_candidates"
-        if not (1 <= port <= 65535):
-            return False, "port_out_of_range"
-
-        if str(info.get("state", "")) != "running":
-            return False, "not_running_state"
-
-        # 与 Slurm 交叉校验：会话文件声称的节点必须是作业实际所在的节点，
-        # 且 IP 必须是该节点在 Slurm 里的权威地址（NodeAddr）。
-        # 只核对节点名是不够的，会话文件由用户自己写，若 IP 不核对，用户就可以
-        # 让守护进程为【任意集群内 IP】装上一条 drop 规则（虽被限制在自己候选端口
-        # 内，但足以对其他用户造成定向丢包），同时自己的会话实际上失去了保护。
-        node = info.get("node")
-        if node and job:
-            actual = self.slurm.expand_node(job.get("NodeList"))
-            if actual and actual != node:
-                return False, "node_mismatch_with_slurm"
-            real_ip = self.slurm.node_ip(node)
-            if real_ip and real_ip != node_ip:
-                return False, "node_ip_mismatch_with_slurm"
-        return True, None
-
-    def reject(self, s, why, info):
+    def reject(self, s, why):
         now = now_ts()
         log.error("拒绝会话 %s（uid=%d job=%s）: %s", s["session_id"], s["uid"],
                   s["job_id"], why)
         self.audit("rejected", session=s["session_id"], uid=s["uid"],
                    job=s["job_id"], reason=why)
         self.store.record_reject(s["uid"], why)
-        # 取证副本（只读，root）
-        try:
-            home = self.user_home(s["uid"])
-            src = os.path.join(home, ".slurmate", "sessions",
-                               "job-%d.json" % s["job_id"])
-            dst_dir = os.path.join(self.cfg.rejected_dir, str(s["uid"]))
-            os.makedirs(dst_dir, exist_ok=True)
-            os.chmod(dst_dir, 0o700)
-            dst = os.path.join(dst_dir, "%d-%s.json" % (now, s["job_id"]))
-            with open(src, "rb") as fsrc, open(dst, "wb") as fdst:
-                fdst.write(fsrc.read(65536))
-            os.chmod(dst, 0o600)
-        except Exception:                                    # noqa: BLE001
-            pass
         # 拒绝熔断
         cur = self.store.reject_count_since(s["uid"], now - self.cfg.reject_window)
         if cur >= self.cfg.reject_threshold:
             self.throttled[s["uid"]] = now + self.cfg.throttle_seconds
             self.audit("throttled", uid=s["uid"], until=self.throttled[s["uid"]])
-        # 不在这里 scancel，也不在这里写终态（账本 F32）。
-        #    若这里直接写 `state=ST_REJECTED` 加一次 `self.slurm.cancel(...)` 而
-        #    丢掉返回值，一条校验没过、但作业确实在跑的会话（它就是写了
-        #    会话文件才被拒的）会因为一次失败的 scancel 继续占着节点跑到 TimeLimit，
-        #    而这条会话不在 phase_running 的扫描集合里、也不在 ACL_STATES 里
-        #    再也没人回收它。
-        #    现在交给 begin_release → phase_release 那道闸：先确认作业真的停了
-        #    （杀不掉就一直等、一直重试），再拆 ACL 与会话文件。
-        #    落回 `rejected` 而不是 `released`，"校验没过"与"正常结束"是两件
-        #      不同的事，界面上与审计里都该分得开。
-        #    上面那条 `audit("rejected", ...)` 留在这里：它说的是"这一刻判定
-        #      拒绝了"，而 `releasing` 那条说的是"交给释放流程了"。两件事。
+        # 不在这里 scancel，也不在这里写终态（账本 F32）：交给 begin_release →
+        #   phase_release 那道闸，先确认作业真的停了，再拆 ACL 与租约。
+        #   落回 `rejected` 而不是 `released`：校验没过与正常结束是两件不同的事。
         self.begin_release(s, why, final_state=ST_REJECTED)
 
     # ── 文件清理（安全关键）─────────────────────────────────────────────────
@@ -11154,8 +10772,8 @@ class Sessiond(object):
     def session_service_ports(self, s):
         """会话当前的分槽位服务端口列表，按槽位排序。
 
-        以租约表为准；没有租约行时退回 `service_port` 那一格（旧路径与
-        夹具里的会话）。每项是 `{"slot": N, "port": M}`。
+        以租约表为准；没有租约行时退回 `service_port` 那一格（夹具里的会话）。
+        每项是 `{"slot": N, "port": M}`。
         """
         sid = s.get("session_id")
         try:
@@ -11243,7 +10861,6 @@ class Sessiond(object):
         conflicts = {int(r[0]) for r in self.store.conn.execute(
             "SELECT port FROM port_conflicts WHERE node_ip=? AND until>?",
             (node_ip, now))}
-        legacy = self.store.legacy_avoid_ports()
         total = self.cfg.port_end - self.cfg.port_start + 1
         if total <= 0:
             return None
@@ -11252,7 +10869,7 @@ class Sessiond(object):
             start = self.cfg.port_start
         for i in range(total):
             p = self.cfg.port_start + ((start - self.cfg.port_start + i) % total)
-            if (p in occupied or p in conflicts or p in legacy or p in avoid
+            if (p in occupied or p in conflicts or p in avoid
                     or any(a <= p <= b for a, b in self.cfg.reserved_ranges)):
                 continue
             self.port_cursor = p + 1
@@ -11789,7 +11406,7 @@ class Sessiond(object):
             if not isinstance(password, str) or not password:
                 self.job_error(conn, rid, "register_rejected",
                                "口令模式缺少 auth_password")
-                self.reject(s, "register_rejected:missing_password", None)
+                self.reject(s, "register_rejected:missing_password")
                 return
             if len(password) > 512:
                 self.job_error(conn, rid, "bad_request", "口令过长")
@@ -11800,7 +11417,7 @@ class Sessiond(object):
 
         def reject_register(detail):
             self.job_error(conn, rid, "register_rejected", detail)
-            self.reject(s, "register_rejected:%s" % detail, None)
+            self.reject(s, "register_rejected:%s" % detail)
 
         if node != conn.node or node_ip != conn.node_ip:
             reject_register("节点与连接不一致")
@@ -11861,7 +11478,6 @@ class Sessiond(object):
                               and host_key.strip() else None),
                 service_pid=pid, last_hb_socket=(s["last_hb_socket"] or now),
                 note=None, job_restart=conn.restart)
-        self.enroll_problem.pop(s["session_id"], None)
         ports_desc = [by_slot[i] for i in range(int(count))]
         self.audit("enrolled", session=s["session_id"], uid=s["uid"],
                    job=s["job_id"], node=node, node_ip=node_ip,
@@ -13040,12 +12656,6 @@ class Sessiond(object):
             "requested_time": s["requested_time"], "note": s["note"],
             "auth_mode": s["auth_mode"], "account": s["account"],
         }
-        # 作业在跑、而登记没有在进行的那个原因。缺席 = 没有这个问题 ——
-        #   界面据此说得出「作业已经在运行，站点还没有完成登记」。
-        # 它只对提交人自己可见（`op_status` 本来就只回本人的会话）。
-        problem = self.enroll_problem.get(s["session_id"])
-        if problem:
-            d["enroll_problem"] = problem
         if s["node_ip"] and s["service_port"]:
             # 客户端必须原样使用这个【字面 IPv4:端口】去建 -L。
             # 不要再解析节点名，否则客户端解析出的地址可能和守护进程写进
@@ -13097,18 +12707,6 @@ class Sessiond(object):
                 hk = s.get("ssh_host_key")
                 if isinstance(hk, str) and hk.strip():
                     d["ssh_host_key"] = hk.strip()
-            else:
-                # 口令由作业写进 0600 的会话文件。旧会话与恢复态继续读文件，
-                # 新会话从数据库读。
-                info, _why = self.load_session_file(s["uid"], s["job_id"])
-                if info:
-                    pw = info.get("auth_password")
-                    if isinstance(pw, str) and pw:
-                        d["auth_password"] = pw
-                    d["auth_mode"] = info.get("auth_mode", d.get("auth_mode"))
-                    hk = info.get("ssh_host_key")
-                    if isinstance(hk, str) and hk.strip():
-                        d["ssh_host_key"] = hk.strip()
         return d
 
     def op_status(self, uid, req):
@@ -13158,7 +12756,7 @@ class Sessiond(object):
             return self._err(3, "unknown_uid", str(uid))
 
         lines = clamp_tail_lines(req.get("lines"))
-        # 与 `load_session_file()` 同一条边界：家目录不查，只查 `.slurmate`
+        # 家目录不查，只查 `.slurmate`
         #   和它下面的日志目录（用户 2026-10-18 拍板，理由见那一处）。
         dirs = (os.path.join(home, ".slurmate"), logdir)
         return self._ok({
@@ -13962,9 +13560,8 @@ class Sessiond(object):
             keeper=client_id,
             requested_time=time_str, job_id=None, state=ST_RESERVED,
             token_hash=token_hash, service_port_count=None, job_restart=0,
-            legacy_candidates=None,
-            # 这里只是登记那一刻的初值，作业跑起来后会用它自己写进会话文件的那份
-            # 覆盖。初值就跟服务种类一致，免得中间态自相矛盾。
+            # 这里只是登记那一刻的初值，作业跑起来登记时会用申报的那份覆盖。
+            # 初值就跟服务种类一致，免得中间态自相矛盾。
             auth_mode=pcfg.session_auth_mode,
             service_kind=kind,
             # 解析键在这里定下来，此后不再变，站点之后升级插件也不影响这一行。
@@ -14001,8 +13598,6 @@ class Sessiond(object):
             #   （`parse_byte_size()` 解析出来的是 int，这里只是把它变成文本）。
             "SLURMATE_LOG_KEEP_DAYS": str(cfg.log_keep_days),
             "SLURMATE_LOG_DIR_MAX_BYTES": str(cfg.log_dir_max_bytes),
-            "SLURMATE_PORT_MIN": str(cfg.port_start),
-            "SLURMATE_PORT_MAX": str(cfg.port_end),
             "SLURMATE_JOB_START_TIMEOUT": str(cfg.job_start_timeout),
             # ── 服务种类与它需要的东西 ──
             "SLURMATE_SERVICE_KIND": kind,
@@ -14432,12 +14027,10 @@ def main():
             print("配置 OK: %s" % args.config)
         print("  端口池        : %d-%d" % (cfg.port_start, cfg.port_end))
         # 端口池与本机保留端口的重叠（判据住在守护进程这一侧）。
-        #   一条，不动退出码，它只意味着作业偶尔要多试几个候选端口。
+        #   一条，不动退出码，它只意味着作业偶尔要多试几个端口。
         _rp = reserved_ports_warning(cfg)
         if _rp:
             print("  %s" % _rp)
-        for _w in getattr(cfg, "deprecated_warnings", []):
-            print("  提示: %s" % _w)
         print("  控制连接      : %s:%d（TLS）"
               % (cfg.job_listener_bind, cfg.job_listener_port))
         _cna = tls_cert_not_after(cfg.job_tls_cert)

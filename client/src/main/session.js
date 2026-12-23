@@ -107,39 +107,6 @@ const SUSPENDED_WATCHED_ELSEWHERE_ENDED =
   '这条作业已经结束，本机没有看护过它。';
 
 /**
- * 守护进程说的「登记没有进行」的原因（`enroll_problem`）→ 给人看的一句话。
- *
- * 原样印那几个串（`component_group_or_world_writable`）对用户没有用处，而删掉
- *   它又会让排查的人失去唯一的线索 —— 所以两句一起给：中文在前，原文在括号里。
- * 认不出来的原因原样印出，不猜（与 `jobstate.js` 同一条规矩）。
- */
-const ENROLL_PROBLEM_TEXT = {
-  not_yet: '会话文件还没有出现',
-  starting: '服务还在启动',
-  missing_component: '会话目录不存在',
-  component_not_dir: '会话目录的某一级不是目录',
-  component_bad_owner: '会话目录的属主不对',
-  component_group_or_world_writable: '会话目录对同组或其他用户可写',
-  open_failed: '会话文件打不开',
-  not_regular: '会话文件不是普通文件',
-  uid_mismatch: '会话文件的属主不对',
-  mode_too_open: '会话文件的权限过宽',
-  too_large: '会话文件过大',
-  hardlinked: '会话文件是多处链接的',
-  bad_json: '会话文件不是合法的 JSON',
-  not_object: '会话文件的内容不是一个对象',
-  uid_unknown: '站点认不出这个用户',
-  acl_failed: '站点装 ACL 规则失败',
-};
-
-function enrollProblemText(raw) {
-  if (!raw) return null;
-  const key = String(raw).split(':')[0];
-  const text = ENROLL_PROBLEM_TEXT[key];
-  return text ? `${text}（${raw}）` : String(raw);
-}
-
-/**
  * 稳定态刷新间隔（剩余时间、续期次数、tunnel_target 变化、被回收检测）。
  *
  * 60 秒而不是 30：一次 status = 一个 SSH exec channel = sshd fork + PAM session +
@@ -262,8 +229,7 @@ const SERVER_FINISHED_STATES = ['released', 'rejected', 'expired'];
  *
  * 两种来源各有一条不同的保留规则，而它们不是同一条规矩的两份实现：
  *   - 推送：缺 `auth_password` / `ssh_host_key` 是结构性的（见 `PUSH_ABSENT_KEYS`）。
- *   - status：口令可能因为一次 `load_session_file` 失败而暂时读不出来
- *     （NFS 抖动），那不能当成"口令没了"。
+ *   - status：口令只在 `ACL_STATES` 才返回，登记完成前缺席不能当成"口令没了"。
  *
  * 而换了会话就一律不保留：拿上一个作业的口令去打一个新作业是另一回事，
  *   而它的症状（认证失败）会指向错误的地方。
@@ -559,9 +525,6 @@ class SessionController extends EventEmitter {
       //   老站点不发这个字段时是 `undefined`，jobText() 会退回去印状态原文。
       jobTerminal: typeof s.job_terminal === 'boolean' ? s.job_terminal : undefined,
       jobReason: s.job_reason || null,
-      // 作业在跑、而站点那边登记没有在进行的那个原因（守护进程给的那一格）。
-      //   缺席 = 没有这个问题（老守护进程也缺席）—— 界面据此不说那句话。
-      enrollProblem: enrollProblemText(s.enroll_problem),
       jobExitCode: s.job_exit_code || null,
       jobRestarts: s.job_restarts || null,
       timeLimit: s.time_limit || null,
@@ -1524,8 +1487,8 @@ class SessionController extends EventEmitter {
         const s = resp.data.session;
         if (s) {
           // 合并的方向：新的一份说了算，除了它没说的那些键。
-          //   口令只在 ACL_STATES 才返回，而一次 `load_session_file` 失败（NFS 抖动）
-          //   也会让它缺席 —— 那不能当成"口令没了"。规则只有一份，见 mergeView()。
+          //   口令只在 ACL_STATES 才返回，登记完成前会缺席 —— 那不能当成"口令没了"。
+          //   规则只有一份，见 mergeView()。
           this.session = mergeView(this.session, s, { fromPush: false });
 
           if (SERVER_FINISHED_STATES.includes(s.state)) {
