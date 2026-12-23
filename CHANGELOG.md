@@ -63,6 +63,19 @@
 [cluster/docs/TROUBLESHOOTING.md](cluster/docs/TROUBLESHOOTING.md) 同步删除旧路径
 说明。
 
+### Fixed — 客户端测试假站点对齐控制连接
+
+假站点删除了候选端口流程：提交应答不再带 `candidates`；假后端起一条真的本机
+TLS 控制连接监听，按会话令牌与端口账本处理 `hello`、`port_need`、
+`port_acquire`、`port_result` 与 `session_register`，多服务端口槽位一并支持。
+替身宿主改为要求引导信息、启动控制连接辅助进程、按控制器分配的端口调用
+`start_<短名>`，凭据不再由假后端读取会话文件取得。资源、分区与排队仍由 JS 演。
+
+**判据**：`client/test/integration.mjs` 全链路用例（作业侧生成的口令经控制连接
+登记、端口来自控制器账本、日志与进程收尾）；`client/test/backend-fake.test.mjs`
+一条旧候选端口符号不存在、控制连接消息存在；`client/test/boot.test.mjs`
+作业侧失败与输出重定向两条。
+
 ## [0.42] — 2026-12-24
 
 > 协议版本是 **0.42**：`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着

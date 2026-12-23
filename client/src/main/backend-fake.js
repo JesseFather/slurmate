@@ -44,9 +44,12 @@
  */
 
 const net = require('net');
+const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 const { Backend, KIND } = require('./backend.js');
 const pluginFiles = require('./plugins/index.js');
 const fakeJob = require('./fake-job.js');
@@ -265,6 +268,69 @@ const DEMO_RELAY_PORT = 55901;
  */
 const DEMO_HOST_KEY = 'ssh-ed25519 ' + 'A'.repeat(68);
 
+/** 假站点控制器分配服务端口的区间。与 `_doctor` 报出去的那个区间同一个数。 */
+const PORT_MIN = fakeJob.PORT_MIN;
+const PORT_MAX = fakeJob.PORT_MAX;
+/** 单槽位换号上限与单会话端口上限，与守护进程缺省值相同。 */
+const PORT_ATTEMPTS = 6;
+const MAX_SERVICE_PORTS = 10;
+
+/**
+ * 假站点控制连接的站点 CA 与服务器证书。
+ *
+ * 进程内只生成一次，复用给所有假后端实例；证书与私钥只活到进程结束，落盘位置
+ *   在系统临时目录里，读完立即删掉。没有 openssl 时把这句原因交给起作业那一条路。
+ */
+let fakeTlsCache = null;
+function fakeSiteTls() {
+  if (fakeTlsCache) return fakeTlsCache;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slurmate-fake-tls-'));
+  try {
+    const run = (args) => execFileSync('openssl', args, {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    const caKey = path.join(dir, 'ca.key');
+    const caCrt = path.join(dir, 'ca.crt');
+    const srvKey = path.join(dir, 'server.key');
+    const csr = path.join(dir, 'server.csr');
+    const srvCrt = path.join(dir, 'server.crt');
+    const ext = path.join(dir, 'ext.cnf');
+    fs.writeFileSync(ext, [
+      '[ext]',
+      'subjectAltName=IP:127.0.0.1,DNS:localhost',
+      'basicConstraints=CA:FALSE',
+      'keyUsage=digitalSignature,keyEncipherment',
+      'extendedKeyUsage=serverAuth',
+      '',
+    ].join('\n'));
+    run(['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', caKey, '-out', caCrt, '-days', '2',
+      '-subj', '/CN=Slurmate Fake Site CA', '-sha256']);
+    run(['req', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', srvKey, '-out', csr, '-subj', '/CN=127.0.0.1', '-sha256']);
+    run(['x509', '-req', '-in', csr, '-CA', caCrt, '-CAkey', caKey,
+      '-CAcreateserial', '-out', srvCrt, '-days', '2', '-sha256',
+      '-extfile', ext, '-extensions', 'ext']);
+    fakeTlsCache = {
+      ca: fs.readFileSync(caCrt, 'utf8'),
+      cert: fs.readFileSync(srvCrt, 'utf8'),
+      key: fs.readFileSync(srvKey, 'utf8'),
+    };
+    return fakeTlsCache;
+  } catch (e) {
+    const detail = e && e.stderr ? String(e.stderr).trim()
+      : ((e && e.message) || '未知错误');
+    throw new Error(`假站点生成控制连接证书失败（需要 openssl）：${detail}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** 控制连接的错误应答，与协议 §3.1 同一个形状。 */
+function ctlErr(id, code, detail) {
+  return { type: 'error', id, code, detail };
+}
+
 /**
  * 内存那一格：校验 + 回退。与守护进程的 `sanitize_mem` 逐字同形。
  *
@@ -338,6 +404,18 @@ class FakeBackend extends Backend {
      *   有界面的插件真的把自己的作业侧跑起来，隧道指向它，日志是它自己说的。
      */
     this._jobs = new Map();
+    /**
+     * 假站点的控制连接监听器：`port`、`ca` 与底层 `tls.Server`。
+     *
+     * 只有真的有界面的作业提交时才建。`_ctlConns` 是 `session_id → 当前连接`
+     *   的索引，用来在新握手时顶掉旧连接。
+     */
+    this._ctl = null;
+    this._ctlPromise = null;
+    this._ctlServer = null;
+    this._ctlSockets = new Set();
+    this._ctlConns = new Map();
+    this._portCursor = PORT_MIN + Math.floor(Math.random() * (PORT_MAX - PORT_MIN + 1));
     /**
      * 假站点上的全部会话。
      *
@@ -1047,6 +1125,8 @@ class FakeBackend extends Backend {
     //   定时器是 unref 的，所以留着它不会拖住进程退出。
     for (const s of this._sessions) {
       if (s._enrollTimer) { clearTimeout(s._enrollTimer); s._enrollTimer = null; }
+      if (s._launchTimer) { clearTimeout(s._launchTimer); s._launchTimer = null; }
+      this._releaseLeases(s);
     }
     this._stopPushSweep();
     this._connected = false;
@@ -1056,6 +1136,17 @@ class FakeBackend extends Backend {
     this._jobs.clear();
     for (const s of this._sessions) s._job = null;
     await Promise.all(jobs.map((j) => j.stop().catch(() => {})));
+    for (const sock of this._ctlSockets) {
+      try { sock.destroy(); } catch { /* 已经断开 */ }
+    }
+    this._ctlSockets.clear();
+    this._ctlConns.clear();
+    if (this._ctlServer) {
+      try { this._ctlServer.close(); } catch { /* 已经关掉 */ }
+      this._ctlServer = null;
+    }
+    this._ctl = null;
+    this._ctlPromise = null;
     this._emitState(false, '已关闭');
   }
 
@@ -1273,6 +1364,7 @@ class FakeBackend extends Backend {
       // 回收 = 作业被 scancel 了，作业侧也要跟着停。漏了这一句的症状是
       //   "会话结束之后端口上还有人听着"，而下一条用例起同名会话时会撞端口。
       this._stopJob(s);
+      this._releaseLeases(s);
       s.state = 'released';
       s.tunnel_target = null;
     }
@@ -1883,10 +1975,16 @@ class FakeBackend extends Backend {
       renew_count: 0,
       requested_time: '12:00:00',
       note: null,
-      // 站点分配下去的候选端口（真守护进程那一格也是这么来的：它在登录节点
-      // 上挑，够不着计算节点那一刻的端口占用）。真正交给作业的是其中实测过
-      // 能绑上的那些（见 `_startJob`）。
-      _candidates: fakeJob.nominalCandidates(),
+      // 控制连接登记带来的服务端口列表；提交时还没有。
+      service_ports: undefined,
+      // 控制连接账本：槽位 → {port, attempt, state}，以及已申报的端口数量。
+      _leases: new Map(),
+      _portCount: null,
+      // 每条会话一枚控制连接令牌。只放进引导信息里，不进会话视图与日志。
+      _jobToken: crypto.randomBytes(32).toString('base64url'),
+      _jobRestart: undefined,
+      _jobNode: undefined,
+      _pendingReg: null,
       // 谁在看这条会话 —— 与真守护进程的 `op_submit(client_id)`
       //   同一个位置、同一个含义。提交这条连接的客户端就是它的第一个看护者；
       //   没有身份（CLI、老客户端），`null`，而 `null` 是合法状态：
@@ -1925,10 +2023,10 @@ class FakeBackend extends Backend {
 
     // ── 站点这一侧：把这个插件的作业侧真的跑起来 ────────────────────
     //
-    // 真站点上这一步是 sbatch：作业在计算节点上挑端口、调 `start_<短名>`，服务的
-    // 输出落在作业日志上，然后守护进程读会话文件把它登记进来。这里补的就是
-    // 那一段（见 `fake-job.js`）—— 于是"点启动打开的那个页面"是这个插件自己
-    // 的服务，右栏那些行是它自己说的话。
+    // 真站点上这一步是 sbatch：作业在计算节点上带引导信息连上控制器、申请端口、
+    // 调 `start_<短名>`，服务的输出落在作业日志上，再经控制连接登记会话。这里补的
+    // 就是那一段（见 `fake-job.js` 与下面的控制连接监听）—— 于是"点启动打开的那个
+    // 页面"是这个插件自己的服务，右栏那些行是它自己说的话。
     //
     // 判据是 `surface`（"这个插件有一个网页界面"）：有界面的那一类真跑作业侧；
     //   没有界面的（中转站，以及调试开关造出来的那种"站点上有、本机不认识"的
@@ -1940,23 +2038,24 @@ class FakeBackend extends Backend {
     //     换成"这棵树里有没有作业侧"这条更准的判据之前，得先让那条调试开关
     //     造得出一棵真有作业侧的树 —— 见账本 S40。
     if (sitePlugin.surface) {
-      this._startJob(sess, sitePlugin)
-        .catch((e) => this._jobFailed(sess, `作业侧无法启动：${e.message}`));
+      // 排队延迟：真集群上作业提交后不一定马上被调度；这里用 `enrollDelayMs`
+      //   把它按在 `submitted`，到点才开始跑作业侧与建立控制连接。
+      sess._launchTimer = setTimeout(() => {
+        sess._launchTimer = null;
+        if (sess.state !== 'submitted') return;
+        this._startJob(sess, sitePlugin)
+          .catch((e) => this._jobFailed(sess, `作业侧无法启动：${e.message}`));
+      }, Math.max(0, this.enrollDelayMs)).unref?.();
+    } else {
+      // 没有界面的那一类不跑作业侧（见上面那段闸的说明）：到点直接按中转站
+      //   登记，端口与主机公钥是假站点编出来的那一份。
+      sess._enrollTimer = setTimeout(() => this._enroll(sess), this.enrollDelayMs).unref?.();
     }
-
-    // 登记那一步。它不再是无条件的：作业还没起来就再等一等（真守护进程每个
-    // tick 都试一次，直到 `enroll_ttl` 到期）。
-    sess._enrollTimer = setTimeout(() => this._enroll(sess), this.enrollDelayMs).unref?.();
 
     return ok({
       session_id: sid, job_id: sess.job_id, state: 'submitted',
       partition: part.name,
       resources: { cpus, mem, gres },
-      // 这一格是守护进程分配的候选表（真守护进程也是这么来的：它在登录
-      //   节点上挑，够不着计算节点那一刻的端口占用）。真正交给作业的是实测过
-      //   能绑上的那几个（见 `_jobEnv`）—— 与真宿主逐条同形：分配是一件事，
-      //   计算节点上那一趟 `port_free` 是另一件。
-      candidates: sess._candidates,
       requested_time: '12:00:00',
       // 与服务端同形：有替用户做的决定就带一句出去（没有就不带这个键）。
       ...(warnings.length ? { warning: warnings.join(' ') } : {}),
@@ -1976,18 +2075,32 @@ class FakeBackend extends Backend {
       this._jobFailed(sess, '假站点无法获取这个插件的作业目录（沙盒还没定下来？）');
       return;
     }
-    const cands = await fakeJob.pickCandidates(sess._candidates);
-    if (!cands.length) {
-      this._jobFailed(sess, '无可用空闲端口（候选区间 '
-        + `${fakeJob.PORT_MIN}–${fakeJob.PORT_MAX} 都被占着）`);
+    if (sess.state !== 'submitted') return;
+    let ctl;
+    try {
+      ctl = await this._ensureController();
+    } catch (e) {
+      this._jobFailed(sess, `作业侧无法启动：${e.message}`);
       return;
     }
+    if (sess.state !== 'submitted') return;
     const logDir = path.join(home, '.slurmate', 'logs');
     fakeJob.pruneLogs(logDir);
+    const bootstrap = Buffer.from(JSON.stringify({
+      v: 1,
+      endpoints: [['127.0.0.1', ctl.port]],
+      ca: ctl.ca,
+      token: sess._jobToken,
+      connect_timeout: 5,
+      handshake_timeout: 5,
+      start_timeout: 30,
+      ping_interval: 30,
+      idle_timeout: 180,
+    }), 'utf8').toString('base64');
     const job = new fakeJob.FakeJob({
       // 作业侧从站点那一侧那棵树里读。客户端从来不读它 —— "两半"就是这个意思。
       entry: path.join(entry.dir, ...pluginFiles.JOB_ENTRY.split('/')),
-      env: this._jobEnv(sess, entry, cands, home),
+      env: this._jobEnv(sess, entry, bootstrap, home),
       cwd: home,
       noBash: this._noBash,
       sessFile: path.join(home, '.slurmate', 'sessions', `job-${sess.job_id}.json`),
@@ -2000,8 +2113,17 @@ class FakeBackend extends Backend {
 
     const r = await job.start();
     if (!r.ok) { this._jobFailed(sess, r.why, r.exitCode); return; }
-    // 登记那一步先到、作业后起来 —— 那时它留了个记号，这里补上。
-    if (sess._waitingEnroll) { sess._waitingEnroll = false; this._enroll(sess); }
+    if (sess._job !== job) {
+      job.stop().catch(() => {});
+      return;
+    }
+    if (sess._pendingReg) {
+      const reg = sess._pendingReg;
+      sess._pendingReg = null;
+      this._applyRegistration(sess, reg);
+    } else if (sess.state === 'submitted') {
+      this._jobFailed(sess, '作业侧就绪了，但控制器没有收到登记');
+    }
   }
 
   /**
@@ -2011,28 +2133,33 @@ class FakeBackend extends Backend {
    *   假站点在这一处把它们合起来 —— 分两个文件会让"起一个作业侧"散在两处，
    *   而这条路上只有一个读者（测试后端）。
    *
+   * 引导信息走 `SLURMATE_JOB_BOOTSTRAP`，由替身宿主在起辅助进程时使用，插件与
+   *   服务进程不继承它。这里没有候选端口变量：端口由假站点控制器按账本分配。
+   *
    * 缺 `SLURMATE_GRES`：它在契约里是"带缺省"的那一档，作业侧只把它记进日志与
    *   会话文件、不做任何判断，而客户端没有那份串的拼法。见替身宿主的开头那一段。
    */
-  _jobEnv(sess, entry, cands, home) {
+  _jobEnv(sess, entry, bootstrap, home) {
+    const node = this._nodeFor(sess);
     const env = {
       // 硬断言那四个（缺一个作业当场死）
       SLURMATE_SESSION_ID: sess.session_id,
-      SLURMATE_CANDIDATES: cands.join(';'),
+      SLURMATE_JOB_BOOTSTRAP: bootstrap,
       SLURMATE_SERVICE_KIND: sess.service_kind,
       SLURMATE_AUTH_MODE: sess.auth_mode,
       // 带缺省的那一批
       SLURMATE_PARTITION: sess.partition,
       SLURMATE_CPUS: String(sess.resources.cpus),
       SLURMATE_MEM: sess.resources.mem,
-      SLURMATE_PORT_MIN: String(fakeJob.PORT_MIN),
-      SLURMATE_PORT_MAX: String(fakeJob.PORT_MAX),
       SLURMATE_PASSWORD_BYTES: '12',
+      SLURMATE_JOB_START_TIMEOUT: '30',
       SLURMATE_SESS_DIR: path.join(home, '.slurmate', 'sessions'),
       SLURMATE_LOG_DIR: path.join(home, '.slurmate', 'logs'),
-      // 作业号与节点名：真站点上由 Slurm 给。
-      JOB_ID: String(sess.job_id),
-      NODE: sess.node || 'localhost',
+      // 作业号、节点与分区：真站点上由 Slurm 给。
+      SLURM_JOB_ID: String(sess.job_id),
+      SLURM_JOB_PARTITION: sess.partition,
+      SLURM_RESTART_NUMBER: '0',
+      SLURMD_NODENAME: node,
       // 家目录指到沙盒里那一处（见 `_siteHome`）：插件的 `start_*` 会往里写
       //   东西，而 `/home/demo` 在这台机器上不存在 —— 那会让一个没写错的插件
       //   在一个与它无关的原因上失败。uid/用户名跟着这个假站点自称的那一份
@@ -2049,36 +2176,25 @@ class FakeBackend extends Backend {
     return env;
   }
 
+  /** 假站点给这条会话挑的节点名（与真站点上 Slurm 分配后的名字同形）。 */
+  _nodeFor(sess) {
+    return sess.partition === '2080TI' ? 'node04' : 'node01';
+  }
+
   /**
-   * 登记这一步。判据是这个插件的作业侧起来了没有。
+   * 中转站那一类的登记：不跑作业侧，到点就按假站点编出来的端口与主机公钥登记。
    *
-   * 真守护进程每 2 秒的 tick 上做一次，判据是会话文件写着 running；
-   *   还没起来就再等一个 tick（直到 `enroll_ttl` 到期才回收）。这里同形：
-   *   作业还在起就留个记号，它起来时（`_startJob` 那个 then）补一次。
+   * 有界面的会话由控制连接的 `session_register` 建立登记，不经过这里。
    */
   _enroll(sess) {
-    if (sess.state !== 'submitted') return;              // 已经被别人收掉了
-    const job = sess._job;
-    if (job && !job.running) {
-      if (job.state === 'starting') { sess._waitingEnroll = true; return; }
-      return;                                            // 失败那一路已经收过尾了
-    }
+    if (sess.state !== 'submitted') return;
     sess.state = 'enrolled';
     sess.enrolled_at = nowSec();
-    sess.node = sess.partition === '2080TI' ? 'node04' : 'node01';
+    sess.node = this._nodeFor(sess);
     // 用字面 IPv4 —— tunnel.js 会用 net.isIPv4() 校验，这一步是真跑的。
     sess.node_ip = '127.0.0.1';
-    if (job && job.running) {
-      sess.service_port = job.port;
-      // 口令是作业侧自己生成、写进会话文件的那一个（真站点上正是这么来的：
-      //   宿主 `gen_password` 生成 → 导出给服务 → 写进会话文件 → 守护进程再给
-      //   客户端）。从前这里是一个写死的假口令，而那个口令与隧道那头是谁无关。
-      sess.auth_password = (job.info && job.info.auth_password) || null;
-    } else {
-      // 中转站那一类今天不跑作业侧，见 `_submit` 那一段与账本 S40。
-      sess.service_port = DEMO_RELAY_PORT;
-      sess.ssh_host_key = DEMO_HOST_KEY;
-    }
+    sess.service_port = DEMO_RELAY_PORT;
+    sess.ssh_host_key = DEMO_HOST_KEY;
     sess.tunnel_target = `127.0.0.1:${sess.service_port}`;
     sess.job_state = 'RUNNING';
     // 排队原因必须跟着清掉。真集群上跑起来的作业报的是 `Reason=None`
@@ -2086,6 +2202,384 @@ class FakeBackend extends Backend {
     //   「运行中 · 在等空闲资源」—— 一句自相矛盾的话，而它在真集群上不出现。
     sess.job_reason = null;
     this._emitState(true, '会话已登记');
+  }
+
+  /**
+   * 把控制连接送来的登记写进会话表。
+   *
+   * 与真守护进程的 `job_handle_session_register` 同一条路：端口来自账本、
+   *   口令与主机公钥来自登记、服务端口与隧道目标按槽位 0 算出来。
+   */
+  _applyRegistration(sess, reg) {
+    if (['released', 'rejected', 'expired', 'releasing'].includes(sess.state)) return;
+    sess.state = 'enrolled';
+    sess.enrolled_at = nowSec();
+    sess.node = reg.node;
+    sess.node_ip = reg.node_ip;
+    sess.partition = reg.partition || sess.partition;
+    sess.service_ports = reg.service_ports.map((p) => ({ slot: p.slot, port: p.port }));
+    sess.service_port = reg.service_ports[0].port;
+    sess.auth_mode = reg.auth_mode;
+    sess.auth_password = reg.auth_mode === 'password' ? reg.auth_password : null;
+    sess.ssh_host_key = reg.ssh_host_key || null;
+    sess.service_pid = reg.service_pid;
+    sess.job_started_at = reg.job_started_at;
+    sess.tunnel_target = `${reg.node_ip}:${sess.service_port}`;
+    sess.job_state = 'RUNNING';
+    sess.job_reason = null;
+    this._emitState(true, '会话已登记');
+  }
+
+  // ── 控制连接（假站点控制器那一半）───────────────────────────────────────────
+
+  /**
+   * 起控制连接监听器。第一次需要时生成站点 CA 与服务器证书并监听本机端口。
+   *
+   * 返回 `{port, ca}`；作业的引导信息里放的就是这个端点与 CA。
+   */
+  _ensureController() {
+    if (this._ctl) return Promise.resolve(this._ctl);
+    if (this._ctlPromise) return this._ctlPromise;
+    this._ctlPromise = new Promise((resolve, reject) => {
+      let certs;
+      try {
+        certs = fakeSiteTls();
+      } catch (e) {
+        this._ctlPromise = null;
+        reject(e);
+        return;
+      }
+      const server = tls.createServer({ key: certs.key, cert: certs.cert }, (sock) => {
+        this._ctlSockets.add(sock);
+        sock.on('close', () => {
+          this._ctlSockets.delete(sock);
+          this._ctlDropConn(sock);
+        });
+        sock.on('error', () => {});
+        this._ctlAttach(sock);
+      });
+      server.on('error', (e) => {
+        this._ctlPromise = null;
+        reject(e);
+      });
+      server.listen(0, '127.0.0.1', () => {
+        server.unref?.();
+        this._ctlServer = server;
+        this._ctl = { port: server.address().port, ca: certs.ca };
+        resolve(this._ctl);
+      });
+    });
+    return this._ctlPromise;
+  }
+
+  _ctlAttach(sock) {
+    const state = {
+      sock, session_id: null, node: null, restart: 0,
+      buf: '', queue: Promise.resolve(), closed: false,
+    };
+    sock._ctlState = state;
+    sock.setEncoding('utf8');
+    sock.on('data', (chunk) => {
+      if (state.closed) return;
+      state.buf += chunk;
+      if (state.buf.length > 131072 && !state.buf.includes('\n')) {
+        sock.destroy();
+        return;
+      }
+      let idx;
+      while ((idx = state.buf.indexOf('\n')) >= 0) {
+        const line = state.buf.slice(0, idx).trim();
+        state.buf = state.buf.slice(idx + 1);
+        if (!line) continue;
+        if (Buffer.byteLength(line, 'utf8') > 65536) {
+          sock.destroy();
+          return;
+        }
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          sock.destroy();
+          return;
+        }
+        if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+          sock.destroy();
+          return;
+        }
+        state.queue = state.queue
+          .then(() => this._ctlHandle(state, msg))
+          .then((resp) => {
+            if (resp && !state.closed) this._ctlSend(sock, resp);
+          })
+          .catch(() => {
+            try { sock.destroy(); } catch { /* 已断开 */ }
+          });
+      }
+    });
+  }
+
+  _ctlSend(sock, obj) {
+    try {
+      if (sock && !sock.destroyed) sock.write(JSON.stringify(obj) + '\n');
+    } catch { /* 连接已断 */ }
+  }
+
+  _ctlDropConn(sock) {
+    const state = sock && sock._ctlState;
+    if (!state) return;
+    state.closed = true;
+    if (state.session_id && this._ctlConns.get(state.session_id) === sock) {
+      this._ctlConns.delete(state.session_id);
+    }
+  }
+
+  _portLeased(port) {
+    for (const s of this._sessions) {
+      if (!s._leases) continue;
+      for (const l of s._leases.values()) {
+        if (l.port === port) return true;
+      }
+    }
+    return false;
+  }
+
+  _releaseLeases(sess) {
+    if (!sess) return;
+    if (sess._leases) sess._leases.clear();
+    sess._portCount = null;
+  }
+
+  async _ctlPickPort(exclude) {
+    const span = PORT_MAX - PORT_MIN + 1;
+    for (let i = 0; i < span; i += 1) {
+      const p = PORT_MIN + ((this._portCursor - PORT_MIN + i) % span);
+      if (exclude && exclude.has(p)) continue;
+      if (this._portLeased(p)) continue;
+      // eslint-disable-next-line no-await-in-loop
+      if (!(await fakeJob.portBindable(p))) continue;
+      this._portCursor = PORT_MIN + ((p - PORT_MIN + 1) % span);
+      return p;
+    }
+    return null;
+  }
+
+  async _ctlHandle(state, msg) {
+    const typ = msg.type;
+    const rid = msg.id;
+    if (typ === 'hello') {
+      if (msg.v !== 1) return ctlErr(rid, 'bad_version', '控制连接协议版本不支持');
+      const sess = this._find(String(msg.session_id || ''));
+      if (!sess || !sess._jobToken || String(msg.token || '') !== sess._jobToken
+          || Number(msg.job_id) !== sess.job_id) {
+        return ctlErr(rid, 'auth_failed', '令牌或身份不匹配');
+      }
+      if (['released', 'rejected', 'expired', 'releasing'].includes(sess.state)) {
+        return ctlErr(rid, 'job_not_running', '作业不在运行状态');
+      }
+      const expectedNode = this._nodeFor(sess);
+      if (String(msg.node || '') !== expectedNode
+          || String(msg.node_ip || '') !== '127.0.0.1') {
+        return ctlErr(rid, 'node_mismatch', '节点与 Slurm 不一致');
+      }
+      const restart = Number.isInteger(msg.restart) ? msg.restart : 0;
+      const oldSock = this._ctlConns.get(sess.session_id);
+      if (oldSock && oldSock !== state.sock) {
+        this._ctlSend(oldSock, { type: 'event', event: 'superseded' });
+        const oldState = oldSock._ctlState;
+        if (oldState) oldState.session_id = null;
+        try { oldSock.end(); } catch { /* 已断开 */ }
+      }
+      if (sess._jobRestart !== undefined
+          && (sess._jobRestart !== restart || sess._jobNode !== expectedNode)) {
+        this._releaseLeases(sess);
+        sess.state = 'submitted';
+        sess.service_port = 0;
+        sess.service_ports = undefined;
+        sess.tunnel_target = null;
+        sess.enrolled_at = null;
+        sess.auth_password = null;
+        sess.ssh_host_key = null;
+        sess._pendingReg = null;
+        sess.job_state = 'PENDING';
+        sess.job_reason = 'Resources';
+      }
+      sess._jobRestart = restart;
+      sess._jobNode = expectedNode;
+      state.session_id = sess.session_id;
+      state.node = expectedNode;
+      state.restart = restart;
+      this._ctlConns.set(sess.session_id, state.sock);
+      return { type: 'hello_ok', id: rid, v: 1, caps: ['service_ports/1'] };
+    }
+    if (!state.session_id) return ctlErr(rid, 'auth_failed', '尚未握手');
+    const sess = this._find(state.session_id);
+    if (!sess || ['released', 'rejected', 'expired', 'releasing'].includes(sess.state)) {
+      return ctlErr(rid, 'unknown_session', '会话不存在或已结束');
+    }
+    if (typ === 'ping') return { type: 'pong', id: rid };
+    if (typ === 'port_need') {
+      const count = msg.count;
+      if (!Number.isInteger(count) || count < 1) {
+        return ctlErr(rid, 'bad_count', '端口数量不合法');
+      }
+      if (count > MAX_SERVICE_PORTS) {
+        return ctlErr(rid, 'bad_count', `端口数量超过上限 ${MAX_SERVICE_PORTS}`);
+      }
+      if (sess._portCount !== null && sess._portCount !== count) {
+        return ctlErr(rid, 'bad_count', '端口数量已申报');
+      }
+      sess._portCount = count;
+      return { type: 'port_need_ok', id: rid, count };
+    }
+    if (typ === 'port_acquire') {
+      if (sess._portCount === null) {
+        return ctlErr(rid, 'bad_request', '先申报服务端口数量');
+      }
+      const slot = msg.slot;
+      if (!Number.isInteger(slot) || slot < 0 || slot >= sess._portCount) {
+        return ctlErr(rid, 'bad_slot', '槽位不合法');
+      }
+      let lease = sess._leases.get(slot);
+      if (!lease) {
+        const port = await this._ctlPickPort(null);
+        if (port === null) {
+          return ctlErr(rid, 'no_port', '节点暂时没有空闲服务端口');
+        }
+        lease = { port, attempt: 1, state: 'assigned' };
+        sess._leases.set(slot, lease);
+        if (slot === 0) sess.service_port = port;
+      }
+      return { type: 'port_grant', id: rid, slot, port: lease.port,
+               attempt: lease.attempt };
+    }
+    if (typ === 'port_result') {
+      if (sess._portCount === null) {
+        return ctlErr(rid, 'bad_request', '先申报服务端口数量');
+      }
+      const slot = msg.slot;
+      const port = msg.port;
+      const ok = msg.ok;
+      if (!Number.isInteger(slot) || slot < 0 || slot >= sess._portCount) {
+        return ctlErr(rid, 'bad_slot', '槽位不合法');
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return ctlErr(rid, 'bad_request', '端口不合法');
+      }
+      if (typeof ok !== 'boolean') {
+        return ctlErr(rid, 'bad_request', 'ok 必须是布尔值');
+      }
+      const lease = sess._leases.get(slot);
+      if (!lease) return ctlErr(rid, 'lease_expired', '租约已过期或不存在');
+      if (lease.port !== port) {
+        return ctlErr(rid, 'port_mismatch', '端口与租约不一致');
+      }
+      if (ok) {
+        lease.state = 'in_use';
+        if (slot === 0) sess.service_port = port;
+        return { type: 'port_result_ok', id: rid };
+      }
+      const reason = msg.reason;
+      if (reason !== 'busy' && reason !== 'start_failed') {
+        return ctlErr(rid, 'bad_request', '失败报告缺少合法原因');
+      }
+      const oldPort = lease.port;
+      sess._leases.delete(slot);
+      const attempt = lease.attempt + 1;
+      if (attempt > PORT_ATTEMPTS) {
+        if (slot === 0) sess.service_port = 0;
+        return { type: 'port_failed', id: rid, code: 'attempts_exhausted',
+                 detail: '端口换号次数用尽' };
+      }
+      const next = await this._ctlPickPort(new Set([oldPort]));
+      if (next === null) {
+        if (slot === 0) sess.service_port = 0;
+        return { type: 'port_failed', id: rid, code: 'no_port',
+                 detail: '节点暂时没有空闲服务端口' };
+      }
+      const fresh = { port: next, attempt, state: 'assigned' };
+      sess._leases.set(slot, fresh);
+      if (slot === 0) sess.service_port = next;
+      return { type: 'port_grant', id: rid, slot, port: fresh.port,
+               attempt: fresh.attempt };
+    }
+    if (typ === 'session_register') {
+      const count = sess._portCount;
+      const node = msg.node;
+      const nodeIp = msg.node_ip;
+      const partition = msg.partition;
+      const ports = msg.service_ports;
+      const authMode = msg.auth_mode;
+      const password = msg.auth_password;
+      const hostKey = msg.ssh_host_key;
+      const pid = msg.service_pid;
+      const started = msg.job_started_at;
+      if (typeof node !== 'string' || !node
+          || typeof nodeIp !== 'string' || !nodeIp
+          || typeof partition !== 'string'
+          || count === null
+          || typeof authMode !== 'string' || !authMode
+          || !Number.isInteger(pid) || pid <= 0
+          || !Number.isInteger(started) || started < 0) {
+        return ctlErr(rid, 'bad_request', '登记字段不合法');
+      }
+      if (!Array.isArray(ports) || ports.length !== count) {
+        return ctlErr(rid, 'bad_request', '登记端口与申报数量不一致');
+      }
+      const bySlot = {};
+      for (const item of ports) {
+        if (!item || typeof item !== 'object'
+            || !Number.isInteger(item.slot) || !Number.isInteger(item.port)
+            || item.slot < 0 || item.slot >= count || bySlot[item.slot] !== undefined
+            || item.port < 1 || item.port > 65535) {
+          return ctlErr(rid, 'bad_request', '登记槽位不合法');
+        }
+        bySlot[item.slot] = item.port;
+      }
+      if (Object.keys(bySlot).length !== count
+          || new Set(Object.values(bySlot)).size !== count) {
+        return ctlErr(rid, 'bad_request', '登记端口重复或不完整');
+      }
+      if (hostKey !== undefined && hostKey !== null && typeof hostKey !== 'string') {
+        return ctlErr(rid, 'bad_request', 'ssh_host_key 不合法');
+      }
+      if (authMode === 'password') {
+        if (typeof password !== 'string' || !password) {
+          return ctlErr(rid, 'register_rejected', '口令模式缺少 auth_password');
+        }
+        if (password.length > 512) {
+          return ctlErr(rid, 'bad_request', '口令过长');
+        }
+      }
+      if (node !== state.node || nodeIp !== '127.0.0.1'
+          || node !== this._nodeFor(sess)) {
+        return ctlErr(rid, 'register_rejected', '节点与连接不一致');
+      }
+      for (let slot = 0; slot < count; slot += 1) {
+        const lease = sess._leases.get(slot);
+        if (!lease || lease.port !== bySlot[slot]) {
+          return ctlErr(rid, 'register_rejected', '端口与账本不一致');
+        }
+      }
+      for (let slot = 0; slot < count; slot += 1) {
+        const lease = sess._leases.get(slot);
+        if (lease) lease.state = 'in_use';
+      }
+      const reg = {
+        node, node_ip: nodeIp, partition,
+        service_ports: ports.map((x) => ({ slot: x.slot, port: x.port })),
+        auth_mode: authMode,
+        auth_password: authMode === 'password' ? password : null,
+        ssh_host_key: typeof hostKey === 'string' && hostKey.trim() ? hostKey.trim() : null,
+        service_pid: pid,
+        job_started_at: started,
+      };
+      sess._pendingReg = reg;
+      if (sess.state === 'enrolled' || (sess._job && sess._job.running)) {
+        this._applyRegistration(sess, reg);
+      }
+      return { type: 'session_registered', id: rid };
+    }
+    return ctlErr(rid, 'bad_request', '不认识的消息类型');
   }
 
   /**
@@ -2117,6 +2611,7 @@ class FakeBackend extends Backend {
    */
   _endSession(sess, note, jobState, exitCode) {
     this._clearTimers(sess);
+    this._releaseLeases(sess);
     sess.state = 'releasing';
     sess.note = note;
     sess.tunnel_target = null;
@@ -2259,6 +2754,7 @@ class FakeBackend extends Backend {
     // 真站点上这一步是 scancel：作业被杀，插件的服务跟着没了（那是同一件事的
     //   两端）。收在这里而不是等 released：那一刻作业侧就该停了。
     this._stopJob(s);
+    this._releaseLeases(s);
     s.state = 'releasing';
     s.note = 'goodbye';
     // 真实守护进程会回 releasing，然后下一个 tick（最多 2 秒）才置 released。
@@ -2299,7 +2795,7 @@ class FakeBackend extends Backend {
       last_tick_at: nowSec(),
       tick_age_seconds: 0,
       last_tick_error: null,
-      port_range: [55001, 55999],
+      port_range: [PORT_MIN, PORT_MAX],
       // 假站点上没有一条会失败的不变量；`checked` 仍然要给，否则界面上
       //   "检查了 N 项"那一句会显示成 undefined。
       checked: 10,
@@ -2427,6 +2923,7 @@ class FakeBackend extends Backend {
   _clearTimers(s) {
     for (const one of (s ? [s] : this._sessions)) {
       if (one._enrollTimer) { clearTimeout(one._enrollTimer); one._enrollTimer = null; }
+      if (one._launchTimer) { clearTimeout(one._launchTimer); one._launchTimer = null; }
       if (one._releaseTimer) { clearTimeout(one._releaseTimer); one._releaseTimer = null; }
     }
   }

@@ -454,7 +454,7 @@ test('contributes.ports：是个数、有缺省、有一个说得出理由的上
   assert.equal(one.entry.plugin.contributes.ports, 1);
 
   // ── 上界：2 是一句框架做不到的话，拒，不是收下只兑现第一个 ──
-  //   一条会话只有一条隧道、作业侧只报得到一个候选端口，所以第二个端口兑不了。
+  //   一条会话只有一条隧道、作业侧只报得到一个服务端口，所以第二个端口兑不了。
   //     收下的话症状是"插件以为自己在用第二个 origin"，而没有任何东西会红 ——
   //     正是这个仓库一路在删的「配了但不生效」。
   const two = inspect(manifest({ contributes: { ports: 2, concurrent: false } }));
