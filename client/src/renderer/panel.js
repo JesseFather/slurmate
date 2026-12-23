@@ -1616,6 +1616,7 @@ function discardWhy(name) {
  * @param {object} [opts]
  *   anchor    {HTMLElement} 第一段挂在哪一格上（表单里的「保存」）
  *   revert    {() => void}  第一段退回去时把界面拨回原样
+ *   onSuccess {() => void}  换好了之后跑（立即成功与确认后的第二趟都走它）
  *   confirmed {boolean}     内部用：这是答过之后的第二趟，直接带 `confirmDiscard` 发
  * @returns {Promise<{ok:boolean, armed?:boolean}>}
  *   失败（含用户取消）时调用方应把下拉拨回原值；`armed:true` 表示问题还摆在那儿
@@ -1670,6 +1671,9 @@ async function applyWorkspace(connectionId, workspaceId, opts = {}) {
   // 拉一次权威状态：会话的 workspaceId 刚变，界面手里那份还是旧的，而映射图
   // 正拿它标「当前」那一个 —— 不拉就会继续标着上一个。
   renderSessions(await window.slurmate.states());
+  // 调用方要在换好之后做收尾（编辑表单等这趟有结果才收）。立即成功与确认后的
+  //   第二趟都要跑到它：少第二趟那一支，确认完表单会一直开着。
+  if (opts.onSuccess) opts.onSuccess();
   return { ok: true };
 }
 
@@ -4448,13 +4452,21 @@ function bindEvents() {
     const wasLive = connected && saved.connection.id === boot.activeConnectionId;
 
     if (editing) {
+      // 地址先落盘，列表跟着换；表单先不收 —— 换工作区若需要确认，那一行挂在
+      //   「保存」旁边，收掉表单就等于把确认藏起来，工作区永远换不过去。
       renderConnections(boot.connections);
-      closeForm();
-      notice('ok', '已保存这条连接。');
-      if (wasLive) {
-        // 地址改了但 SSH 连接还挂在旧地址上。不说的话，用户会以为改动没生效。
-        notice('info', '这条连接正连着，新地址要重新点一次「连接」才会生效。');
-      }
+      let closed = false;
+      const finishEdit = () => {
+        if (closed) return;
+        closed = true;
+        renderConnections(boot.connections);
+        closeForm();
+        notice('ok', '已保存这条连接。');
+        if (wasLive) {
+          // 地址改了但 SSH 连接还挂在旧地址上。不说的话，用户会以为改动没生效。
+          notice('info', '这条连接正连着，新地址要重新点一次「连接」才会生效。');
+        }
+      };
       // 换工作区是第二趟，不并进上面那一次保存里：它有自己的两道闸
       //   （切走会不会把一个独占的工作区删掉 → 需要用户确认；有没有会话在跑 →
       //   要挪隧道端口）。那两条各有各的失败方式，焊进来的话一次保存就有四种
@@ -4466,11 +4478,20 @@ function bindEvents() {
           wsWant === NEW_WORKSPACE ? null : wsWant,
           // 第一段挂在「保存」那颗按钮上（用户刚按的就是它），退回时把「③ 工作区」
           //   那一格拨回不变—— 它停在"待定"的那个新值上，那不是已发生的事。
-          { anchor: $('btn-save'), revert: () => { wsPicked = ''; renderFormWorkspace(); } });
+          {
+            anchor: $('btn-save'),
+            revert: () => { wsPicked = ''; renderFormWorkspace(); },
+            onSuccess: finishEdit,
+          });
         // `armed` 那一支不说这句：问题还摆在那儿没答，说"工作区没有换"
-        //   等于替用户答了"不换"。
-        if (!r.ok && !r.armed) notice('info', '地址已经保存了，但工作区没有换。');
+        //   等于替用户答了"不换"。表单也要留着，确认就挂在它里面。
+        if (r.armed) return;
+        if (r.ok) { finishEdit(); return; }
+        closeForm();
+        notice('info', '地址已经保存了，但工作区没有换。');
+        return;
       }
+      finishEdit();
       return;
     }
 
