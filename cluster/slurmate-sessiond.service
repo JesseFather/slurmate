@@ -83,12 +83,9 @@ ProtectHome=read-only
 #   RuntimeDirectory= 自己带 BindPaths=，那几个目录始终可写。
 ReadWritePaths=/run/munge
 
-# 控制器只读用户家目录中的作业日志与旧会话文件，不创建、不写入、不删除
+# 控制器只读用户家目录中的作业日志，不读会话文件，也不创建、不写入、不删除
 #   家目录中的文件。过期会话文件由作业侧清理（run.sbatch 的
 #   sweep_stale_sessions()），窗口是"从会话结束到这个人下一次交作业"。
-# 不能改成"由作业在退出时删"：会话文件里写着墓碑（state 与 exit_code），本进程
-#   正是读它才知道那个会话结束了 —— 作业跑起来就失败、一次都没登记上的那些
-#   全靠它立刻释放，删早了那个信号就没了，会话要干等一个 enroll 周期。
 # 状态、日志、运行时目录由 systemd 管理（自动创建并设置属主/权限）
 StateDirectory=slurmate-session
 StateDirectoryMode=0700

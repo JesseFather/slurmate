@@ -43,6 +43,7 @@ import select
 import selectors
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -1150,13 +1151,11 @@ def main():
     st.insert(session_id="s1", uid=UID, user="alice",
               partition="2080TI", account="myaccount", cpus=2, mem="4G",
               requested_time="12:00:00", job_id=5712, state=mod.ST_ENROLLED,
-              legacy_candidates="55001,55002", created_at=now, service_port=55001,
+              token_hash="t1", created_at=now, service_port=55001,
               node_ip="192.0.2.11")
     check("插入后可读回", st.get("s1")["state"] == mod.ST_ENROLLED)
     check("按 uid 查询", len(st.by_uid(UID)) == 1)
     check("占位计数", st.count_occupying(UID) == 1)
-    check("旧会话候选进入全局避让",
-          st.legacy_avoid_ports() == {55001, 55002}, str(st.legacy_avoid_ports()))
 
     # 租约主键按 (node_ip, port)：同节点同端口只能有一条
     st.insert_lease("192.0.2.11", 61001, "s1", 5712, 0, "in_use", 1, now)
@@ -1228,18 +1227,6 @@ def main():
           code is None and new_lease2 and new_lease2["attempt"] == 3
           and not d.store.conflict_active("192.0.2.11", old_port, mod.now_ts()),
           str(new_lease2))
-    # 旧排队会话的候选端口全局避让
-    d.store.insert(session_id="old1", uid=UID + 2, user="carol",
-                   partition="2080TI", account="myaccount", cpus=2, mem="4G",
-                   requested_time="12:00:00", job_id=None, state=mod.ST_SUBMITTED,
-                   legacy_candidates="61000,61001", created_at=now,
-                   auth_mode="password")
-    d.store.insert(session_id="p3", job_id=9003, state=mod.ST_SUBMITTED,
-                   token_hash="z", **base)
-    d.port_cursor = 61000
-    lease3, code3, _ = d.allocate_slot_lease(d.store.get("p3"), 0, "192.0.2.13")
-    check("分配跳过旧会话全局避让端口",
-          code3 is None and lease3["port"] not in (61000, 61001), str(lease3))
     d.store.close()
 
     # ── 6. nft comment 格式 ─────────────────────────────────────────────────
@@ -1397,236 +1384,108 @@ def main():
     check("读取 mountinfo 失败时当作这一轮没量到（不抛、也不误报）",
           _bad.check() == [] and _bad.check() == [])
 
-    # ── 7. 会话文件校验（安全关键）────────────────────────────────────────
-    section("7. 会话文件校验（安全关键）")
+    # ── 7. 旧会话路径删除与旧格式会话预检 ─────────────────────────────────
+    section("7. 旧会话路径删除与旧格式会话预检")
     home = os.path.join(tmpdir, "home")
     sess_dir = os.path.join(home, ".slurmate", "sessions")
-    os.makedirs(sess_dir, mode=0o700)
+    os.makedirs(sess_dir, mode=0o700, exist_ok=True)
     os.chmod(os.path.join(home, ".slurmate"), 0o700)
     os.chmod(home, 0o700)
+    d.user_home = lambda uid: home
+    for _dead in ("load_session_file", "validate_session", "try_enroll",
+                  "refresh_enrollment", "SESSION_FILE_FIELDS",
+                  "SCHEMA_VERSION"):
+        check("守护进程里不再有 %s" % _dead, not hasattr(mod, _dead),
+              "仍然存在")
+    _cc7 = write_conf("candidates_per_session = 6\n", "old-cand.conf")
+    _ce7 = mod.Config(_cc7).validate()
+    check("旧配置键 candidates_per_session 被明确拒绝，不再只是警告",
+          any("candidates_per_session" in e for e in _ce7), str(_ce7))
 
-    d.user_home = lambda uid: home          # monkeypatch：不碰真实家目录
-
-    def write_session(name, obj, mode=0o600):
-        p = os.path.join(sess_dir, name)
-        with open(p, "w") as f:
-            f.write(json.dumps(obj))
-        os.chmod(p, mode)
-        return p
-
-    good = {
-        "schema": 1, "session_id": "abc", "job_id": 5712, "uid": UID,
-        "user": "alice", "partition": "2080TI", "node": "node01",
-        "node_ip": "192.0.2.11", "service_port": 55017,
-        "tunnel_target": "192.0.2.11:55017", "state": "running",
-        "job_started_at": 1, "written_at": 2, "job_hb_at": 3,
-        "auth_mode": "password",
-        "slurm_restart_number": 0, "exit_code": None,
-    }
-    write_session("job-5712.json", good)
-    info, why = d.load_session_file(UID, 5712)
-    check("合法文件可读", info is not None, str(why))
-    check("读到 node_ip", info and info["node_ip"] == "192.0.2.11")
-    check("带上了 inode/ctime", info and "_inode" in info and "_ctime" in info)
-
-    # 权限过宽必须拒
-    write_session("job-5712.json", good, mode=0o644)
-    info, why = d.load_session_file(UID, 5712)
-    check("mode 0644 被拒", info is None and why == "mode_too_open", str(why))
-    write_session("job-5712.json", good, mode=0o600)
-
-    # 符号链接必须拒
-    link = os.path.join(sess_dir, "job-5713.json")
+    # 版本 2 的库里还有活跃旧格式会话：拒绝启动并逐条列出。
+    _pre7 = os.path.join(tmpdir, "oldfmt-v2.db")
+    _st7 = mod.Store(_pre7)
+    _now7 = mod.now_ts()
+    _st7.insert(session_id="old-active", uid=UID, user="alice",
+                account="acct", partition="p", requested_time="1:00:00",
+                state=mod.ST_ENROLLED, job_id=701, legacy_candidates="55001",
+                service_port=55001, node_ip="192.0.2.11",
+                created_at=_now7, token_hash=None, trust="owned")
+    _st7.insert(session_id="old-done", uid=UID, user="alice",
+                account="acct", partition="p", requested_time="1:00:00",
+                state=mod.ST_RELEASED, job_id=702, legacy_candidates="55002",
+                created_at=_now7, ended_at=_now7, trust="owned")
+    _st7.close()
+    _err7 = None
     try:
-        os.symlink("/etc/passwd", link)
-        info, why = d.load_session_file(UID, 5713)
-        check("符号链接被拒", info is None and why == "open_failed:40", str(why))
-    except OSError:
-        pass
-    finally:
-        try:
-            os.unlink(link)
-        except OSError:
+        mod.Store(_pre7)
+    except ValueError as _e:
+        _err7 = str(_e)
+    check("还有活跃旧格式会话时冷启动拒绝，并点名会话 id",
+          _err7 is not None and "旧格式会话" in _err7
+          and "old-active" in _err7, str(_err7))
+    check("终态旧格式会话不拦启动（列表里只有活跃那一条）",
+          _err7 is not None and "old-done" not in _err7, str(_err7))
+    _c7 = mod.Config(CONF)
+    _c7.__dict__["db_path"] = _pre7
+    _v7 = _c7.validate()
+    check("配置自检（--check）同样报出旧格式会话",
+          any("旧格式会话" in e and "old-active" in e for e in _v7), str(_v7))
+
+    # 把那条活跃旧会话置成终态之后，同一份库可以打开（schema 仍是 2）。
+    _raw7 = sqlite3.connect(_pre7)
+    _raw7.execute("UPDATE sessions SET state=? WHERE session_id=?",
+                  (mod.ST_RELEASED, "old-active"))
+    _raw7.commit()
+    _raw7.close()
+    _st7b = mod.Store(_pre7)
+    _ver7 = _st7b.conn.execute(
+        "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+    check("旧会话清干净后库仍按 schema v2 打开，不升 v3",
+          _ver7 == "2", repr(_ver7))
+    check("旧列仍留在表里，只是运行路径不再读写",
+          "legacy_candidates" in mod._required_session_columns()
+          and "file_inode" in mod._required_session_columns()
+          and "file_ctime" in mod._required_session_columns(),
+          str(sorted(mod._required_session_columns())))
+    _st7b.close()
+
+    # 从 nft 规则恢复出来的会话不再写 legacy_candidates。
+    class _Nft7(object):
+        def session_rules(self):
+            return {"slurmate-sess-%d-%d-%d" % (UID, 7101, 55101): 1}
+
+        def del_by_comment(self, _c):
             pass
 
-    # FIFO 必须不阻塞
-    fifo = os.path.join(sess_dir, "job-5714.json")
-    os.mkfifo(fifo)
-    t0 = time.time()
-    info, why = d.load_session_file(UID, 5714)
-    dt = time.time() - t0
-    check("FIFO 被拒且不阻塞", info is None and dt < 2, "耗时 %.2fs why=%s" % (dt, why))
-    os.unlink(fifo)
+    class _Sl7(object):
+        JOB_OK = mod.Slurm.JOB_OK
+        JOB_MISSING = mod.Slurm.JOB_MISSING
+        JOB_UNKNOWN = mod.Slurm.JOB_UNKNOWN
 
-    # 超大文件必须拒
-    write_session("job-5715.json", dict(good, job_id=5715))
-    with open(os.path.join(sess_dir, "job-5715.json"), "w") as f:
-        f.write('{"pad":"' + "x" * 70000 + '"}')
-    os.chmod(os.path.join(sess_dir, "job-5715.json"), 0o600)
-    info, why = d.load_session_file(UID, 5715)
-    check("超大文件被拒", info is None and why == "too_large", str(why))
+        def job_state(self, _jid):
+            return (self.JOB_OK, {"JobState": "RUNNING", "NodeList": "node01",
+                                  "UserId": "alice(%d)" % UID,
+                                  "Partition": "p", "TimeLimit": "1:00:00",
+                                  "Account": "acct"})
 
-    # 目录组可写必须拒
-    os.chmod(sess_dir, 0o770)
-    info, why = d.load_session_file(UID, 5712)
-    check("目录组可写被拒",
-          info is None and why == "component_group_or_world_writable", str(why))
-    os.chmod(sess_dir, 0o700)
+        def expand_node(self, _n):
+            return "node01"
 
-    # 家目录不查（用户 2026-10-18 拍板）：它归用户处置，站点的缺省可能是
-    #   0775。`.slurmate` 自己组可写仍然被拒，见上一条。
-    os.chmod(home, 0o775)
-    info, why = d.load_session_file(UID, 5712)
-    check("家目录组可写不影响登记（只查 .slurmate 及其子目录）",
-          info is not None and why is None, str(why))
-    os.chmod(home, 0o700)
+        def node_ip(self, _n):
+            return "192.0.2.11"
 
-    # ── 8. validate_session：防伪造 ────────────────────────────────────────
-    section("8. validate_session（防伪造）")
-    sess = {"uid": UID, "job_id": 5712, "legacy_candidates": "55017,55018"}
-    job = {"JobState": "RUNNING", "NodeList": "node01"}
-
-    info, _ = d.load_session_file(UID, 5712)
-    ok, why = d.validate_session(sess, info, job)
-    check("合法会话通过校验", ok, str(why))
-
-    check("端口不在候选集内 → 拒绝",
-          d.validate_session(sess, dict(info, service_port=22), job)
-          == (False, "port_not_in_candidates"))
-    check("端口越界 → 拒绝",
-          d.validate_session(sess, dict(info, service_port=22), job)[0] is False)
-    check("node_ip 非 IPv4 → 拒绝",
-          d.validate_session(sess, dict(info, node_ip="evil.example.com"), job)
-          == (False, "node_ip_not_ipv4"))
-    check("job_id 不匹配 → 拒绝",
-          d.validate_session(sess, dict(info, job_id=9999), job)
-          == (False, "job_id_mismatch"))
-    check("uid 字段不匹配 → 拒绝",
-          d.validate_session(sess, dict(info, uid=1), job)
-          == (False, "uid_field_mismatch"))
-    check("schema 不匹配 → 拒绝",
-          d.validate_session(sess, dict(info, schema=99), job)
-          == (False, "schema_mismatch"))
-    check("state 非 running → 拒绝",
-          d.validate_session(sess, dict(info, state="starting"), job)
-          == (False, "not_running_state"))
-    check("与 Slurm 的节点不一致 → 拒绝",
-          d.validate_session(sess, dict(info, node="node04"), job)
-          == (False, "node_mismatch_with_slurm"))
-    # 关键：端口必须来自守护进程分配的那几个 —— 这是防伪造的核心
-    sprawl = {"uid": UID, "job_id": 5712, "legacy_candidates": "55017,55018"}
-    ok, why = d.validate_session(sprawl, dict(info, service_port=55019), job)
-    check("用户自造端口（不在候选集）→ 拒绝", not ok and why == "port_not_in_candidates",
-          str(why))
-
-    # 作业刚起来、服务还没监听时写的是 `starting`，此时 `service_port` 还是 0
-    #   （见 run.sbatch 的 write_session）。它不是"校验没过"，是"还没到" ——
-    #   当成拒绝，这个窗口里的每一次 tick 都会误杀（2026-10-17 真站点：第一次
-    #   提交被 scancel，报的正是 port_not_in_candidates，重试一次又好了）。
-    _now = int(time.time())
-    _sess = {"session_id": "start-1", "uid": UID, "job_id": 5712,
-             "submitted_at": _now, "created_at": _now,
-             "legacy_candidates": "55017,55018"}
-    _rejected = []
-    _real_reject = d.reject
-    d.reject = lambda s, why, i: _rejected.append(why)
-    write_session("job-5712.json", dict(good, state="starting", service_port=0))
-    d.try_enroll(_sess, job)
-    check("写着 starting（服务还没监听）不判拒绝 —— 它是「还没到」",
-          _rejected == [], str(_rejected))
-    write_session("job-5712.json", dict(good, state="failed", service_port=0))
-    d.try_enroll(_sess, job)
-    check("对照：真的没起来的那一份仍然判拒绝（上一条不是恒真）",
-          _rejected == ["port_not_in_candidates"], str(_rejected))
-    d.reject = _real_reject
-    write_session("job-5712.json", good)
-
-    # ── 8b. 作业在跑、登记没有进行：要说得出原因 ───────────────────────────
-    #
-    # 2026-10-19 真机（100% 复现）：作业正常运行、日志照常输出，界面上一直是
-    #   「排队中」；守护进程要等 ENROLL_TTL（半小时）才写一行日志，而那时作业
-    #   已经被回收了。这一组钉的是"过了等待窗口就把原因说出来"，以及视图里带一格。
-    section("8b. 作业在跑、而登记没有进行")
-    class _Cap(logging.Handler):                            # noqa: N801
-        def __init__(self):
-            super().__init__()
-            self.lines = []
-
-        def emit(self, rec):
-            self.lines.append(rec.getMessage())
-
-    _cap = _Cap()
-    _cap_lvl = mod.log.level
-    mod.log.addHandler(_cap)
-    mod.log.setLevel(logging.DEBUG)
-    _real_nft = d.nft
-    _real_nft_add = d.nft.add_session_rule
-    d.nft.add_session_rule = lambda *a, **k: (True, "test")
-    # 这一节的 `d.store` 是第 5 节那一份，早已关掉了；这一组要写一行，
-    #   于是给一个自己的库，跑完还回去。
-    _real_store = d.store
-    _st8 = mod.Store(os.path.join(tmpdir, "enroll-problem.db"))
-    d.store = _st8
-    try:
-        _now2 = int(time.time())
-        d.store.insert(session_id="stuck-1", uid=UID, user="alice",
-                       job_id=5712, partition="2080TI", account="acct",
-                       cpus=2, mem="8G", requested_time="1:00:00",
-                       state=mod.ST_SUBMITTED, legacy_candidates="55017,55018",
-                       created_at=_now2 - 120, submitted_at=_now2 - 120,
-                       trust="owned")
-        write_session("job-5712.json", good, mode=0o644)
-        d.try_enroll(d.store.get("stuck-1"), job)
-        check("会话文件读取失败：过了等待窗口要说一句，并点名原因",
-              any("mode_too_open" in m for m in _cap.lines), str(_cap.lines))
-        _v = d.session_view(d.store.get("stuck-1"), with_secret=False)
-        check("视图里带着那一格（界面据此说「站点还没有完成登记」）",
-              _v.get("enroll_problem") == "mode_too_open",
-              str(_v.get("enroll_problem")))
-
-        write_session("job-5712.json", good)
-        d.try_enroll(d.store.get("stuck-1"), job)
-        _v2 = d.session_view(d.store.get("stuck-1"), with_secret=False)
-        check("登记上之后那一格消失",
-              "enroll_problem" not in _v2, str(_v2.get("enroll_problem")))
-        check("对照：登记确实发生了（上一条不是恒真）",
-              d.store.get("stuck-1")["state"] == mod.ST_ENROLLED,
-              d.store.get("stuck-1")["state"])
-
-        # 文件读得出来、校验也过了，卡在装 ACL 规则这一步。第二个真机现场是
-        #   这一种：界面上同样是「排队中」，而唯一的线索只写在守护进程的日志里。
-        # 端口换一对：stuck-1 已经登记在 55017 上，而 (node_ip, service_port)
-        #   活跃期间唯一（表上那条索引），撞上去是一次 IntegrityError。
-        write_session("job-5712.json", dict(good, service_port=55019))
-        d.store.insert(session_id="stuck-2", uid=UID, user="alice",
-                       job_id=5712, partition="2080TI", account="acct",
-                       cpus=2, mem="8G", requested_time="1:00:00",
-                       state=mod.ST_SUBMITTED, legacy_candidates="55019,55020",
-                       created_at=_now2 - 120, submitted_at=_now2 - 120,
-                       trust="owned")
-        d.nft.add_session_rule = lambda *a, **k: (False, "nft: 权限不足")
-        d.try_enroll(d.store.get("stuck-2"), job)
-        _v3 = d.session_view(d.store.get("stuck-2"), with_secret=False)
-        check("装 ACL 失败也要点名（这一格从前只写在守护进程的日志里）",
-              str(_v3.get("enroll_problem") or "").startswith("acl_failed:"),
-              str(_v3.get("enroll_problem")))
-        check("装 ACL 失败那一条也说一句（首报立刻）",
-              any("装 ACL 规则失败" in m for m in _cap.lines), str(_cap.lines))
-        d.nft.add_session_rule = lambda *a, **k: (True, "test")
-        d.try_enroll(d.store.get("stuck-2"), job)
-        check("装上之后那一格消失",
-              "enroll_problem" not in d.session_view(d.store.get("stuck-2"),
-                                                     with_secret=False),
-              str(d.session_view(d.store.get("stuck-2"),
-                                 with_secret=False).get("enroll_problem")))
-    finally:
-        mod.log.removeHandler(_cap)
-        mod.log.setLevel(_cap_lvl)
-        d.nft.add_session_rule = _real_nft_add
-        d.nft = _real_nft
-        d.store = _real_store
-        _st8.close()
-        write_session("job-5712.json", good)
+    _d7 = mod.Sessiond(cfg)
+    _d7.store.close()
+    _d7.store = mod.Store(os.path.join(tmpdir, "recover7.db"))
+    _d7.nft, _d7.slurm = _Nft7(), _Sl7()
+    _rec7 = _d7.recover_from_rules()
+    _row7 = _d7.store.by_job(7101)
+    check("恢复出来的会话仍可用，但不写旧候选列",
+          _rec7 == 1 and _row7 is not None
+          and _row7.get("legacy_candidates") is None,
+          repr(_row7.get("legacy_candidates") if _row7 else None))
+    _d7.store.close()
 
     # ── 9. Slurm 交互 ──────────────────────────────────────────────────────
     section("9. Slurm 交互")
@@ -1918,39 +1777,6 @@ exit 0
         check("拒绝 %r" % (bad,), mod.normalize_ipv4(bad) is None,
               repr(mod.normalize_ipv4(bad)))
 
-    # ── 12. node_ip 必须与 Slurm 交叉核对（M2 回归）──────────────────────
-    section("12. node_ip 与 Slurm 交叉核对")
-    sess2 = {"uid": UID, "job_id": 5712, "legacy_candidates": "55017,55018"}
-    job_real = {"JobState": "RUNNING", "NodeList": "node01"}
-    good_info = {"schema": 1, "job_id": 5712, "uid": UID,
-                 "node": "node01", "node_ip": "192.0.2.11",
-                 "service_port": 55017, "state": "running"}
-    # 交叉核对的依据是 scontrol 给出的权威 NodeAddr。用桩提供它，
-    # 这样在任何机器上都能真正验证这条防线，而不是因为"本机没集群"
-    # 让"正确的 node_ip 通过"以【检查被跳过】的方式假绿着通过。
-    def node_stub(argv, timeout=10, check=False):
-        args = [str(a) for a in argv]
-        if "show" in args and "node" in args and args[-1] == "node01":
-            return 0, "NodeName=node01 NodeAddr=192.0.2.11 State=IDLE\n", ""
-        return 1, "", "Invalid node name specified"
-
-    real_run_cmd2 = mod.run_cmd
-    mod.run_cmd = node_stub
-    try:
-        ok, why = d.validate_session(sess2, good_info, job_real)
-        check("正确的 node_ip 通过（与 Slurm 的 NodeAddr 一致）", ok, str(why))
-        ok, why = d.validate_session(sess2, dict(good_info, node_ip="192.0.2.99"),
-                                     job_real)
-        check("伪造的 node_ip 被拒",
-              not ok and why == "node_ip_mismatch_with_slurm", str(why))
-    finally:
-        mod.run_cmd = real_run_cmd2
-
-    # 这一条是纯本地解析（IPv4 规范化），不碰集群
-    ok, why = d.validate_session(sess2, dict(good_info, node_ip="010.1.1.1"),
-                                 job_real)
-    check("带前导零的 IP 被拒（纯本地解析）", not ok, str(why))
-
     # ── 13. 内存与数值参数（L6 回归）────────────────────────────────────────
     # 测的必须是被测代码本身：若测的是【把正则抄了一遍】的本地函数
     #   mem_ok()，那样的用例在 sanitize_mem() 被改成什么都照样绿。这里直接调它。
@@ -2124,8 +1950,9 @@ exit 0
     # 判据是两条一起：命令行上真的有它（且 SLURMATE_* 一个都不许漏），
     #   而模板里没有任何一条 `#SBATCH` 指令提到 export。只判一头的话，
     #   "两边都删掉"会全绿 —— 而那是把环境变量整个弄丢。
-    _sub_env = {"SLURMATE_SESSION_ID": "s-1", "SLURMATE_CANDIDATES": "55001;55002",
-                "SLURMATE_AUTH_MODE": "password", "SLURMATE_SERVICE_KIND": "web-demo"}
+    _sub_env = {"SLURMATE_SESSION_ID": "s-1", "SLURMATE_AUTH_MODE": "password",
+                "SLURMATE_SERVICE_KIND": "web-demo",
+                "SLURMATE_JOB_START_TIMEOUT": "120"}
     _aexp = mod.build_sbatch_argv(cfg, dict(base_sess, partition="2080TI"), _sub_env,
                                   home, "/tmp/j.sbatch", "web-demo")
     _exp = [x for x in _aexp if x.startswith("--export=")]
@@ -3760,8 +3587,7 @@ exit 0
               "%s / %s" % (env.get("SLURMATE_RELAY_DEMO_BIN"),
                            env.get("SLURMATE_SSH_DIR")))
         # 公钥的注释被丢掉了，所以它不可能把逗号带进 --export。
-        #   注意这里只查我们自己新加的三个变量 —— `SLURMATE_CANDIDATES`
-        #   本来就是逗号分隔的端口表，那是既有设计，不在这条断言的范围内。
+        #   注意这里只查我们自己新加的三个变量。
         check("新加的三个变量都不含逗号（--export 的分隔符）",
               all("," not in str(env.get(k, "")) for k in
                   ("SLURMATE_SERVICE_KIND", "SLURMATE_SSH_PUBKEY",
@@ -4268,12 +4094,12 @@ exit 0
     d.store.insert(session_id="s-known", uid=UID, user="alice",
                    partition="A6000", account="acct", cpus=2, mem="8G",
                    requested_time="1:00:00", state=mod.ST_ENROLLED,
-                   legacy_candidates="55001", created_at=mod.now_ts(),
+                   token_hash="t", created_at=mod.now_ts(),
                    service_kind=RELAY)
     d.store.insert(session_id="s-unknown", uid=UID, user="alice",
                    partition="A6000", account="acct", cpus=2, mem="8G",
                    requested_time="1:00:00", state=mod.ST_ENROLLED,
-                   legacy_candidates="55002", created_at=mod.now_ts())
+                   token_hash="t2", created_at=mod.now_ts())
     # with_secret=False：这两行的 job_id 是空的，而取口令那条路要按 job_id 读会话
     # 文件。这里要验的只是 service_kind 的渲染，与口令无关。
     check("session_view 报出 service_kind",
@@ -4433,17 +4259,10 @@ exit 0
           all(v != _boot.get("token") for v in _e.values()),
           "令牌出现在了环境里")
 
-    # 19.10 作业内服务的主机公钥
-    # 客户端拿它把这一条【预先】写进 known_hosts，从而能用 StrictHostKeyChecking yes
-    # 连进来。没有它，那边只能 accept-new（首次信任），而"首次"在这条通路上是可以
-    # 被抢的：端口来自候选表，同节点另一个用户理论上能先占住它，客户端第一次连过去
-    # 就信任了他的密钥。
+    # 19.10 作业内服务的主机公钥与口令：从登记写进数据库，再从 session_view 带出
     #
-    # 这一条单独存在是有理由的：SESSION_FILE_FIELDS 是白名单，它会静默丢弃
-    #   未登记的字段。漏了 ssh_host_key，作业照常写、这边照常启动，只是主机公钥
-    #   凭空消失 —— 而症状是"客户端连不上，说主机密钥未知"，指不回这一行。
-    check("会话文件白名单里有 ssh_host_key（漏了会静默丢弃）",
-          "ssh_host_key" in mod.SESSION_FILE_FIELDS)
+    # 旧路径按会话文件白名单过滤字段；0.43 删掉后，登记走控制连接，字段直接进库。
+    check("旧会话文件白名单常量已经删掉", not hasattr(mod, "SESSION_FILE_FIELDS"))
 
     class _FakeSlurmNoJob(object):
         def show_job(self, _jid):
@@ -4451,31 +4270,54 @@ exit 0
 
     _hk = "ssh-ed25519 " + "A" * 68
     d.store = mod.Store(os.path.join(tmpdir, "svc-hostkey.db"))
+    _now_hk = mod.now_ts()
     d.store.insert(session_id="s-hostkey", uid=UID, user="alice", job_id=777,
                    node_ip="192.0.2.20", service_port=55003,
                    partition="A6000", account="acct", cpus=2, mem="8G",
                    requested_time="1:00:00", state=mod.ST_ENROLLED,
-                   legacy_candidates="55003", created_at=mod.now_ts(),
-                   service_kind=RELAY)
-    _real_load, _real_slurm = d.load_session_file, d.slurm
+                   token_hash="tk", auth_mode="publickey",
+                   auth_password=None, ssh_host_key=_hk,
+                   created_at=_now_hk, enrolled_at=_now_hk,
+                   submitted_at=_now_hk, service_kind=RELAY)
+    d.store.insert(session_id="s-hostkey-blank", uid=UID, user="alice",
+                   job_id=778, node_ip="192.0.2.20", service_port=55004,
+                   partition="A6000", account="acct", cpus=2, mem="8G",
+                   requested_time="1:00:00", state=mod.ST_ENROLLED,
+                   token_hash="tk2", auth_mode="password",
+                   auth_password="pw-new", ssh_host_key="   ",
+                   created_at=_now_hk, enrolled_at=_now_hk,
+                   submitted_at=_now_hk, service_kind=RELAY)
+    _real_slurm_hk = d.slurm
     d.slurm = _FakeSlurmNoJob()
     try:
-        d.load_session_file = lambda uid, jid: ({"ssh_host_key": _hk}, None)
         _v = d.session_view(d.store.get("s-hostkey"))
-        d.load_session_file = lambda uid, jid: ({"ssh_host_key": "   "}, None)
-        _v_blank = d.session_view(d.store.get("s-hostkey"))
-        d.load_session_file = lambda uid, jid: ({}, None)
-        _v_none = d.session_view(d.store.get("s-hostkey"))
+        _v_blank = d.session_view(d.store.get("s-hostkey-blank"))
     finally:
-        d.load_session_file, d.slurm = _real_load, _real_slurm
+        d.slurm = _real_slurm_hk
     check("session_view 带出主机公钥", _v.get("ssh_host_key") == _hk,
           repr(_v.get("ssh_host_key")))
-    # 「没有这个字段」和「有这个字段但是空」对客户端是两件事：后者会被读成
-    # "主机公钥是空的"，而空公钥没有任何合法处理方式。
     check("空白的主机公钥不出现在响应里",
           "ssh_host_key" not in _v_blank, repr(_v_blank.get("ssh_host_key")))
-    check("没有这一项时也不出现（web-demo 的作业就是这样）",
-          "ssh_host_key" not in _v_none, repr(_v_none.get("ssh_host_key")))
+    check("新会话的口令从数据库带出",
+          _v_blank.get("auth_password") == "pw-new",
+          repr(_v_blank.get("auth_password")))
+    # 从 nft 规则恢复出来的会话没有令牌，也不读会话文件，因此不提供口令与公钥。
+    d.store.insert(session_id="s-hostkey-recovered", uid=UID, user="alice",
+                   job_id=779, node_ip="192.0.2.20", service_port=55005,
+                   partition="A6000", account="acct", cpus=0, mem="",
+                   requested_time="1:00:00", state=mod.ST_ENROLLED,
+                   token_hash=None, auth_mode="password",
+                   created_at=_now_hk, enrolled_at=_now_hk,
+                   submitted_at=_now_hk, trust="recovered")
+    _real_slurm_hk = d.slurm
+    d.slurm = _FakeSlurmNoJob()
+    try:
+        _v_rec = d.session_view(d.store.get("s-hostkey-recovered"))
+    finally:
+        d.slurm = _real_slurm_hk
+    check("恢复态会话不提供口令与主机公钥（不再从会话文件读）",
+          "auth_password" not in _v_rec and "ssh_host_key" not in _v_rec,
+          repr(_v_rec.get("auth_password")))
     d.store.close()
 
     # ── 19.11 站点分发：守护进程把插件作为一个包发出去 ────────────────────
@@ -7304,19 +7146,11 @@ exit 0
         shutil.rmtree(_ck, ignore_errors=True)
 
 
-    # ── 20. run.sbatch 写的会话文件 ↔ 守护进程的白名单 ──────────────────────
+    # ── 20. run.sbatch 写出来的会话文件 ───────────────────────────────────
     #
-    # 这两个文件之间有一条跨语言的契约：作业用 printf 拼一段 JSON 出来，守护
-    # 进程按 SESSION_FILE_FIELDS 这个白名单去读，未登记的字段一律静默丢弃。
-    # 于是「作业加了一个字段、这边忘了登记」的症状是：作业照常跑、守护进程照常起、
-    # 那个字段凭空消失，而没有任何地方会报错 —— 正是本项目一路在清的那类问题。
-    #
-    # 所以这里把契约变成可执行的：真的把 write_session 跑一遍，再要求
-    #   ① 它输出的每一个键都在白名单里（漏登记当场红）
-    #   ② 那份 JSON 能被守护进程解析（printf 的参数个数错了就解析不了）
-    #   ③ 逐字段对上（参数错位会让 ssh_host_key 里躺着别的值）
-    # 这一节是 run.sbatch 在本文件里唯一的自动化防线 —— 它没有 .sh 后缀，
-    # checks.yml 的语法扫描清单里不含它，改动后只有 `bash -n` 和这里在看着。
+    # 会话文件仍由作业写，作为作业侧的状态记录与插件字段载体；控制器不再读它。
+    # 这里把 printf 拼 JSON 那一段变成可执行的：真的把 write_session 跑一遍，
+    # 要求它写出合法 JSON、参数不串位、插件字段统一转义。
     section("20. run.sbatch 写出来的会话文件")
     _rb = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.sbatch")
     _skip = None
@@ -7341,17 +7175,12 @@ exit 0
         try:
             _funcs = "\n".join(_grab(n) for n in
                                ("write_atomic", "json_escape", "write_session"))
-            # 插件往会话文件里加的字段靠这个宿主声明的关联数组传递。它是
-            # `declare -A`，在函数外面声明（插件在 start_* 里往它写、write_session
-            # 读）。抽出来一起跑 —— 宿主把这一行删掉的话，下面的 write_session
-            # 会在 set -u 下报 unbound variable，而这条用例当场红。
             _decl = next(l for l in _rblines
                          if l.startswith("declare -A PLUGIN_SESSION_FIELDS"))
         except StopIteration:
             _skip = ("run.sbatch 里未找到 write_atomic/json_escape/write_session"
                      " 或 declare -A PLUGIN_SESSION_FIELDS")
     if _skip is None:
-        # 抽出来的东西自己得先是合法 shell，否则下面那次运行失败的原因与被测逻辑无关
         _syn = subprocess.run(["bash", "-n", "-c", _funcs], capture_output=True, text=True)
         if _syn.returncode != 0:
             _skip = "抽出来的函数不是合法 shell（抽取逻辑要跟着改）：%s" % _syn.stderr.strip()
@@ -7359,28 +7188,18 @@ exit 0
     check("run.sbatch 的会话文件可以被自动检查（抽取失败就是这一条红）",
           _skip is None, _skip or "")
 
-    # 两件关于"这两个文件什么时候消失"的事，形状相反，得一起钉住。
-    #
-    # ① 收尾时【不许】删。会话文件里写着墓碑（state / exit_code），守护进程正是
-    #    读它才知道会话结束了 —— 作业跑起来就失败、一次都没登记上的那些全靠它
-    #    立刻释放，删早了要干等一个 enroll 周期。这条很容易被"顺手清一下"改坏。
-    # ② 开头那一次清扫必须在。单元里的 ProtectSystem=strict 让共享存储在守护进程
-    #    那一侧只读，它释放时那一次删除必然失败（unlink 回 EROFS），而失败是静默的
-    #    （remove_session_file() 把 OSError 吞掉）。少了这一条，那份文件
-    #    —— 里面有口令 —— 就会永远留在每个用户的家目录里，没有任何地方会报。
     if _skip is None:
         try:
             _cleanup = _grab("cleanup")
         except StopIteration:
             _cleanup = None
         _sweeptxt = "\n".join(_rblines)
-        check("run.sbatch 的收尾不删会话文件（墓碑要留给守护进程读）",
+        check("run.sbatch 的收尾不删会话文件（留给作业侧记录与用户排查）",
               _cleanup is not None
               and re.search(r'rm -f[^\n]*"\$SESS_FILE"', _cleanup) is None
               and re.search(r'rm -f[^\n]*"\$JOBHB_FILE"', _cleanup) is None,
               "" if _cleanup is not None else "run.sbatch 里未找到 cleanup()")
-        check("run.sbatch 开头有一次清扫，删掉自己那些已经不在队列里的会话文件"
-              "（守护进程那一侧只读，删不动）",
+        check("run.sbatch 开头有一次清扫，删掉自己那些已经不在队列里的会话文件",
               re.search(r"^sweep_stale_sessions\(\)", _sweeptxt, re.M) is not None
               and re.search(r"^sweep_stale_sessions$", _sweeptxt, re.M) is not None,
               "run.sbatch 里没有 sweep_stale_sessions 的定义或调用")
@@ -7396,8 +7215,6 @@ exit 0
             "SLURMATE_SERVICE_KIND=relay-demo", "SVC_PID=4242",
             "AUTH_MODE=publickey", 'AUTH_PASSWORD=""',
             _decl,
-            # 插件侧的写法就是这样：往那个数组里写一个键。宿主不认识
-            # `ssh_host_key` 这个名字 —— 它只负责转义并写进 JSON。
             'PLUGIN_SESSION_FIELDS[ssh_host_key]="%s"' % _hk,
             "SLURM_RESTART_NUMBER=0",
             'SESS_FILE="%s"' % os.path.join(tmpdir, "job-12345.json"),
@@ -7418,11 +7235,7 @@ exit 0
               _parsed is not None,
               (_run.stderr or _run.stdout or "").strip()[:300])
         if _parsed is not None:
-            _unknown = sorted(set(_parsed.keys()) - mod.SESSION_FILE_FIELDS)
-            check("它写出来的每个键都在守护进程的白名单里"
-                  "（漏登记 = 那个字段被静默丢弃，谁都不会报错）",
-                  _unknown == [], "没登记的键：%s" % _unknown)
-            check("插件加的字段被写进去了，而且宿主统一做了转义（键名跨语言契约）",
+            check("插件加的字段被写进去了，而且宿主统一做了转义",
                   _parsed.get("ssh_host_key") == _hk
                   and _parsed.get("service_pid") == 4242
                   and _parsed.get("service_kind") == "relay-demo"
@@ -7432,9 +7245,9 @@ exit 0
                   repr({k: _parsed.get(k) for k in
                         ("ssh_host_key", "service_pid", "service_kind",
                          "tunnel_target", "exit_code")}))
-            check("schema 与守护进程认的那一个一致",
-                  _parsed.get("schema") == mod.SCHEMA_VERSION,
-                  "%s vs %s" % (_parsed.get("schema"), mod.SCHEMA_VERSION))
+            check("作业侧会话文件 schema 仍是 1（控制器不读它，值与写方保持一致）",
+                  _parsed.get("schema") == 1,
+                  "%s" % _parsed.get("schema"))
 
     # ── 21. 作业侧契约：宿主与插件之间只有一条接口，就是函数名 ──────────
     #
@@ -7541,6 +7354,161 @@ exit 0
     #   用例执行到那一行。
     section("22. run.sbatch 的主流程（真的跑一遍）")
 
+    # 假控制监听：真的 TLS 握手与端口申请协议，让作业模板走完整的控制流程。
+    #   没有它，第 22 节的运行时用例就只能靠已删除的旧候选端口路径。
+    import ssl as _ssl22
+    _ctl22_dir = os.path.join(tmpdir, "ctl22")
+    os.makedirs(_ctl22_dir, exist_ok=True)
+    _ctl22_ca = os.path.join(_ctl22_dir, "ca.crt")
+    _ctl22_cakey = os.path.join(_ctl22_dir, "ca.key")
+    _ctl22_key = os.path.join(_ctl22_dir, "srv.key")
+    _ctl22_crt = os.path.join(_ctl22_dir, "srv.crt")
+    _ctl22_oe = openssl_bin()
+    _ctl22_tls = False
+    if _ctl22_oe:
+        _ctl22_csr = os.path.join(_ctl22_dir, "srv.csr")
+        _ctl22_ext = os.path.join(_ctl22_dir, "san.ext")
+        with open(_ctl22_ext, "w", encoding="utf-8") as _f:
+            _f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        _ctl22_cmds = [
+            [_ctl22_oe, "genrsa", "-out", _ctl22_cakey, "2048"],
+            [_ctl22_oe, "req", "-x509", "-new", "-key", _ctl22_cakey, "-sha256",
+             "-days", "30", "-subj", "/CN=TestCA22", "-out", _ctl22_ca],
+            [_ctl22_oe, "genrsa", "-out", _ctl22_key, "2048"],
+            [_ctl22_oe, "req", "-new", "-key", _ctl22_key, "-subj",
+             "/CN=localhost", "-out", _ctl22_csr],
+            [_ctl22_oe, "x509", "-req", "-in", _ctl22_csr, "-CA", _ctl22_ca,
+             "-CAkey", _ctl22_cakey, "-CAcreateserial", "-days", "30",
+             "-sha256", "-extfile", _ctl22_ext, "-out", _ctl22_crt],
+        ]
+        _ctl22_tls = all(subprocess.run(c, capture_output=True).returncode == 0
+                         for c in _ctl22_cmds)
+    check("（夹具）假控制监听的证书生成成功", _ctl22_tls,
+          "本机没有可用 openssl")
+
+    class _Ctl22(object):
+        def __init__(self):
+            self.ctx = _ssl22.SSLContext(_ssl22.PROTOCOL_TLS_SERVER)
+            self.ctx.load_cert_chain(_ctl22_crt, _ctl22_key)
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", 0))
+            self.port = self.sock.getsockname()[1]
+            self.sock.listen(8)
+            self.stop = threading.Event()
+            self.cursor = [40001]
+            self.lock = threading.Lock()
+            self.regs = []
+            self.th = threading.Thread(target=self._serve, daemon=True)
+            self.th.start()
+
+        def _pick_port(self):
+            with self.lock:
+                for p in range(self.cursor[0], 55000):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        s.bind(("0.0.0.0", p))
+                    except OSError:
+                        continue
+                    finally:
+                        s.close()
+                    self.cursor[0] = p + 1
+                    return p
+            return free_port(40000, 55000)
+
+        def bootstrap(self, session_id="sess-jobsh"):
+            payload = {
+                "v": 1,
+                "endpoints": [["127.0.0.1", self.port]],
+                "ca": io.open(_ctl22_ca, encoding="utf-8").read(),
+                "token": "a" * 64,
+                "connect_timeout": 5,
+                "handshake_timeout": 5,
+                "start_timeout": 30,
+                "ping_interval": 30,
+                "idle_timeout": 60,
+            }
+            return base64.b64encode(json.dumps(
+                payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+        def _serve(self):
+            while not self.stop.is_set():
+                try:
+                    raw, _addr = self.sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._client, args=(raw,),
+                                 daemon=True).start()
+
+        def _client(self, raw):
+            attempts = {}
+            try:
+                raw.settimeout(5)
+                conn = self.ctx.wrap_socket(raw, server_side=True)
+                conn.settimeout(60)
+                f = conn.makefile("rwb", buffering=0)
+                while True:
+                    line = f.readline()
+                    if not line:
+                        break
+                    try:
+                        msg = json.loads(line.decode("utf-8"))
+                    except ValueError:
+                        break
+                    typ = msg.get("type")
+                    rid = msg.get("id")
+                    if typ == "hello":
+                        resp = {"type": "hello_ok", "id": rid}
+                    elif typ == "port_need":
+                        resp = {"type": "port_need_ok", "id": rid}
+                    elif typ == "port_acquire":
+                        slot = int(msg.get("slot", 0))
+                        attempts[slot] = 1
+                        resp = {"type": "port_grant", "id": rid, "slot": slot,
+                                "port": self._pick_port(), "attempt": 1}
+                    elif typ == "port_result":
+                        slot = int(msg.get("slot", 0))
+                        if msg.get("ok"):
+                            resp = {"type": "port_result_ok", "id": rid}
+                        else:
+                            att = attempts.get(slot, 1) + 1
+                            if att > cfg.port_attempts:
+                                resp = {"type": "port_failed", "id": rid,
+                                        "code": "attempts_exhausted",
+                                        "detail": "端口换号次数用尽"}
+                            else:
+                                attempts[slot] = att
+                                resp = {"type": "port_grant", "id": rid,
+                                        "slot": slot, "attempt": att,
+                                        "port": self._pick_port()}
+                    elif typ == "session_register":
+                        self.regs.append(dict(msg))
+                        resp = {"type": "session_registered", "id": rid}
+                    elif typ == "ping":
+                        resp = {"type": "ping_ok", "id": rid}
+                    else:
+                        resp = {"type": "error", "id": rid, "code": "bad_request",
+                                "detail": "不认识的测试消息"}
+                    f.write((json.dumps(resp) + "\n").encode("utf-8"))
+            except Exception:                                # noqa: BLE001
+                pass
+            finally:
+                try:
+                    raw.close()
+                except OSError:
+                    pass
+
+        def close(self):
+            self.stop.set()
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    _ctl22 = _Ctl22()
+
     def run_jobsh(script, kind, home, extra_env=None):
         """在一个假的计算节点环境里跑作业脚本。返回 (退出码, 日志文本)。"""
         fakebin = os.path.join(home, "bin")
@@ -7552,22 +7520,18 @@ exit 0
         write_stub(os.path.join(fakebin, "scontrol"),
                    'echo "NodeName=node01 NodeAddr=%s State=IDLE"\n'
                    % (extra_env or {}).get("FAKE_NODE_ADDR", "192.0.2.20"))
-        # 候选端口动态挑：本机可能真有服务占着 55001。
-        _p1 = free_port()
-        _p2 = free_port(_p1 + 1) if _p1 + 1 < 55999 else free_port(55001, _p1)
         env = {
             "PATH": fakebin + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": home,
             "SLURM_JOB_ID": "424242",
             "SLURMD_NODENAME": "node01",
             "SLURMATE_SESSION_ID": "sess-jobsh-1",
-            "SLURMATE_CANDIDATES": "%d;%d" % (_p1, _p2),
+            "SLURMATE_JOB_BOOTSTRAP": _ctl22.bootstrap("sess-jobsh-1"),
+            "SLURMATE_JOB_START_TIMEOUT": "20",
             "SLURMATE_SERVICE_KIND": kind,
             "SLURMATE_AUTH_MODE": "publickey",
             "SLURMATE_SESS_DIR": os.path.join(home, ".slurmate", "sessions"),
             "SLURMATE_LOG_DIR": os.path.join(home, ".slurmate", "logs"),
-            "SLURMATE_PORT_MIN": "55001",
-            "SLURMATE_PORT_MAX": "55999",
         }
         env.update(extra_env or {})
         r = subprocess.run(["bash", script], capture_output=True, text=True,
@@ -7645,8 +7609,23 @@ exit 0
     check("插件的 precheck 没过 → 作业以 24 结束，且那道检查真的被调了",
           _rc3 == 24 and "PRECHECK-拒绝了" in _log3,
           "rc=%s 日志=%s" % (_rc3, _log3[-300:]))
-    check("预检没过时不会开始选择端口（服务一次都没被启动）",
+    check("预检没过时不会开始申请端口（服务一次都没被启动）",
           "不该走到这里" not in _log3, _log3[-300:])
+    _hb0 = os.path.join(tmpdir, "jobsh-noboot")
+    os.makedirs(_hb0, exist_ok=True)
+    _noboot_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": _hb0,
+        "SLURM_JOB_ID": "424243", "SLURMD_NODENAME": "node01",
+        "SLURMATE_SESSION_ID": "sess-noboot",
+        "SLURMATE_SERVICE_KIND": "thing", "SLURMATE_AUTH_MODE": "none",
+        "SLURMATE_SESS_DIR": os.path.join(_hb0, ".slurmate", "sessions"),
+        "SLURMATE_LOG_DIR": os.path.join(_hb0, ".slurmate", "logs"),
+    }
+    _nbr = subprocess.run(["bash", _woven_pre], capture_output=True, text=True,
+                          env=_noboot_env, timeout=30)
+    check("没有控制连接引导信息时作业拒绝运行（旧候选端口回退已删）",
+          _nbr.returncode != 0 and "SLURMATE_JOB_BOOTSTRAP" in _nbr.stderr,
+          "rc=%s err=%s" % (_nbr.returncode, _nbr.stderr[-300:]))
 
     # ── 22d 作业日志：一份实时、按流分开、而且插件藏不走 ────────────────
     #
@@ -7701,11 +7680,11 @@ exit 0
         "PATH": _fakebin + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": _hr, "SLURM_JOB_ID": "777001", "SLURMD_NODENAME": "node01",
         "SLURMATE_SESSION_ID": "sess-raw-1",
-        "SLURMATE_CANDIDATES": str(free_port()),
+        "SLURMATE_JOB_BOOTSTRAP": _ctl22.bootstrap("sess-raw-1"),
+        "SLURMATE_JOB_START_TIMEOUT": "20",
         "SLURMATE_SERVICE_KIND": "thing", "SLURMATE_AUTH_MODE": "none",
         "SLURMATE_SESS_DIR": os.path.join(_hr, ".slurmate", "sessions"),
         "SLURMATE_LOG_DIR": os.path.join(_hr, ".slurmate", "logs"),
-        "SLURMATE_PORT_MIN": "55001", "SLURMATE_PORT_MAX": "55999",
     })
     _p = subprocess.Popen(["bash", _woven_raw], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, env=_env_full)
@@ -7898,15 +7877,11 @@ exit 0
           "删掉了最老的一份" in _read_logs(_hk3),
           _read_logs(_hk3)[-300:])
 
-    # ── 22d-2 「每一个候选端口都失败」这条路（F16）────────────────────────
+    # ── 22d-2 「每一个端口都启动失败」这条路 ─────────────────────────────
     #
-    # 账本上这条不是缺陷，是防线上一个洞。它是"计算节点上没装那个服务"的表现：
-    # 守护进程解析 `bin` 是在登录节点上做的，猜不到计算节点上有没有。这条路
-    # 走到最后要做两件事 —— 写一个 `failed` 墓碑（让守护进程立刻知道，而不是等
-    # orphan 周期）+ 以 22 结束 —— 而在此之前，仓库里没有任何一条用例看过它们。
-    #
-    # 观测手段是"每个候选端口都返回失败"的假插件：`pick_port_and_start` 会逐个
-    #   试完 `SLURMATE_CANDIDATES` 里的两个端口，然后落进那一格。
+    # 计算节点上服务起不来时的表现：插件 start_ 每次都返回失败，控制器按
+    #   `port_attempts` 换号到底，之后回 `attempts_exhausted`，作业写 failed
+    #   状态记录并以 22 结束。旧候选端口路径已删，这一节走控制连接。
     _woven_fail = os.path.join(tmpdir, "woven-allfail.sbatch")
     with open(os.path.join(tmpdir, "blocks_f.sh"), "w", encoding="utf-8") as _f:
         _f.write("start_thing() { log '端口 $1 无法启动'; return 1; }\n")
@@ -7922,21 +7897,18 @@ exit 0
     _hf = os.path.join(tmpdir, "jobsh-allfail")
     os.makedirs(_hf, exist_ok=True)
     _rcf, _logf = run_jobsh(_woven_fail, "thing", _hf)
-    check("每一个候选端口都失败，以 22 结束（不是 0、不是 24）",
+    check("每个端口都启动失败，换号次数用尽后以 22 结束（不是 0、不是 24）",
           _rcf == 22, "rc=%s 日志=%s" % (_rcf, _logf[-400:]))
-    check("而且两个候选端口都真的试过（一个都不许跳过）",
-          _logf.count("端口") >= 2, _logf[-400:])
-    check("失败原因分类要说出来（「全部失败」一句话指不回根因）",
-          "候选端口全部失败" in _logf and "启动失败 2" in _logf, _logf[-400:])
-    # 墓碑：守护进程据此立刻释放，而不是等一个 orphan 周期。它必须存在的
-    #   理由与"这条路有没有人测"是同一件事 —— 没写墓碑时没有人会看见任何异常。
+    check("插件确实被重试了多次（换号次数用尽才停）",
+          _logf.count("启动失败") >= cfg.port_attempts,
+          _logf[-400:])
     _sessf = os.path.join(_hf, ".slurmate", "sessions", "job-424242.json")
     _okf, _bodyf = False, "（没有会话文件）"
     if os.path.exists(_sessf):
         with open(_sessf, encoding="utf-8") as _f:
             _bodyf = json.load(_f)
         _okf = (_bodyf.get("state") == "failed" and _bodyf.get("exit_code") == 22)
-    check("而且写下了 failed 墓碑、退出码 22（守护进程据此立刻释放）",
+    check("而且写下了 failed 状态记录、退出码 22",
           _okf, repr(_bodyf))
 
     # ── 22e 一个插件的顶层语句不会在别的插件的作业里执行 ──────────────
@@ -8039,6 +8011,7 @@ exit 0
     check("T4：把服务输出重定向走后，作业以 25 结束并说清后果",
           _rc_t4 == 25 and "重定向" in _log_t4,
           "rc=%s 日志=%s" % (_rc_t4, _log_t4[-500:]))
+    _ctl22.close()
 
     # ── 23. 配额：一个会话占着一个位置 ─────────────────────────────────────
     section("23. 配额（每人最多几个会话）")
@@ -8510,7 +8483,7 @@ exit 0
     _js_events = []
     _real_nft, _real_slurm = d.nft, d.slurm
     _real_now, _real_audit = mod.now_ts, d.audit
-    _real_enroll = (d.try_enroll, d.refresh_enrollment, d.maybe_renew)
+    _real_enroll = d.maybe_renew
     # 这一节要跑完整 tick，而 tick 里每一条对账都会写一行日志（补齐规则、
     # 在跑的作业在干什么……）。这里要断言的事情全部走 `d.audit` 的记录器与数据库，
     # 一行日志都不靠 —— 关掉它们只是为了让输出里剩下的全是断言。
@@ -8520,8 +8493,6 @@ exit 0
     d.nft, d.slurm = _js_nft, _js_slurm
     mod.now_ts = lambda: _js_clock[0]
     d.audit = lambda ev, **kw: _js_events.append(dict(kw, event=ev))
-    d.try_enroll = lambda s, j: _js_calls.append(("enroll", s["session_id"]))
-    d.refresh_enrollment = lambda s, j: _js_calls.append(("refresh", s["session_id"]))
     d.maybe_renew = lambda s, j: _js_calls.append(("renew", s["session_id"]))
     try:
         d.store.close()
@@ -8643,11 +8614,14 @@ exit 0
                        enrolled_at=_js_clock[0], last_hb_socket=_js_clock[0],
                        trust="owned")
         d.phase_running()
-        check("RUNNING 且未登记，走 try_enroll（与从前相同）",
-              ("enroll", "js-run-sub") in _js_calls, str(_js_calls))
-        check("RUNNING 且已登记，走 refresh_enrollment + maybe_renew（与从前相同）",
-              ("refresh", "js-run-enr") in _js_calls
-              and ("renew", "js-run-enr") in _js_calls, str(_js_calls))
+        check("RUNNING 且未登记：不再走会话文件登记（旧路径已删）",
+              ("enroll", "js-run-sub") not in _js_calls
+              and ("refresh", "js-run-sub") not in _js_calls,
+              str(_js_calls))
+        check("RUNNING 且已登记，只走续期判断",
+              ("renew", "js-run-enr") in _js_calls
+              and ("refresh", "js-run-enr") not in _js_calls,
+              str(_js_calls))
         # 判据用 `job_stuck`：只有"非终态但不在 RUNNING"那条路会往里记。
         #   RUNNING 掉进去的话，它就会保留但永远不推进（不登记、不续期）——
         #   而那是个静默故障：作业在跑，ACL 没装上，续期也没了。
@@ -8761,7 +8735,7 @@ exit 0
         mod.now_ts = _real_now
         d.audit = _real_audit
         mod.log.setLevel(_real_level)
-        (d.try_enroll, d.refresh_enrollment, d.maybe_renew) = _real_enroll
+        d.maybe_renew = _real_enroll
 
     # ── 24.7 job_state 的字段表：拿真机输出钉住 ─────────────────────────
     #
@@ -8906,94 +8880,6 @@ exit 0
           % (_v_run.get("job_terminal"), sorted(_v_run)))
     check("排队中那一行同样带判定（false = 还没结束）",
           _v_pend.get("job_terminal") is False, repr(_v_pend.get("job_terminal")))
-
-    # ── 24b. 会话文件读不到：那句话有节流，而且恢复时说一句（F28）─────────────
-    #
-    # 这一条的问题只有在别处端到端跑起来才看得见：0.05 秒的 tick 跑几十秒会刷出
-    # 两千多行 —— 因为 `refresh_enrollment()` 对每一个 RUNNING 会话、每一个
-    # tick 无条件写一行 warning。
-    #
-    # 判据是"一个会话在 N 秒里最多几行"，不是"有没有这一行"。后者判不出
-    #   节流：把节流整个删掉，它照样绿。所以下面两条一起：
-    #   ① 首报必须立刻有（晚 30 分钟才说第一句等于没说）；
-    #   ② 在 `ENROLL_FILE_WARN_SECONDS * 3` 秒的窗口里行数恰好 3
-    #      （t=0 首报、t=T、t=2T），而不是几万行。
-    #
-    # 时间靠喂进去（`now=`），不靠真等：真跑半小时的 tick 是不现实的，
-    #   而"等不起"正是时间必须喂进去的原因之一。
-    section("24b. 会话文件无法读取的说话频率（F28）")
-
-    class _LogCatcher(logging.Handler):
-        """把守护进程那一个 logger 的记录收下来 —— 判"行数"要看的是真的发了什么。"""
-
-        def __init__(self):
-            logging.Handler.__init__(self)
-            self.lines = []
-
-        def emit(self, rec):
-            self.lines.append((rec.levelname, rec.getMessage()))
-
-    _logcat = _LogCatcher()
-    _lg = logging.getLogger("slurmate")
-    _lg.addHandler(_logcat)
-    _lg.setLevel(logging.DEBUG)
-    try:
-        d.store.close()
-        d.store = mod.Store(os.path.join(tmpdir, "f28.db"))
-        d.store.insert(session_id="sess-f28", uid=UID, user="alice",
-                       partition="A6000", account="acct", cpus=2, mem="8G",
-                       requested_time="12:00:00", state=mod.ST_ENROLLED,
-                       legacy_candidates="55001", created_at=mod.now_ts(), job_id=88001)
-        _s = d.store.get("sess-f28")
-
-        # `load_session_file` 报"无法读取"，别的一概不动 —— 这一条只问"说了几句"。
-        # 钟要拨：5400 个 tick 在真实时间里只过去几十毫秒，而这一条的判据
-        #   正是"过了多久才再说一次"。不拨钟的话它只会有一行，而那一行看起来
-        #   就像节流生效了 —— 一条判不出节流的用例。
-        _real_load = d.load_session_file
-        _real_now = mod.now_ts
-        _f28_clock = [1_700_000_000.0]
-        d.load_session_file = lambda uid, job: (None, "文件不见了")
-        mod.now_ts = lambda: _f28_clock[0]
-        try:
-            _warn_secs = mod.ENROLL_FILE_WARN_SECONDS
-            _ticks = _warn_secs * 3
-            for _i in range(_ticks):
-                _f28_clock[0] += 1.0          # 一个 tick = 一秒
-                d.refresh_enrollment(_s, {})
-        finally:
-            d.load_session_file = _real_load
-            mod.now_ts = _real_now
-        _miss = [m for lv, m in _logcat.lines if "读取失败" in m]
-        check("首报不节流：一件事第一次发生必须立刻说出来",
-              len(_miss) >= 1 and _miss[0].startswith("会话 sess-f28 的会话文件暂时读取失败"),
-              "报了 %d 行：%s" % (len(_miss), _miss[:3]))
-        check("%d 秒里恰好 %d 行（首报 + 每 %d 秒一次），而不是 %d 行"
-              % (_ticks, _ticks // _warn_secs, _warn_secs, _ticks),
-              len(_miss) == _ticks // _warn_secs,
-              "报了 %d 行（%d 个 tick）：%s" % (len(_miss), _ticks, _miss[:5]))
-        check("而且后续那几行说得清已经持续多久（不是把第一句重复一遍）",
-              any("已持续" in m for m in _miss[1:]), str(_miss[:3]))
-
-        # 恢复：文件又读得到了，报一次，而且只说一次（下一次不再说）。
-        # `validate_session` 换成一个不干活的桩 —— 这一条只问"恢复那句话说了几次"，
-        # 后面的刷新校验是别处的账。
-        _real_validate = d.validate_session
-        d.load_session_file = lambda uid, job: ({"node_ip": "192.0.2.20",
-                                                 "service_port": 55001}, "ok")
-        d.validate_session = lambda *a, **k: (False, "这一条不验其他")
-        try:
-            _before = len(_logcat.lines)
-            d.refresh_enrollment(_s, {})
-            d.refresh_enrollment(_s, {})
-        finally:
-            d.load_session_file = _real_load
-            d.validate_session = _real_validate
-        _back = [m for lv, m in _logcat.lines[_before:] if "读取恢复正常" in m]
-        check("文件恢复可读时报一次恢复（「没有新行」在日志里长得像「一切正常」）",
-              len(_back) == 1, "报了 %d 行：%s" % (len(_back), _back))
-    finally:
-        _lg.removeHandler(_logcat)
 
     # ── 25. GRES：一个结构化描述符，和一个拼法 ───────────────────────────────
     #
@@ -10039,17 +9925,9 @@ exit 0
     _cI, _kI = _pair(_d18)
     _kI.subscribed = True
     _pwjid = 4242
-    write_session("job-%d.json" % _pwjid, {
-        "schema": 1, "session_id": "s-pw", "job_id": _pwjid, "uid": UID,
-        "user": "alice", "partition": "A6000", "node": "node01",
-        "node_ip": "192.0.2.11", "service_port": 55019,
-        "tunnel_target": "192.0.2.11:55019", "state": "running",
-        "job_started_at": 1, "written_at": 2, "job_hb_at": 3,
-        "auth_mode": "password",
-        "auth_password": "pw-push-secret",
-        "slurm_restart_number": 0, "exit_code": None,
-    })
     _add(_d18, "s-pw", job_id=str(_pwjid))
+    _d18.store.update("s-pw", token_hash="tk-pw", auth_mode="password",
+                      auth_password="pw-push-secret")
     _pw_view = _d18.session_view(_d18.store.get("s-pw"))     # with_secret=True
     check("前提：这条会话确实有口令可发（否则下面那条是空断言）",
           _pw_view.get("auth_password") == "pw-push-secret",
@@ -12158,7 +12036,7 @@ exit 0
     #   也没有别的东西会因此变红。F28 往里加了第五个表，所以这里钉一次。
     _dd, _ev, _sf = _rel_case("RUNNING")
     _FIVE = ("job_missing", "job_unknown", "job_stuck",
-             "enroll_file_missing", "release_retry")
+             "release_retry")
     for _n in _FIVE:
         getattr(_dd, _n)["s-rel"] = 1
     del _dd.slurm.jobs["7001"]              # 作业现在真的没了
@@ -12411,13 +12289,11 @@ exit 0
             dd.store.update(sid, node_ip="192.0.2.11", service_port=55001)
             dd.nft.add_session_rule("192.0.2.11", 55001, UID, job_id)
         if with_file:
-            # 用真的文件，不打桩 `validate_session`：这条路的重点之一是
-            #   "拒绝之后会对那份文件做什么"（今天它永远留在用户家目录里 ——
-            #   没有任何人删它），打桩会把要验的东西一起打掉。
+            # 会话文件不再被控制器读取或校验；保留这份文件只为验证释放时
+            #   控制器也不碰用户家目录。
             _p = os.path.join(sess_dir, "job-%s.json" % job_id)
             with io.open(_p, "w", encoding="utf-8") as _f:
-                _f.write(json.dumps({"schema": mod.SCHEMA_VERSION,
-                                     "job_id": int(job_id) + 1}))
+                _f.write(json.dumps({"schema": 1, "job_id": int(job_id) + 1}))
             os.chmod(_p, 0o600)
         _rel_daemons.append(dd)
         return dd, ev
@@ -12435,7 +12311,7 @@ exit 0
     # tick 里 `reconcile()` 认不认它。
     _rj, _rev = _final_case("s-rj", 8101, job_state="RUNNING",
                             cancel_ok=False, with_file=True, with_rule=True)
-    _rj.phase_running()
+    _rj.reject(_rj.store.get("s-rj"), "job_id_mismatch")
     check("校验失败，会话进 `releasing`，不是直接跳 `rejected`"
           "（跳过去就再也没人回收它 —— 那正是 F32）",
           _st_of(_rj, "s-rj") == mod.ST_RELEASING,
@@ -12503,8 +12379,9 @@ exit 0
     #   各自证一遍过闸与落回自己的名字这两半，缺一条就有半边没人看。
     _en, _eev = _final_case("s-en", 8201, waited=mod.ENROLL_TTL + 1,
                             job_state="RUNNING", cancel_ok=False, with_rule=True)
+    _en.job_running_since["s-en"] = _rel_clock[0] - mod.ENROLL_TTL - 1
     _en.phase_running()
-    check("作业在跑、而会话文件迟迟不来、已等 %d 秒，进 `releasing`"
+    check("作业在跑、而控制连接迟迟没有登记、已等 %d 秒，进 `releasing`"
           "（用的是 `enroll_ttl`，不是排队那个）" % (mod.ENROLL_TTL + 1),
           _st_of(_en, "s-en") == mod.ST_RELEASING, _st_of(_en, "s-en"))
     check(" 而它的理由说的是登记超时，不是排队超时",
@@ -14696,7 +14573,7 @@ exit 0
     check("摊开的配置每个键都带生效值，写过的还带行号",
           len(_dump["globals"]) == len(mod.GLOBAL_KEYS)
           and _gmap["port_attempts"]["value"] == "6"
-          and _gmap["port_attempts"]["line"] == 9
+          and _gmap["port_attempts"]["line"] == 6
           and _gmap["max_sessions_per_user"]["raw"] == "1",
           repr(_gmap["port_attempts"]))
     check("没写的那几项报的是缺省，不编一个原文",
@@ -14888,14 +14765,14 @@ exit 0
     _app.runner = _apply_runner
     _app.refresh = lambda *x, **k: None
     _app.run_blocking = lambda *x, **k: None
-    _app.draft = {("site", "candidates_per_session"): "9",
+    _app.draft = {("site", "max_service_ports_per_session"): "9",
                   ("plugin", "web-demo", "enabled"): None}
     _app.apply_draft()
     _payload = json.loads(_sent[0][1])
     _by_key = {(c.get("plugin"), c["key"]): c for c in _payload["changes"]}
     check("应用时把攒着的改动一次交给 CLI：站点一项、插件一项（含恢复缺省）",
           _sent and _sent[0][0] == ["config", "apply", "--json"]
-          and _by_key[(None, "candidates_per_session")]["value"] == "9"
+          and _by_key[(None, "max_service_ports_per_session")]["value"] == "9"
           and _by_key[("web-demo", "enabled")]["unset"] is True,
           repr(_payload))
     check("应用成功之后草稿清空", _app.draft == {}, repr(_app.draft))
@@ -14911,10 +14788,10 @@ exit 0
     _app2.run_blocking = lambda *x, **k: None
     _messages = []
     _app2.set_status = lambda text, kind="info": _messages.append((text, kind))
-    _app2.draft = {("site", "candidates_per_session"): "abc"}
+    _app2.draft = {("site", "max_service_ports_per_session"): "abc"}
     _app2.apply_draft()
     check("写入被拒时草稿留着，状态说的是那一句话",
-          _app2.draft == {("site", "candidates_per_session"): "abc"}
+          _app2.draft == {("site", "max_service_ports_per_session"): "abc"}
           and _messages and "自检" in _messages[-1][0],
           repr((_app2.draft, _messages)))
 
@@ -15002,7 +14879,7 @@ exit 0
     _sec39 = os.path.join(tmpdir, "sec39")
     os.makedirs(_sec39, exist_ok=True)
 
-    # 版本 1 的库迁移到版本 2：留备份、活跃会话建租约、旧排队会话进避让。
+    # 版本 1 的库里有活跃旧会话：拒绝启动并列出会话，不做迁移。
     _mdb = os.path.join(_sec39, "claims.db")
     _mc = _sq39.connect(_mdb)
     _mc.executescript("""
@@ -15036,22 +14913,35 @@ INSERT INTO sessions (session_id,uid,user,account,requested_time,job_id,state,
 """)
     _mc.commit()
     _mc.close()
+    _merr = None
+    try:
+        mod.Store(_mdb)
+    except ValueError as _e:
+        _merr = str(_e)
+    check("版本 1 的库还有活跃旧会话时拒绝迁移，并列出那两条",
+          _merr is not None and "m-act" in _merr and "m-que" in _merr
+          and "m-term" not in _merr, str(_merr))
+    _mback0 = [x for x in os.listdir(_sec39)
+               if x.startswith("claims.db.pre-v2-")]
+    check("被拒时没有动库、也没有留下迁移备份",
+          len(_mback0) == 0, repr(_mback0))
+
+    # 旧作业结束或取消（这里直接把它们置成终态）之后再开：迁移完成。
+    _mc2 = _sq39.connect(_mdb)
+    _mc2.execute("UPDATE sessions SET state='released', ended_at=300 "
+                 "WHERE session_id IN ('m-act','m-que')")
+    _mc2.commit()
+    _mc2.close()
     _mst = mod.Store(_mdb)
     _mrow = _mst.conn.execute(
         "SELECT value FROM meta WHERE key='schema_version'").fetchone()
-    check("版本 1 的库自动迁移到版本 2",
+    check("活跃旧会话结束之后版本 1 的库自动迁移到版本 2",
           _mrow is not None and _mrow[0] == "2", repr(_mrow))
-    _mlease = _mst.lease_for_slot("m-act", 0)
-    check("迁移给活跃旧会话生成 in_use 租约",
-          _mlease is not None and _mlease["state"] == "in_use"
-          and _mlease["port"] == 55001, repr(_mlease))
-    check("迁移保留旧排队会话候选并进入全局避让",
-          _mst.get("m-que")["legacy_candidates"] == "55003,55004"
-          and {55003, 55004} <= _mst.legacy_avoid_ports(),
-          repr(_mst.legacy_avoid_ports()))
-    check("终态旧会话不生成租约",
-          _mst.get("m-term")["legacy_candidates"] is None
-          and _mst.lease_for_slot("m-term", 0) is None)
+    check("旧终态会话不生成租约、旧候选列为空",
+          _mst.lease_for_slot("m-term", 0) is None
+          and _mst.get("m-term")["legacy_candidates"] is None
+          and _mst.lease_for_slot("m-act", 0) is None,
+          repr(_mst.get("m-term")["legacy_candidates"]))
     _mback = [x for x in os.listdir(_sec39)
               if x.startswith("claims.db.pre-v2-")]
     check("迁移前留下 0600 的数据库备份",

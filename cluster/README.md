@@ -112,7 +112,7 @@ socket/状态路径的改动要 `restart`。改过 systemd 单元则要重新部
 | [docs/PLUGIN-TROUBLESHOOTING.md](docs/PLUGIN-TROUBLESHOOTING.md) | 插件出问题了（装不上、发不出去、用户那个按钮不见了） |
 | [`tools/check-cluster.sh`](../tools/check-cluster.sh) | 部署之前跑一次的那个只读自检（脚本，不是文档）。`--check` 的第一屏就是它 |
 
-> 两份排障分开，理由是「查的东西没有一样共用」。一份查 nft 规则、会话文件与作业日志。
+> 两份排障分开，理由是「查的东西没有一样共用」。一份查 nft 规则与作业日志。
 > 另一份查站点上的插件树、安装记录与用户本机的同意台账，后者那几条还要 root。
 
 > 两份的读者在这一侧是同一个人（装这个站点的人），所以分开的理由是症状域，不是读者。

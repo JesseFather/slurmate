@@ -283,8 +283,8 @@ function jobScriptProblems(pname, text) {
   }
   if (bad.length) {
     out.push(`文件里定义了没有命名空间的函数：${bad.join('、')}\n`
-      + '        它会被拼进作业脚本，而宿主自己的函数（log / cleanup / write_session /\n'
-      + '        pick_port_and_start …）都是没有后缀的动词，一个同名的插件函数会\n'
+      + '        它会被拼进作业脚本，而宿主自己的函数（log / cleanup / write_session …）\n'
+      + '        都是没有后缀的动词，一个同名的插件函数会\n'
       + '        把它们静默盖掉，症状是「清理没跑」「日志少了几行」，指不回这个文件。\n'
       + `        规则：契约钩子用 <动词>_${suffix}，其余一律用 _${suffix}_ 前缀。`);
   }

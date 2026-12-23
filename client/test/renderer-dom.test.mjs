@@ -1123,28 +1123,20 @@ test('状态条上的「临时离开」：页面盖着时露，两段式，第�
   assert.equal(leave.classList.contains('hidden'), true);
 });
 
-test('排队中：状态条说得出作业在跑、以及站点那边为什么还没有登记', () => {
+test('排队中：状态条说得出作业在跑、以及站点还没有完成登记', () => {
   // 用户 2026-10-19 真机：作业正常运行、日志照常输出，界面上只有「排队中」。
-  //   作业状态（`jobText`）与守护进程给的原因（`enrollProblem`）都要露出来 ——
+  //   作业状态（`jobText`）与「作业已在跑、站点尚未登记」都要露出来 ——
   //   否则用户无从判断是在等资源、还是卡在登记这一步。
   const h = start({ connections: CONNS, workspaces: WSS, activeConnectionId: 'c1' });
   h.run("SCREEN = 'plugins'; SESS = { sessions: [], front: null, panelFront: true };");
   h.fn('renderSnapshot')({
     state: 'queued', jobId: '11', jobState: 'RUNNING', jobTerminal: false,
-    jobText: '运行中', enrollProblem: 'mode_too_open', resources: {}, gresText: null,
+    jobText: '运行中', resources: {}, gresText: null,
   });
   const detail = h.byId.get('sb-detail')._text || '';
   assert.match(detail, /作业 11/, `作业号要在：${detail}`);
   assert.match(detail, /运行中/, '作业那一侧的真实状态要说出来');
-  assert.match(detail, /站点还没有完成登记：mode_too_open/, detail);
-
-  // 原因那一格缺席（老站点不发），而作业已经在跑：这一句仍然要说。
-  //   判据在客户端这一侧：作业状态是站点给的，两边都答得上来。
-  h.fn('renderSnapshot')({
-    state: 'queued', jobId: '11', jobState: 'RUNNING', jobTerminal: false,
-    jobText: '运行中', resources: {}, gresText: null,
-  });
-  assert.match(h.byId.get('sb-detail')._text || '', /站点还没有完成登记/);
+  assert.match(detail, /站点还没有完成登记/, detail);
 
   // 作业还没开始跑：不说这句 —— 那时"排队中"就是全部的事实。
   h.fn('renderSnapshot')({

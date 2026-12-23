@@ -56,7 +56,7 @@ sudo slurmate admin stop --user <用户名或 uid>   # 结束一个用户的全�
 审计日志里的事件名是最快的线索（`audit()`，`cluster/slurmate-sessiond`）：
 `submitted` / `enrolled` / `suspect` / `suspect_recovered` / `orphaned` / `releasing` /
 `released` / `rejected` / `expired` / `renewed` / `renew_failed` / `renew_exhausted` /
-`job_query_failed` / `job_stuck` / `enroll_file_unreadable` / `acl_orphan_removed` /
+`job_query_failed` / `job_stuck` / `acl_orphan_removed` /
 `acl_reinstalled` / `throttled` / `recovered`。
 
 ---
@@ -65,8 +65,8 @@ sudo slurmate admin stop --user <用户名或 uid>   # 结束一个用户的全�
 
 症状：客户端停在「排队中 · 作业 12345 · 等待调度与登记」，一直不出隧道目标。
 
-先分清三件事。守护进程只在会话文件校验通过、ACL 装好之后才给 `tunnel_target`
-（`try_enroll()`，`cluster/slurmate-sessiond`），所以卡住的原因只有三类：
+先分清三件事。守护进程只在控制连接登记通过、ACL 装好之后才给 `tunnel_target`
+（`job_handle_session_register()`，`cluster/slurmate-sessiond`），所以卡住的原因只有三类：
 
 ### 1a. 作业根本没在跑（还在排队，或已经死了）
 
@@ -117,74 +117,55 @@ for s in json.load(sys.stdin)["sessions"]: print(s["sid"], s.get("job_id"), s.ge
 原因名认不出来时界面会原样印出来：Slurm 的原因有几十种、各站点版本不同，
 给原文也比什么都不说强。
 
-### 1b. 会话文件还没被守护进程看见（NFS 属性缓存，最长 60 秒）
+### 1b. 作业已经在跑，但控制连接还没有登记
 
+会话登记只走作业与控制器之间的 TLS 控制连接，不再读取用户家目录里的会话文件。
+作业跑到节点之后连接控制监听、申请端口、启动服务、发送 `session_register`，
+控制器核对成功后才把会话置为 `enrolled`。正常情况下这是几秒的事。
 
-这是最常见也最容易被误判的一类。作业在计算节点上写好了文件，守护进程在登录
-节点上通过 NFS 读，而目录属性的缓存默认是 `acdirmax=60s` —— 会话登记最多延迟
-60 秒（`tools/check-cluster.sh` 会专门就这一项给 WARN）。
-
-怎么区分：在登录节点上看文件到底在不在：
+作业在跑而界面一直停在「排队中」时，先看作业日志：
 
 ```bash
-ls -l ~alice/.slurmate/sessions/          # `~alice` 由 NSS 展开，不用拼路径
+slurmate job-log <会话 id>          # 或者直接看 ~/<用户>/.slurmate/logs/slurm-<作业号>.{out,err}
 ```
 
-- 文件已经在，只是守护进程还没登记 → 就是属性缓存，等一下即可，不是故障。
-- 文件不在，但计算节点上能看到 → 同样的原因，或者共享存储没挂全。
-- 两边都没有 → 作业没写成功，去查看日志里有没有
-  「警告：写会话文件失败（NFS 不可写？）」（`cluster/run.sbatch`）。
+常见原因：
 
-想缩短首连的等待，就往挂载参数里加 `actimeo=5` 之类的显式值。
+- 日志里有 `控制流程失败（stage=connect）` 或 `退出 28`：计算节点连不上控制
+  端口或认证失败。检查集群网络是否放行 `job_listener_port`、`job_endpoints`
+  是否写对、站点证书是否有效。
+- 日志里有 `退出 30`：计算节点没有可执行的 `python3`。
+- 日志里有 `退出 22`：端口申请、确认或启动失败，看同一份日志里控制器返回的
+  `code` / `detail`。
+- 日志里有 `退出 29`：登记被拒或登记超时，看守护进程日志里的
+  `拒绝会话 … : register_rejected:…`。
+- 日志里出现 `会话登记完成`，但界面仍慢一拍：看 `slurmate doctor` 的
+  `last_tick_at` 与 `tick_age_seconds`，以及守护进程日志。
 
-### 1c. 会话文件写了，但校验不通过
+若一直没有登记且作业在跑，守护进程按 `ENROLL_TTL`（1800 秒）记
+`enroll_timeout` 并走释放闸取消作业；作业一直没跑起来则按 `QUEUED_TTL`
+（86400 秒）记 `queued_timeout`。超时之后 `slurmate status --json` 的 `note`
+字段带着原因。
 
-守护进程对每一项校验都有细粒度原因（`load_session_file()` 与
-`validate_session()`，`cluster/slurmate-sessiond`）。校验失败会走
-`reject()`：日志里立刻有一行 `拒绝会话 … : <原因>`，审计记 `rejected`，并且
-留一份取证副本在 `rejected_dir`（默认 `/var/lib/slurmate-session/rejected/<uid>/`），
-权限 `0600`、root 只读。
+### 1c. 登记被拒（`rejected`）
 
-会话随后进 `releasing`，终态名字仍然是 `rejected` —— 但它要等作业
-确认停掉之后才落到那里。所以「作业杀不掉」的形态是这条会话停在 `releasing`、审计里
-反复出现 `release_waiting`，而不是它已经变成 `rejected` 了 —— 后者会放掉一个还在
-占着节点的作业。原始会话文件也在落终态那一刻才删。
+控制连接登记校验不通过时，守护进程回 `register_rejected`，记一行
+`拒绝会话 … : <原因>` 与 `rejected` 审计，然后交给释放流程。旧会话文件校验
+路径已删除，不再检查会话文件权限、格式或节点字段。
 
-常见原因与含义：
+会话先进 `releasing`，终态名字是 `rejected`，但要等作业确认停掉之后才落到那里；
+「作业杀不掉」的形态是停在 `releasing`、审计里反复出现 `release_waiting`。
+释放完成后控制器不删用户家目录里的会话文件，过期文件由下次作业清扫。
+
+常见原因：
 
 | 原因 | 含义 |
 |---|---|
-| `not_yet` | 文件还不存在（正常的启动窗口） |
-| `bad_json` | 写了一半或文件损坏 |
-| `mode_too_open` | 会话文件权限不是 `0600` |
-| `component_group_or_world_writable` | `.slurmate` 或它下面某一级对组/其他可写（家目录不查）。`chmod 700 ~/.slurmate ~/.slurmate/sessions ~/.slurmate/logs` |
-| `hardlinked` | 硬链接数不为 1 |
-| `uid_mismatch` | 文件属主不是本人 |
-| `port_not_in_candidates` | 端口不在守护进程分配的候选集里 —— 伪造的核心判据 |
-| `node_mismatch_with_slurm` / `node_ip_mismatch_with_slurm` | 会话文件声称的落点与 Slurm 的实际情况不符 |
-| `schema_mismatch` | 客户端/作业脚本版本与守护进程不匹配 |
-
-注意一个诊断上的空档：在等待期间（`submitted`，还没超时）守护进程不打日志，
-只在超时之后才把原因写进 `note`：
-
-```bash
-slurmate status --json      # 看 note 字段，形如 enroll_timeout:not_yet
-```
-
-超时是哪一个取决于作业当时在做什么（`cluster/slurmate-sessiond` 的两个常量）：
-
-| 作业在做的事 | 超时 | 落进 `note` 的 |
-|---|---|---|
-| 已经在跑（`RUNNING`），只是会话文件没来 | `ENROLL_TTL` = 1800 秒 | `enroll_timeout:<为什么读不到>` |
-| 一直没跑起来（排队 / 被 hold / 暂停 / 在重排） | `QUEUED_TTL` = 86400 秒 | `queued_timeout:<作业状态>` |
-
-超时的处置是记 `expired` 并取消作业。取消不在这两条路里直接做：会话先进
-`releasing`，由释放流程确认作业真的停了（`scancel` 失败就一直重试）之后才拆
-ACL 与会话文件。所以「超时了但作业还在烧」会表现为会话停在 `releasing`，
-日志与会话的 `note` 里都说得出原因 —— 那是对的，不是卡住了。
-
-若这就是预期（比如只想看看为什么），可以盯审计日志与守护进程的
-warning 行，它们在 `rejected` 与 `expired` 时都会说话。
+| `register_rejected:missing_password` | `auth_mode=password` 但登记里没有口令 |
+| `register_rejected:节点与连接不一致` / `节点与会话不一致` | 登记声称的节点与连接或数据库记录不符 |
+| `register_rejected:端口与账本不一致` | 登记的端口不是控制器分配的那一个 |
+| `register_rejected:作业不在运行状态` | 登记时 Slurm 报该作业不在 `RUNNING` |
+| `register_rejected:节点与 Slurm 不一致` | 节点或节点 IPv4 与其 Slurm 记录不符 |
 
 ---
 
@@ -196,15 +177,15 @@ warning 行，它们在 `rejected` 与 `expired` 时都会说话。
 这不是故障，是守护进程在说实话。`released` 的含义是作业确认消失了，而 `releasing`
 这段时间里守护进程在等 `scontrol` 给出那个答案。
 
-它只在两种情况下才继续拆（删 ACL / 删会话文件）：查不到这个作业（且控制器可达），
+它只在两种情况下才继续拆（删 ACL、释放租约与口令）：查不到这个作业（且控制器可达），
 或者它处在真终态。其余一律不动。
 
 它可能一直等下去，而那是故意的 —— 一个杀不掉的作业（epilog 挂住、
 控制器拒收 `scancel`）若被静默地宣布"已释放"，作业会继续占着节点到
-`TimeLimit`（GPU 分区上那是 12 小时实打实的算力），而会话文件已经删了，再也找不
+`TimeLimit`（GPU 分区上那是 12 小时实打实的算力），而 ACL 与租约已经拆了，再也找不
 回来。今天它停在 `releasing` 上，防护一步都没拆，所以：
 
-- 会话仍然连得进去（ACL、口令文件、会话文件都还在），看得见它还在烧；
+- 会话仍然连得进去（ACL、租约、口令、主机公钥都还在），看得见它还在烧；
 - 每一轮重试都写在审计日志里（`release_waiting`，含作业当时的状态）；
 - 守护进程的日志里有 `会话 … 释放不了：作业还在（<状态>）` 这一行。
 
@@ -303,14 +284,11 @@ cookie 这三条具体值由插件清单里的 `contributes.login` 自述 ——
 怎么做：
 
 ```bash
-# 1. 拿到守护进程认为的当前口令
+# 1. 拿到守护进程登记的口令（登记时经控制连接写入数据库）
 slurmate status --json                     # data.session.auth_password
 slurmate wait --session <session_id>       # 人类可读，会直接打印口令
 
-# 2. 与计算节点上的会话文件对照（文件是 0600，属主本人）
-cat ~/.slurmate/sessions/job-<job_id>.json
-
-# 3. 直接验一次登录契约
+# 2. 直接验一次登录契约
 curl -i -X POST -d 'password=<口令>' http://127.0.0.1:<本地端口>/login
 #    正确 → 302 + Set-Cookie；错误 → 200 且【没有】Set-Cookie
 ```
@@ -319,9 +297,9 @@ curl -i -X POST -d 'password=<口令>' http://127.0.0.1:<本地端口>/login
 
 | 现象 | 原因 | 怎么做 |
 |---|---|---|
-| 两个口令一致，但仍然登不上 | 那个服务升级后改动了登录端点、表单字段名或 cookie 名 | 客户端与它的版本耦合面**只有**这三样。要改的是**那个插件自己的清单**（`contributes.login` 的 `path` / `field` / `cookie`），**不是客户端源码** —— 具体怎么填见它自己的 README |
-| 守护进程返回的口令与作业文件里的不一致 | 作业重启过（`slurm_restart_number`），或会话文件被重新写过 | 用文件里的那份；必要时重启会话 |
-| 守护进程**不返回** `auth_password` | 会话不在 `ACL_STATES`（`cluster/slurmate-sessiond`），或 NFS 抖动导致读不到 | 等一个 tick；若持续，按第一节排查会话文件 |
+| 口令对，但仍然登不上 | 那个服务升级后改动了登录端点、表单字段名或 cookie 名 | 客户端与它的版本耦合面**只有**这三样。要改的是**那个插件自己的清单**（`contributes.login` 的 `path` / `field` / `cookie`），**不是客户端源码** —— 具体怎么填见它自己的 README |
+| 口令与作业日志/配置里期望的不一致 | 作业重启过，登记时已按新的启动参数更新数据库 | 必要时结束会话重开 |
+| 守护进程**不返回** `auth_password` | 会话不在 `ACL_STATES`（`cluster/slurmate-sessiond`），或是从 nft 规则恢复出来的会话（没有令牌，不提供口令） | 前者等登记完成；后者重新提交一条会话 |
 
 还有一个容易搞混的情况：插件声明成免登录那一档时，客户端不发
 `POST /login`（它的 `attach` 就不走那条路）。若服务端实际要口令、而配置里写的是
@@ -336,10 +314,9 @@ curl -i -X POST -d 'password=<口令>' http://127.0.0.1:<本地端口>/login
 
 最可能的原因：`tunnel_target` 变了，客户端还在往旧目标转发。
 
-作业重启/重排后可能换节点或换端口。守护进程会跟着把 ACL 换到新目标
-（`refresh_enrollment()`，`cluster/slurmate-sessiond`），客户端也会在状态
-轮询里重建隧道。不做这件事的表现正是「页面卡住、没有任何报错」
-（`client/src/main/session.js`）。
+作业重启/重排后可能换节点或换端口。作业侧辅助进程重新 hello 之后会重新申请、
+登记，守护进程把 ACL 换到新目标，客户端也会在状态轮询里重建隧道。不做这件事的
+表现正是「页面卡住、没有任何报错」（`client/src/main/session.js`）。
 
 怎么做：
 
@@ -464,30 +441,27 @@ nft list chain inet slurmate output
 `range_start` 与 `range_end` 是顶格的键，写成 `[ports]` 会让守护进程整份拒绝。
 这两个键可以热改，`slurmate service reload` 即可，不需要重跑安装器。
 
-旧排队会话迁移来的候选端口会在该会话进入终态前全局避让；这段时间里新流程不会
-分配这些号。
+
 
 ### 作业起来了但立刻失败，会话变 `expired` / `rejected`
 
-去查看日志，它把失败原因分成了可区分的几类（`pick_port_and_start()`，
-`cluster/run.sbatch`）：
+去查看作业日志。作业模板与控制连接把失败分在几个退出码上
+（`cluster/run.sbatch`）：
 
-```
-候选端口全部失败: 共 6 个（区间外 0 / 被占用 6 / 启动失败 0）
-```
+- `22`：服务端口申请、确认或启动失败。日志里有
+  `控制流程失败（stage=port）：…` 或 `插件在端口 … 上启动失败，向控制器换号`。
+  插件每次 `start_<短名>` 返回非 0 时按 `port_attempts` 换号，用尽后以 22 结束。
+  可执行文件路径对不对（插件配置里的 `bin` 要写计算节点上的路径）、服务自己
+  打印的报错，都在这份日志里。
+- `24`：这份作业脚本里没有请求的服务、插件预检没过，或认证方式宿主不认识。
+- `25`：插件把服务进程的输出重定向走了。
+- `27`：插件报告启动成功却没有写 `$SVC_PID`。
+- `28`：控制连接建立或认证失败。
+- `29`：会话登记被拒或登记超时。
+- `30`：计算节点没有可用的 `python3`。
 
-- 区间外 不为 0 → 候选端口不在 `SLURMATE_PORT_MIN/MAX` 之内（配置不一致）。
-- 被占用 占多数 → 同节点上有别的作业占着这些端口。正常情况应该自动试下一个；
-  全部被占说明候选太少或池太小。
-- 启动失败 占多数 → 看上面的行里那个服务自己的报错。这一段是插件的，
-  宿主只负责把端口逐个试过去，所以具体报错格式取决于哪个插件：
-  - 可执行文件路径不对（那份插件配置里的 `bin` 要写计算节点上的路径）；
-  - 日志里只有一句语焉不详的 IPC 报错 —— 有些服务会去附着到一个已经在跑的实例、
-    而不是启动新进程（它的启动脚本没清掉那类环境变量时就会这样）。那属于插件自己的
-    事，看它 README 里那一节。
-- 每个候选都白等 45 秒再失败 → 那个插件的就绪探测要用 `curl`，而计算节点上
-  没有它。每个插件等多久、要不要 `curl`，写在它自己的 README 里（不探测、直接等
-  进程起来的那些，窗口短得多）。
+若就绪探测一直等到超时，每个插件等多久、要不要 `curl`，写在它自己的 README
+里（不探测、直接等进程起来的那些，窗口短得多）。
 
 ### 开第二个会话被拒 —— 而拒绝的那句话分两种，该做的事完全不同
 
@@ -587,9 +561,9 @@ sudo journalctl -u slurmate-sessiond | grep -i '心跳中断\|orphaned'
 「运行中」，而后面的「已重启 N 次」多了一次。
 
 这是正常的，会话不会断。被重新排队的作业还会回来，所以守护进程
-保留这个会话与它的 ACL —— 不删规则、不删会话文件（判据是 `Requeue=`）。
-作业重新跑起来之后会写一份新的会话文件（可能换了节点或端口），
-`refresh_enrollment()` 跟着把 ACL 挪过去。
+保留这个会话与它的 ACL（判据是 `Requeue=`）。作业重新跑起来之后控制连接
+重新 hello：重启序号变了就把会话退回 `submitted`、删旧租约与旧规则，再按新
+节点与端口重新申请、启动、登记。
 
 但有一件事用户必须知道：重新跑起来的是新的进程，原来那个已经没了 ——
 在那个服务里没保存的东西不会回来。界面上那句「已重启 N 次」就是为这件事说的。
@@ -672,7 +646,7 @@ squeue -u alice                  # 作业可能还在跑
 当时没人在看的会话。
 
 先说最要紧的一句：作业一条都没事。接管只改 `keeper` 那一格 ——
-作业、ACL、端口、会话文件、心跳时刻，一个都不动。会话仍然在集群上跑着，另一台
+作业、ACL、端口、心跳时刻，一个都不动。会话仍然在集群上跑着，另一台
 已经在给它续命了。
 
 | 现象 | 怎么回事 |
