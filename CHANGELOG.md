@@ -37,7 +37,7 @@
 
 > 协议版本是 **0.42**：`cluster/slurmate` 与 `cluster/slurmate-sessiond` 逐字写着
 > `0.42`，`client/package.json` 与 `client/package-lock.json` 的 `version` 是
-> **`0.42.0-rc1`**。两个站点端文件另有 `RELEASE = "0.42-rc1"`。
+> **`0.42.0-rc2`**。两个站点端文件另有 `RELEASE = "0.42-rc2"`。
 
 ### Fixed — 连接站点不再替没有看护者的会话续命
 
@@ -52,6 +52,16 @@
 
 **判据**：`client/test/boot.test.mjs` 一条 —— 看护者为空时重连不接回、不发心跳、
 `last_hb_at` 不被推动；`docs/PROTOCOL.md` 与 `client/README.md` 同步删掉只保活的描述。
+
+### Fixed — 编辑连接更换工作区（0.42-rc2）
+
+编辑连接时在「③ 工作区」选了另一个工作区并点「保存」后，如果原工作区只有这条
+连接在用，需要确认的那一行原先挂在已经收起的表单里，用户看不见，连接仍然指向
+修改前的工作区。现在确认留在表单里，答「切走」后才完成切换并收起表单；取消时
+下拉回到原工作区。
+
+**判据**：`client/test/renderer-dom.test.mjs` 一条 —— 走真实保存按钮：确认挂在
+表单里、第二趟带 `confirmDiscard`，成功后表单才收起且连接指向新工作区。
 
 ### Added — 控制连接证书热轮换与站点 CA 两阶段轮换
 

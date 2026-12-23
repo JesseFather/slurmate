@@ -552,6 +552,59 @@ test('切走工作区：主进程回 would_discard 时不弹框，摆一行确�
   assert.equal(h.run('window.__asked'), 0, '全程没有弹过框');
 });
 
+test('编辑连接换工作区：确认摆在表单里，答完才收表单并真的换过去', async () => {
+  // 用户报的：编辑连接时选了另一个工作区，点保存后仍然连着原来那个。
+  //   根因：编辑保存先 closeForm() 再调 applyWorkspace()；旧工作区独占时
+  //   主进程回 would_discard，确认那一行挂到已经藏起来的「保存」旁边，
+  //   用户看不见它，第二趟永远不会发生。
+  const h = bindAll({ connections: CONNS, workspaces: WSS, activeConnectionId: 'c1' },
+    'window.__wsCalls = [];'
+    + 'window.slurmate.saveConnection = () => Promise.resolve({'
+    + ' ok: true, created: false, connection: boot.connections[0],'
+    + ' connections: boot.connections, workspaces: boot.workspaces });'
+    + 'window.slurmate.setConnectionWorkspace = (p) => {'
+    + ' window.__wsCalls.push(JSON.parse(JSON.stringify(p)));'
+    + ' if (p.confirmDiscard) {'
+    + '   const cs = boot.connections.map((c) => c.id === p.connectionId'
+    + '     ? Object.assign({}, c, { workspaceId: p.workspaceId }) : c);'
+    + '   return Promise.resolve({ ok: true, connections: cs, workspaces: boot.workspaces });'
+    + ' }'
+    + ' return Promise.resolve({ ok: false, code: "would_discard",'
+    + '   workspaceId: "w000000000001", workspaceName: "工作区 1" });'
+    + '};'
+    + 'window.slurmate.states = () => Promise.resolve({ sessions: [], front: null });');
+  h.run("document.body.append($('sec-form')); $('sec-form').append($('btn-save'));"
+    + 'form = { open: true, mode: "edit", id: "c1" }; wsPicked = "";'
+    + '$("f-label").value = ""; $("f-user").value = "alice";'
+    + '$("f-host").value = "198.51.100.7"; $("f-port").value = "10100";');
+  h.fn('renderFormWorkspace')();
+  h.run('$("f-workspace").value = "w000000000002"; $("f-workspace").onchange();');
+  await h.byId.get('btn-save').onclick();
+
+  assert.equal(h.run('form.open'), true,
+    '需要确认时表单要留着 —— 收起来就把确认藏起来了');
+  assert.equal(h.run('$("sec-form").classList.contains("hidden")'), false,
+    '表单这一块仍然露着，确认才看得见');
+  assert.equal(h.run('window.__wsCalls.length'), 1, '第一趟只照常提交一次');
+  assert.equal(h.run('window.__wsCalls[0].confirmDiscard'), undefined);
+  assert.equal(h.run('window.__wsCalls[0].workspaceId'), 'w000000000002');
+  const save = h.byId.get('btn-save');
+  const p = save.parentNode;
+  const cluster = p.children[p.children.indexOf(save) + 1];
+  assert.equal(cluster && cluster.className, 'armed', '确认要挂在「保存」旁边');
+  assert.match(cluster.children[0]._text, /切走之后会被删除/, '确认要说清什么会被删掉');
+  assert.equal(h.run('boot.connections[0].workspaceId'), 'w000000000001',
+    '没答之前还指着原来的工作区');
+
+  await cluster.children[1].onclick();
+  assert.equal(h.run('window.__wsCalls.length'), 2, '答「切走」之后发第二趟');
+  assert.equal(h.run('window.__wsCalls[1].confirmDiscard'), true);
+  assert.equal(h.run('form.open'), false, '换好了之后表单才收起来');
+  assert.equal(h.run('$("sec-form").classList.contains("hidden")'), true);
+  assert.equal(h.run('boot.connections[0].workspaceId'), 'w000000000002',
+    '连接要真的指到新工作区 —— 不是停在修改前那个');
+});
+
 test('新建连接时端口预填 22 —— 通用默认，不是某个集群的端口', async () => {
   // 这一格的占位符从前写着某个开发集群的端口（10100），而占位符只在格子空着时
   //   看得见 —— 于是"默认"看起来像"我们推荐这个数"，而用户从那里拿到的是一个
